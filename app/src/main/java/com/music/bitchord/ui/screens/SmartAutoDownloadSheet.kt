@@ -79,7 +79,9 @@ import com.music.bitchord.data.settings.AutoDownloadTarget
 import com.music.bitchord.download.AutoDownloadManager
 import com.music.bitchord.download.AutoDownloadManager.SmartDownloadRunState
 import com.music.bitchord.ui.components.IosSwitch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -106,11 +108,39 @@ fun SmartAutoDownloadSheet(
 
     val autoDownloadedIds by AutoDownloadManager.autoDownloadedIds.collectAsStateWithLifecycle()
     val runState by AutoDownloadManager.runState.collectAsStateWithLifecycle()
-    val totalBytes = remember(autoDownloadedIds) { AutoDownloadManager.totalAutoDownloadedBytes(context) }
-    val totalMb = totalBytes / (1024 * 1024)
+
+    // Compute disk size and real-time Wi-Fi guard off the main thread so opening the sheet is instant
+    var totalBytes by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(autoDownloadedIds) {
+        totalBytes = withContext(Dispatchers.IO) {
+            AutoDownloadManager.totalAutoDownloadedBytes(context)
+        }
+    }
+    val totalMb = totalBytes?.div(1024L * 1024L)
 
     var wifiCheckTick by remember { mutableIntStateOf(0) }
-    val wifiGuard = remember(metered, wifiCheckTick) { AutoDownloadManager.checkWifiGuard(context) }
+    var wifiGuard by remember {
+        mutableStateOf(
+            if (metered == false) {
+                AutoDownloadManager.WifiGuardResult(
+                    allowed = true,
+                    title = "Wi-Fi接続中（確認中...）",
+                    reason = "定額Wi-Fiネットワークを確認しています...",
+                )
+            } else {
+                AutoDownloadManager.WifiGuardResult(
+                    allowed = false,
+                    title = "通信環境を確認中...",
+                    reason = "Wi-Fi接続状態を確認しています...",
+                )
+            },
+        )
+    }
+    LaunchedEffect(metered, wifiCheckTick) {
+        wifiGuard = withContext(Dispatchers.IO) {
+            AutoDownloadManager.checkWifiGuard(context)
+        }
+    }
 
     var wifiWarningDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showApiKey by remember { mutableStateOf(false) }
@@ -312,7 +342,11 @@ fun SmartAutoDownloadSheet(
                                     )
                                 }
                                 Text(
-                                    text = "${autoDownloadedIds.size} 曲 (約 $totalMb MB)",
+                                    text = if (totalMb != null) {
+                                        "${autoDownloadedIds.size} 曲 (約 $totalMb MB)"
+                                    } else {
+                                        "${autoDownloadedIds.size} 曲 (容量計算中...)"
+                                    },
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.primary,
                                 )
@@ -399,10 +433,14 @@ fun SmartAutoDownloadSheet(
                             } else {
                                 Button(
                                     onClick = {
-                                        wifiCheckTick++
-                                        val res = AutoDownloadManager.startManualSync(context)
-                                        if (!res.allowed) {
-                                            wifiWarningDialog = res.title to res.reason
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                AutoDownloadManager.startManualSync(context)
+                                            }
+                                            wifiGuard = res
+                                            if (!res.allowed) {
+                                                wifiWarningDialog = res.title to res.reason
+                                            }
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth(),
@@ -571,28 +609,69 @@ fun SmartAutoDownloadSheet(
                     }
                 }
 
-                // Max Storage Limit Card
-                item {
+                // Max Storage Limit Card (compact chips for snappy sheet rendering)
+                item(key = "storage_limit") {
                     SheetSectionHeader(title = "最大ストレージ容量制限")
                     SheetCard {
-                        val storageOptions = listOf(
-                            500 to "500 MB",
-                            1000 to "1 GB",
-                            2000 to "2 GB (標準おすすめ)",
-                            5000 to "5 GB",
-                            10000 to "10 GB",
-                            20000 to "20 GB",
-                            50000 to "50 GB",
-                            0 to "無制限",
-                        )
-                        storageOptions.forEachIndexed { index, (mb, label) ->
-                            if (index > 0) SheetDivider()
-                            OptionRow(
-                                title = label,
-                                subtitle = if (mb == 0) "端末の空き容量がある限り保存" else "上限に達すると優先度の低い曲を整理",
-                                selected = maxStorageMb == mb,
-                                onClick = { AppSettings.setAutoDownloadMaxStorageMb(mb) },
-                            )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            val storageOptions = remember {
+                                listOf(
+                                    500 to "500 MB",
+                                    1000 to "1 GB",
+                                    2000 to "2 GB",
+                                    5000 to "5 GB",
+                                    10000 to "10 GB",
+                                    20000 to "20 GB",
+                                    50000 to "50 GB",
+                                    0 to "無制限",
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = storageOptions.firstOrNull { it.first == maxStorageMb }?.second
+                                        ?: if (maxStorageMb == 0) "無制限" else "$maxStorageMb MB",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = if (maxStorageMb == 0) "空き容量がある限り保存" else "上限超過時は優先度の低い曲を整理",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                storageOptions.forEach { (mb, label) ->
+                                    val isSelected = maxStorageMb == mb
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                        contentColor = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.clickable {
+                                            AppSettings.setAutoDownloadMaxStorageMb(mb)
+                                        },
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

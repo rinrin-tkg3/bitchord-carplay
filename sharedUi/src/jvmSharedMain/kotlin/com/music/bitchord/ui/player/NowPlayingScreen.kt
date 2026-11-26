@@ -66,6 +66,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.DirectionsCar
@@ -1303,8 +1304,14 @@ fun NowPlayingScreen(
     //
     // Derived, and read only where it is used: read here, opening any of them
     // re-ran this whole screen on the frame it starts to animate in.
+    var localLyricsOffsetOpen by remember { mutableStateOf(false) }
+    val effectiveLyricsOffsetOpen = lyricsOffsetOpen || localLyricsOffsetOpen
+    val dismissLyricsOffset: () -> Unit = {
+        localLyricsOffsetOpen = false
+        onDismissLyricsOffset()
+    }
     val currentMenuOpen by rememberUpdatedState(menuOpen)
-    val currentLyricsOffsetOpen by rememberUpdatedState(lyricsOffsetOpen)
+    val currentLyricsOffsetOpen by rememberUpdatedState(effectiveLyricsOffsetOpen)
     val overlayOpen = remember {
         derivedStateOf {
             currentMenuOpen() || showAudioPipeline || showCast || showAudioOutput || showVideoQuality ||
@@ -1402,7 +1409,7 @@ fun NowPlayingScreen(
 
     PlayerBackHandler(enabled = showCast) { showCast = false }
 
-    PlayerBackHandler(enabled = lyricsOffsetOpen, onBack = onDismissLyricsOffset)
+    PlayerBackHandler(enabled = effectiveLyricsOffsetOpen, onBack = dismissLyricsOffset)
 
     // Both of these sit ahead of [lyricsOpen]'s own handler — see the note on
     // the queue above — because both are drawn *over* the panel rather than
@@ -1986,10 +1993,10 @@ fun NowPlayingScreen(
                 },
             )
         }
-        if (lyricsOffsetOpen) {
+        if (effectiveLyricsOffsetOpen) {
             LyricsOffsetSheet(
                 hazeState = playerHaze,
-                onDismiss = onDismissLyricsOffset,
+                onDismiss = dismissLyricsOffset,
             )
         }
         lyricsShare?.let { request ->
@@ -3002,7 +3009,7 @@ fun NowPlayingScreen(
                 // artwork, rather than changing the status-bar glyph colour per cover.
                 // A subview replaces that hero with the blurred artwork backdrop, so it gets
                 // only a modest floor rather than an opaque status-bar surface.
-                val playerSubviewOpen = lyricsOpen || queueOpen || lyricsOffsetOpen ||
+                val playerSubviewOpen = lyricsOpen || queueOpen || effectiveLyricsOffsetOpen ||
                     showAudioPipeline || showCast || showAudioOutput || showVideoQuality || showLyricsProviders ||
                     lyricsShare != null
                 val topGradientAlpha = if (playerSubviewOpen) {
@@ -4417,6 +4424,18 @@ fun NowPlayingScreen(
                                         onClick = lyricsTranslation.toggleRomanization,
                                     )
                                 }
+                                LyricsTimingShortcutPill(
+                                    lyricsOffsetMs = lyricsOffsetMs,
+                                    autoLyricsOffsetMs = autoLyricsOffsetMs,
+                                    enabled = translateShown,
+                                    onClick = {
+                                        haptics.play(Haptic.Tap)
+                                        localLyricsOffsetOpen = true
+                                    },
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .graphicsLayer { alpha = translateFade },
+                                )
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
@@ -4784,4 +4803,58 @@ private suspend fun AwaitPointerEventScope.dragQueueIn(
     }
     onHold(false)
     onSettle(open)
+}
+
+@Composable
+private fun LyricsTimingShortcutPill(
+    lyricsOffsetMs: Int,
+    autoLyricsOffsetMs: Int,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val host = PlayerPlatform.host
+    val micUi by host.micCalibrationState.collectAsStateWithLifecycle()
+    val totalOffset = lyricsOffsetMs + autoLyricsOffsetMs
+    val pillLabel = when {
+        micUi.measuring -> "マイク測定中…"
+        totalOffset != 0 -> if (totalOffset > 0) "+${totalOffset}ms" else "${totalOffset}ms"
+        micUi.enabled -> "自動補正ON"
+        else -> "タイミング調整"
+    }
+    Box(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .padding(bottom = 14.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(
+                    if (totalOffset != 0 || micUi.enabled) {
+                        Color.White.copy(alpha = 0.24f)
+                    } else {
+                        Color.White.copy(alpha = 0.14f)
+                    },
+                )
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.GraphicEq,
+                contentDescription = "歌詞タイミング調整",
+                tint = if (micUi.measuring || micUi.autoOffsetMs != 0) {
+                    Color(0xFF7CE8A0)
+                } else {
+                    Color.White.copy(alpha = 0.9f)
+                },
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = pillLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.92f),
+                maxLines = 1,
+            )
+        }
+    }
 }

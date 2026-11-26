@@ -198,7 +198,16 @@ object AutoDownloadManager {
         val linkIface = cm.getLinkProperties(active)?.interfaceName.orEmpty()
         val isHotspotIface = linkIface.startsWith("swlan") || linkIface.startsWith("ap") || linkIface.startsWith("wigig")
 
-        if (AppSettings.isHotspotOnCellular(context) || isHotspotIface) {
+        // Fast path: standard unmetered Wi-Fi needs zero reflection or NetworkInterface syscalls!
+        if (hasWifi && !hasCellular && hasInternet && isUnmetered && !isHotspotIface && !cm.isActiveNetworkMetered) {
+            return WifiGuardResult(
+                allowed = true,
+                title = "Wi-Fi接続中（実行可能）",
+                reason = "定額Wi-Fiネットワークに接続されています。モバイルデータは消費されません。",
+            )
+        }
+
+        if (isHotspotIface || AppSettings.isHotspotOnCellular(context)) {
             return WifiGuardResult(
                 allowed = false,
                 title = "テザリング中（モバイル回線）のため停止しました",
@@ -214,18 +223,10 @@ object AutoDownloadManager {
             )
         }
 
-        if (!isUnmetered || cm.isActiveNetworkMetered) {
-            return WifiGuardResult(
-                allowed = false,
-                title = "従量制Wi-Fiを検出したため停止しました",
-                reason = "接続中のWi-Fiが従量制ネットワーク（他端末のテザリングやポケットWi-Fiの制限設定など）として認識されたため、ギガ消費を防ぐため停止しました。",
-            )
-        }
-
         return WifiGuardResult(
-            allowed = true,
-            title = "Wi-Fi接続中（実行可能）",
-            reason = "定額Wi-Fiネットワークに接続されています。モバイルデータは消費されません。",
+            allowed = false,
+            title = "従量制Wi-Fiを検出したため停止しました",
+            reason = "接続中のWi-Fiが従量制ネットワーク（他端末のテザリングやポケットWi-Fiの制限設定など）として認識されたため、ギガ消費を防ぐため停止しました。",
         )
     }
 

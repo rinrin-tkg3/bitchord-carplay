@@ -455,7 +455,9 @@ fun SettingsScreen(
     }
     var showListenBrainzTokenDialog by remember { mutableStateOf(false) }
     var showLastfmLoginDialog by remember { mutableStateOf(false) }
-    var showSmartAutoDownloadSheet by remember { mutableStateOf(false) }
+    // Keep as MutableState holder (without reading .value in SettingsSheet) so opening the
+    // Smart Download sheet never triggers recomposition of the entire 3,500-line SettingsSheet.
+    val showSmartAutoDownloadSheetState = remember { mutableStateOf(false) }
     val scrobbleScope = rememberCoroutineScope()
 
     val version = remember(context) {
@@ -740,7 +742,7 @@ fun SettingsScreen(
                     title = autoDownloadTitle,
                     subtitle = "${autoDownloadTarget.label} · $maxLabel · ${autoDownloadQuality.label}$aiTag（手動実行・Wi-Fi限定）",
                     value = "開く",
-                    onClick = { showSmartAutoDownloadSheet = true },
+                    onClick = { showSmartAutoDownloadSheetState.value = true },
                 )
             }
             val downloadLikedTitle = stringResource(R.string.download_liked_songs)
@@ -2350,11 +2352,7 @@ fun SettingsScreen(
         )
     }
 
-    if (showSmartAutoDownloadSheet) {
-        SmartAutoDownloadSheet(
-            onDismiss = { showSmartAutoDownloadSheet = false }
-        )
-    }
+    SmartAutoDownloadSheetHost(openState = showSmartAutoDownloadSheetState)
 
     if (showLastfmLoginDialog) {
         var usernameInput by remember { mutableStateOf("") }
@@ -3504,5 +3502,16 @@ internal fun <T> ChoiceGroup(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SmartAutoDownloadSheetHost(
+    openState: androidx.compose.runtime.MutableState<Boolean>,
+) {
+    if (openState.value) {
+        SmartAutoDownloadSheet(
+            onDismiss = { openState.value = false },
+        )
     }
 }
