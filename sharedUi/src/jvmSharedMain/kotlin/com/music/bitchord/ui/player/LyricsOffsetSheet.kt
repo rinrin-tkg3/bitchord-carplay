@@ -24,11 +24,19 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -78,6 +86,15 @@ internal fun LyricsOffsetSheet(
     modifier: Modifier = Modifier,
 ) {
     val offsetMs by PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle()
+    val host = PlayerPlatform.host
+    val micState by host.micCalibrationState.collectAsStateWithLifecycle()
+    val requestMicAndEnable = host.rememberMicPermissionRequester {
+        host.setMicLyricsAutoSync(true)
+        host.triggerMicLyricsCalibration()
+    }
+    val requestMicAndMeasure = host.rememberMicPermissionRequester {
+        host.triggerMicLyricsCalibration()
+    }
     val haptics = rememberHaptics()
     var drag by remember { mutableFloatStateOf(0f) }
     var height by remember { mutableIntStateOf(0) }
@@ -238,6 +255,162 @@ internal fun LyricsOffsetSheet(
                         }
                         .padding(horizontal = 18.dp, vertical = 9.dp),
                 )
+
+                if (host.micCalibrationSupported) {
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(ControlShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BluetoothAudio,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "Bluetooth遅延の自動補正 (マイク)",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "再生中の音をマイクで定期的に聞き取りカーナビ等の遅延を補正",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.58f),
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = micState.enabled,
+                                onCheckedChange = { checked ->
+                                    haptics.play(Haptic.Select)
+                                    if (checked) {
+                                        if (micState.hasPermission) {
+                                            host.setMicLyricsAutoSync(true)
+                                            host.triggerMicLyricsCalibration()
+                                        } else {
+                                            requestMicAndEnable()
+                                        }
+                                    } else {
+                                        host.setMicLyricsAutoSync(false)
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            )
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                val deviceLabel = when {
+                                    micState.bluetoothConnected && !micState.deviceName.isNullOrBlank() ->
+                                        "接続中: ${micState.deviceName}"
+                                    micState.bluetoothConnected -> "Bluetooth 出力中"
+                                    else -> "Bluetooth 未接続"
+                                }
+                                Text(
+                                    text = "$deviceLabel · 自動補正 ${formatOffsetMs(micState.autoOffsetMs)}",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (micState.autoOffsetMs != 0) Color(0xFF7CE8A0) else Color.White.copy(alpha = 0.78f),
+                                )
+                                if (micState.statusText.isNotBlank()) {
+                                    Text(
+                                        text = micState.statusText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.55f),
+                                    )
+                                }
+                                if (micState.autoOffsetMs != 0 && offsetMs != 0) {
+                                    Text(
+                                        text = "合計適用オフセット: ${formatOffsetMs(offsetMs + micState.autoOffsetMs)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.65f),
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = if (micState.measuring) 0.10f else 0.16f))
+                                    .clickable(enabled = !micState.measuring) {
+                                        haptics.play(Haptic.Tap)
+                                        if (micState.hasPermission) {
+                                            host.triggerMicLyricsCalibration()
+                                        } else {
+                                            requestMicAndMeasure()
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (micState.measuring) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (micState.measuring) "マイクで測定中..." else "今すぐマイクで測定",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                )
+                            }
+
+                            if (micState.autoOffsetMs != 0) {
+                                Text(
+                                    text = "自動クリア",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White.copy(alpha = 0.10f))
+                                        .clickable {
+                                            haptics.play(Haptic.Tap)
+                                            host.clearAutoLyricsOffset()
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -279,3 +452,9 @@ private fun formatOffset(offsetMs: Int): String = String.format(
     "%+.1f s",
     offsetMs / 1_000f,
 )
+
+private fun formatOffsetMs(offsetMs: Int): String = when {
+    offsetMs == 0 -> "0 ms"
+    offsetMs > 0 -> "+$offsetMs ms"
+    else -> "$offsetMs ms"
+}

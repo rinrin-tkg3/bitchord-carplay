@@ -680,22 +680,30 @@ internal fun CurrentLyricStrip(
  * and a value captured there and a stamp read later in the frame could belong
  * to two different readings, which is the very mismatch this exists to stop.
  */
+private val ZeroOffsetState = object : State<Int> {
+    override val value: Int = 0
+}
+
 @Stable
 internal class LyricPlayhead(
     private val position: PlaybackPosition,
     private val offsetMs: State<Int>,
+    private val autoOffsetMs: State<Int> = ZeroOffsetState,
 ) {
-    val positionMs: Long get() = adjustedLyricsPosition(position.positionMs, offsetMs.value)
+    private val totalOffsetMs: Int get() = offsetMs.value + autoOffsetMs.value
+
+    val positionMs: Long get() = adjustedLyricsPosition(position.positionMs, totalOffsetMs)
 
     val sampledAtNanos: Long get() = position.sampledAtNanos
 
     /**
      * Changes whenever the lyrics are meant to jump: the player seeking, or the
-     * reader moving the lyrics offset — which shifts every reading at once, and
-     * without saying so would look like a reading gone wrong.
+     * reader (or Bluetooth acoustic calibrator) moving the lyrics offset — which
+     * shifts every reading at once, and without saying so would look like a
+     * reading gone wrong.
      */
     val discontinuity: Long
-        get() = (position.sampledSeeks.toLong() shl 32) or (offsetMs.value.toLong() and 0xFFFF_FFFFL)
+        get() = (position.sampledSeeks.toLong() shl 32) or (totalOffsetMs.toLong() and 0xFFFF_FFFFL)
 
     fun reading(isPlaying: Boolean): LyricClockReading {
         val sampledAt = sampledAtNanos
@@ -711,7 +719,8 @@ internal class LyricPlayhead(
 @Composable
 internal fun rememberLyricPlayhead(position: PlaybackPosition): LyricPlayhead {
     val offset = PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle()
-    return remember(position, offset) { LyricPlayhead(position, offset) }
+    val autoOffset = PlayerSettings.autoAcousticLyricsOffsetMs.collectAsStateWithLifecycle()
+    return remember(position, offset, autoOffset) { LyricPlayhead(position, offset, autoOffset) }
 }
 
 private fun nanosToMs(nanos: Long): Double = nanos / 1_000_000.0

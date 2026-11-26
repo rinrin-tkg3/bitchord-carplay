@@ -296,6 +296,7 @@ object InnertubeParser {
         val header = carousel.o("header").o("musicCarouselShelfBasicHeaderRenderer")
         val title = header.o("title").runs()
         val strapline = header.o("strapline").runs()
+        val numItemsPerColumn = carousel.s("numItemsPerColumn")?.toIntOrNull()
         val contents = carousel.a("contents").orEmpty()
         val parsed = contents.mapNotNull { item ->
             parseTwoRowItem(item.o("musicTwoRowItemRenderer"))
@@ -315,7 +316,13 @@ object InnertubeParser {
         if (items.isEmpty()) return null
         val shelfTitle = title.ifBlank { "For you" }
         val fromList = contents.firstOrNull().o("musicResponsiveListItemRenderer") != null
-        return HomeShelf(shelfTitle, items, strapline, layout = shelfLayoutFor(shelfTitle, items, fromList))
+        return HomeShelf(
+            title = shelfTitle,
+            items = items,
+            subtitle = strapline,
+            layout = shelfLayoutFor(shelfTitle, items, fromList, numItemsPerColumn),
+            numItemsPerColumn = numItemsPerColumn,
+        )
     }
 
     private fun plainShelf(shelf: JsonObject): HomeShelf? {
@@ -1003,6 +1010,7 @@ object InnertubeParser {
             thumbnailUrl = thumbnails.best(),
             videoId = null,
             browseId = browseId,
+            isArtist = true,
         )
     }
 
@@ -1253,6 +1261,45 @@ object InnertubeParser {
     }
 
     /**
+     * Checks `account/account_menu` for YouTube Music Premium entitlement:
+     * returns `false` if YouTube explicitly shows a "Get Music Premium" upsell link,
+     * `true` if a Premium/membership icon without upsell is present, or `null` if unknown.
+     */
+    fun parseIsPremium(response: JsonElement): Boolean? {
+        val items = collectRenderers(response, "compactLinkRenderer")
+        if (items.isEmpty()) return null
+        var sawUpsell = false
+        var sawPaidMembership = false
+        for (item in items) {
+            val iconType = item.o("icon").s("iconType").orEmpty()
+            val browseId = item.o("navigationEndpoint").o("browseEndpoint").s("browseId").orEmpty()
+            val url = item.o("navigationEndpoint").o("urlEndpoint").s("url").orEmpty()
+            val title = item.o("title").runs()
+            if (browseId == "SPunlimited" ||
+                "music_premium" in url.lowercase(Locale.ROOT) ||
+                title.contains("Get Music Premium", ignoreCase = true) ||
+                title.contains("Music Premium に登録", ignoreCase = true) ||
+                title.contains("Premium に登録", ignoreCase = true)
+            ) {
+                sawUpsell = true
+            }
+            if (iconType == "MONETIZATION_ON" ||
+                iconType == "YOUTUBE_MUSIC_PREMIUM" ||
+                iconType == "MUSIC_PREMIUM" ||
+                browseId == "SPpaid_memberships" ||
+                "paid_memberships" in url.lowercase(Locale.ROOT)
+            ) {
+                sawPaidMembership = true
+            }
+        }
+        return when {
+            sawUpsell -> false
+            sawPaidMembership -> true
+            else -> null
+        }
+    }
+
+    /**
      * The channels a switcher response offers, in the order YouTube lists them.
      *
      * Read by scanning for `accountItem` rather than by walking a fixed path:
@@ -1327,7 +1374,27 @@ object InnertubeParser {
      * [preferVideo] is the other way round: a pair comes back as its music
      * video, for a queue that plays on from a video.
      */
-    fun parseWatchQueue(root: JsonElement, preferAudio: Boolean = false, preferVideo: Boolean = false): List<Song> {
+    /**
+     * One page of a YouTube Music watch/radio queue (`next` response), along with
+     * the server-provided continuation token and automix endpoint so AutoPlay follows
+     * YouTube Music's exact radio progression rather than re-querying from scratch.
+     */
+    data class WatchQueuePage(
+        val songs: List<Song>,
+        val continuation: String? = null,
+        val playlistId: String? = null,
+        val automixPlaylistId: String? = null,
+        val automixParams: String? = null,
+    )
+
+    fun parseWatchQueue(root: JsonElement, preferAudio: Boolean = false, preferVideo: Boolean = false): List<Song> =
+        parseWatchQueuePage(root, preferAudio = preferAudio, preferVideo = preferVideo).songs
+
+    fun parseWatchQueuePage(
+        root: JsonElement,
+        preferAudio: Boolean = false,
+        preferVideo: Boolean = false,
+    ): WatchQueuePage {
         val out = LinkedHashMap<String, Song>()
         // Each pair stands in the queue as one row: the audio half where
         // there is one, and the other half dropped.
@@ -1350,7 +1417,33 @@ object InnertubeParser {
             val song = panelSong(replacements[foundId] ?: found) ?: return@forEach
             out[song.videoId] = song
         }
-        return out.values.toList()
+
+        val panel = collectRenderers(root, "playlistPanelRenderer").firstOrNull()
+            ?: collectRenderers(root, "playlistPanelContinuation").firstOrNull()
+        val playlistId = panel.s("playlistId")
+
+        val continuation = collectRenderers(panel ?: root, "nextRadioContinuationData")
+            .firstOrNull().s("continuation")
+            ?: collectRenderers(panel ?: root, "nextContinuationData")
+                .firstOrNull().s("continuation")
+            ?: continuationToken(panel ?: root)
+
+        val automixEndpoint = collectRenderers(panel ?: root, "automixPreviewVideoRenderer")
+            .firstOrNull()
+            .o("content")
+            .o("automixPlaylistVideoRenderer")
+            .o("navigationEndpoint")
+            .o("watchPlaylistEndpoint")
+        val automixPlaylistId = automixEndpoint.s("playlistId")
+        val automixParams = automixEndpoint.s("params")
+
+        return WatchQueuePage(
+            songs = out.values.toList(),
+            continuation = continuation,
+            playlistId = playlistId,
+            automixPlaylistId = automixPlaylistId,
+            automixParams = automixParams,
+        )
     }
 
     /** One row of a watch queue as a [Song], or null for a row with no id or title. */
@@ -1702,6 +1795,14 @@ object InnertubeParser {
         ) {
             return null
         }
+        val thumbCrop = renderer.o("thumbnailRenderer").o("musicThumbnailRenderer").s("thumbnailCrop")
+        val pageType = endpoint.o("browseEndpoint")
+            .o("browseEndpointContextSupportedConfigs")
+            .o("browseEndpointContextMusicConfig")
+            .s("pageType").orEmpty()
+        val isArtist = thumbCrop == "MUSIC_THUMBNAIL_CROP_CIRCLE" ||
+            "ARTIST" in pageType ||
+            resolvedBrowseId?.startsWith("UC") == true
         return ShelfItem(
             title = title,
             subtitle = subtitle,
@@ -1709,6 +1810,7 @@ object InnertubeParser {
             videoId = videoId,
             browseId = resolvedBrowseId,
             isVideo = isVideo,
+            isArtist = isArtist,
         )
     }
 

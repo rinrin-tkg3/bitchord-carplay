@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import androidx.media3.common.Player
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.auth.AuthStore
+import com.music.bitchord.data.ai.SmartMatchVerifier
 import com.music.bitchord.data.canvas.SpotifyToken
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.lyrics.LyricsSource
@@ -282,6 +283,13 @@ object AppSettings {
     val autoDownloadMaxStorageMb = MutableStateFlow(2000)
     val autoDownloadOnlyWhenCharging = MutableStateFlow(false)
     val autoDownloadWifiOnly = MutableStateFlow(true)
+
+    /** Optional LLM semantic verifier for Smart Download & Lyrics matching. */
+    val aiMatchVerifierEnabled = MutableStateFlow(false)
+    val aiMatchProvider = MutableStateFlow(SmartMatchVerifier.Provider.GEMINI)
+    val aiMatchApiKey = MutableStateFlow("")
+    val aiMatchBaseUrl = MutableStateFlow(SmartMatchVerifier.Provider.GEMINI.defaultBaseUrl)
+    val aiMatchModel = MutableStateFlow(SmartMatchVerifier.Provider.GEMINI.defaultModel)
 
     /**
      * Keep every liked song downloaded: the account's Liked Music is fetched
@@ -574,7 +582,7 @@ object AppSettings {
     val swipeToPlayNext = MutableStateFlow(false)
 
     /** Once a song has been suggested or played this session, AutoPlay won't offer it again. */
-    val dontRepeatSuggestions = MutableStateFlow(false)
+    val dontRepeatSuggestions = MutableStateFlow(true)
 
     /** Music videos play as their audio version — see [com.music.bitchord.playback.MusicOnlyPlayback]. */
     val preferMusicOnly = MutableStateFlow(false)
@@ -629,6 +637,12 @@ object AppSettings {
 
     /** Positive values delay synced lyrics; negative values bring them forward. */
     val lyricsOffsetMs = MutableStateFlow(0)
+
+    /** Periodically measure Bluetooth acoustic delay via Android mic to auto-compensate lyrics. */
+    val micLyricsAutoSync = MutableStateFlow(false)
+
+    /** Runtime acoustic latency compensation (ms) applied on top of [lyricsOffsetMs]. */
+    val autoAcousticLyricsOffsetMs = MutableStateFlow(0)
 
     /**
      * Which language the lyrics translate button translates *into*.
@@ -1140,6 +1154,20 @@ object AppSettings {
         autoDownloadMaxStorageMb.value = prefs.getInt(KEY_AUTO_DOWNLOAD_MAX_STORAGE_MB, 2000)
         autoDownloadOnlyWhenCharging.value = prefs.getBoolean(KEY_AUTO_DOWNLOAD_ONLY_CHARGING, false)
         autoDownloadWifiOnly.value = prefs.getBoolean(KEY_AUTO_DOWNLOAD_WIFI_ONLY, true)
+        aiMatchVerifierEnabled.value = prefs.getBoolean(KEY_AI_MATCH_VERIFIER_ENABLED, false)
+        aiMatchProvider.value = runCatching {
+            SmartMatchVerifier.Provider.valueOf(
+                prefs.getString(KEY_AI_MATCH_PROVIDER, null) ?: SmartMatchVerifier.Provider.GEMINI.name,
+            )
+        }.getOrDefault(SmartMatchVerifier.Provider.GEMINI)
+        aiMatchApiKey.value = secret(KEY_AI_MATCH_API_KEY)
+        aiMatchBaseUrl.value = prefs.getString(KEY_AI_MATCH_BASE_URL, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: aiMatchProvider.value.defaultBaseUrl
+        aiMatchModel.value = prefs.getString(KEY_AI_MATCH_MODEL, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: aiMatchProvider.value.defaultModel
+        publishAiMatchVerifierConfig()
         downloadLikedSongs.value = prefs.getBoolean(KEY_DOWNLOAD_LIKED_SONGS, false)
         crossfadeSeconds.value = prefs.getInt(KEY_CROSSFADE, 0)
         smartFadeEnabled.value = prefs.getBoolean(KEY_SMART_FADE, false)
@@ -1209,7 +1237,7 @@ object AppSettings {
         lyricsCardLogo.value = prefs.getBoolean(KEY_LYRICS_CARD_LOGO, true)
         showQueueHistory.value = prefs.getBoolean(KEY_SHOW_QUEUE_HISTORY, false)
         swipeToPlayNext.value = prefs.getBoolean(KEY_SWIPE_TO_PLAY_NEXT, false)
-        dontRepeatSuggestions.value = prefs.getBoolean(KEY_DONT_REPEAT_SUGGESTIONS, false)
+        dontRepeatSuggestions.value = prefs.getBoolean(KEY_DONT_REPEAT_SUGGESTIONS, true)
         preferMusicOnly.value = prefs.getBoolean(KEY_PREFER_MUSIC_ONLY, false)
         hideRecents.value = prefs.getBoolean(KEY_HIDE_RECENTS, false)
         hideHomeVideos.value = prefs.getBoolean(KEY_HIDE_HOME_VIDEOS, false)
@@ -1226,6 +1254,7 @@ object AppSettings {
         lyricsBlur.value = prefs.getBoolean(KEY_LYRICS_BLUR, true)
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        micLyricsAutoSync.value = prefs.getBoolean(KEY_MIC_LYRICS_AUTO_SYNC, false)
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
         if (highPerformanceMode.value) {
             reduceAnimation.value = false
@@ -1837,6 +1866,32 @@ object AppSettings {
         prefs.edit().putInt(KEY_LYRICS_OFFSET_MS, normalized).apply()
     }
 
+    fun setMicLyricsAutoSync(value: Boolean) {
+        micLyricsAutoSync.value = value
+        prefs.edit().putBoolean(KEY_MIC_LYRICS_AUTO_SYNC, value).apply()
+        if (!value) autoAcousticLyricsOffsetMs.value = 0
+    }
+
+    fun setAutoAcousticLyricsOffsetMs(value: Int) {
+        autoAcousticLyricsOffsetMs.value = value.coerceIn(0, 3_000)
+    }
+
+    fun savedBluetoothLyricsOffset(deviceName: String): Int {
+        if (!this::prefs.isInitialized || deviceName.isBlank()) return 0
+        return prefs.getInt(KEY_BT_LYRICS_OFFSET_PREFIX + deviceName.trim(), 0).coerceIn(0, 3_000)
+    }
+
+    fun saveBluetoothLyricsOffset(deviceName: String, offsetMs: Int) {
+        if (!this::prefs.isInitialized || deviceName.isBlank()) return
+        val clamped = offsetMs.coerceIn(0, 3_000)
+        prefs.edit().putInt(KEY_BT_LYRICS_OFFSET_PREFIX + deviceName.trim(), clamped).apply()
+    }
+
+    fun clearBluetoothLyricsOffset(deviceName: String) {
+        if (!this::prefs.isInitialized || deviceName.isBlank()) return
+        prefs.edit().remove(KEY_BT_LYRICS_OFFSET_PREFIX + deviceName.trim()).apply()
+    }
+
     /** Blank restores "follow the app language"; see [translationLanguage]. */
     fun setTranslationLanguage(value: String) {
         translationLanguage.value = value
@@ -2178,6 +2233,68 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_AUTO_DOWNLOAD_WIFI_ONLY, value).apply()
     }
 
+    fun setAiMatchVerifierEnabled(value: Boolean) {
+        aiMatchVerifierEnabled.value = value
+        prefs.edit().putBoolean(KEY_AI_MATCH_VERIFIER_ENABLED, value).apply()
+        publishAiMatchVerifierConfig()
+    }
+
+    fun setAiMatchProvider(value: SmartMatchVerifier.Provider) {
+        val prev = aiMatchProvider.value
+        aiMatchProvider.value = value
+        val nextUrl = if (aiMatchBaseUrl.value.isBlank() || aiMatchBaseUrl.value == prev.defaultBaseUrl) {
+            value.defaultBaseUrl
+        } else {
+            aiMatchBaseUrl.value
+        }
+        val nextModel = if (aiMatchModel.value.isBlank() || aiMatchModel.value == prev.defaultModel) {
+            value.defaultModel
+        } else {
+            aiMatchModel.value
+        }
+        aiMatchBaseUrl.value = nextUrl
+        aiMatchModel.value = nextModel
+        prefs.edit()
+            .putString(KEY_AI_MATCH_PROVIDER, value.name)
+            .putString(KEY_AI_MATCH_BASE_URL, nextUrl)
+            .putString(KEY_AI_MATCH_MODEL, nextModel)
+            .apply()
+        publishAiMatchVerifierConfig()
+    }
+
+    fun setAiMatchApiKey(value: String) {
+        val trimmed = value.trim()
+        aiMatchApiKey.value = trimmed
+        putSecret(KEY_AI_MATCH_API_KEY, trimmed)
+        publishAiMatchVerifierConfig()
+    }
+
+    fun setAiMatchBaseUrl(value: String) {
+        val normalized = value.trim().trimEnd('/')
+        aiMatchBaseUrl.value = normalized
+        prefs.edit().putString(KEY_AI_MATCH_BASE_URL, normalized).apply()
+        publishAiMatchVerifierConfig()
+    }
+
+    fun setAiMatchModel(value: String) {
+        val normalized = value.trim()
+        aiMatchModel.value = normalized
+        prefs.edit().putString(KEY_AI_MATCH_MODEL, normalized).apply()
+        publishAiMatchVerifierConfig()
+    }
+
+    private fun publishAiMatchVerifierConfig() {
+        SmartMatchVerifier.updateConfig(
+            SmartMatchVerifier.Config(
+                enabled = aiMatchVerifierEnabled.value,
+                provider = aiMatchProvider.value,
+                apiKey = aiMatchApiKey.value,
+                baseUrl = aiMatchBaseUrl.value.ifBlank { aiMatchProvider.value.defaultBaseUrl },
+                model = aiMatchModel.value.ifBlank { aiMatchProvider.value.defaultModel },
+            ),
+        )
+    }
+
     fun setDownloadLikedSongs(value: Boolean) {
         downloadLikedSongs.value = value
         prefs.edit().putBoolean(KEY_DOWNLOAD_LIKED_SONGS, value).apply()
@@ -2506,7 +2623,7 @@ object AppSettings {
      */
     fun exportPrefs(): Map<String, Any?> {
         if (!this::prefs.isInitialized) return emptyMap()
-        return prefs.all.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL }
+        return prefs.all.filterKeys { it !in SECRETS && !isDeviceLocalKey(it) }
     }
 
     /**
@@ -2520,10 +2637,10 @@ object AppSettings {
      */
     fun importPrefs(values: Map<String, Any?>) {
         if (!this::prefs.isInitialized) return
-        val kept = prefs.all.filterKeys { it in SECRETS || it in DEVICE_LOCAL }
+        val kept = prefs.all.filterKeys { it in SECRETS || isDeviceLocalKey(it) }
         prefs.edit().apply {
             clear()
-            val incoming = values.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL }
+            val incoming = values.filterKeys { it !in SECRETS && !isDeviceLocalKey(it) }
             (kept + incoming).forEach { (key, value) ->
                 when (value) {
                     is Boolean -> putBoolean(key, value)
@@ -2539,6 +2656,9 @@ object AppSettings {
         reload()
     }
 
+    private fun isDeviceLocalKey(key: String): Boolean =
+        key in DEVICE_LOCAL || key.startsWith(KEY_BT_LYRICS_OFFSET_PREFIX)
+
     /**
      * Preferences an export must not carry — credentials, not configuration.
      * See [exportPrefs].
@@ -2550,6 +2670,7 @@ object AppSettings {
         KEY_LISTENBRAINZ_TOKEN,
         KEY_SPOTIFY_SPDC_TOKEN,
         KEY_PAXSENIX_API_KEY,
+        KEY_AI_MATCH_API_KEY,
     )
 
     /**
@@ -2608,6 +2729,11 @@ object AppSettings {
     private const val KEY_AUTO_DOWNLOAD_MAX_STORAGE_MB = "auto_download_max_storage_mb"
     private const val KEY_AUTO_DOWNLOAD_ONLY_CHARGING = "auto_download_only_charging"
     private const val KEY_AUTO_DOWNLOAD_WIFI_ONLY = "auto_download_wifi_only"
+    private const val KEY_AI_MATCH_VERIFIER_ENABLED = "ai_match_verifier_enabled"
+    private const val KEY_AI_MATCH_PROVIDER = "ai_match_provider"
+    private const val KEY_AI_MATCH_API_KEY = "ai_match_api_key"
+    private const val KEY_AI_MATCH_BASE_URL = "ai_match_base_url"
+    private const val KEY_AI_MATCH_MODEL = "ai_match_model"
     private const val KEY_DOWNLOAD_LIKED_SONGS = "download_liked_songs"
     private const val KEY_CROSSFADE = "crossfade_seconds"
     private const val KEY_SMART_FADE = "smart_fade_enabled"
@@ -2671,6 +2797,8 @@ object AppSettings {
     private const val KEY_PROGRESSIVE_BLUR = "progressive_blur"
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
+    private const val KEY_MIC_LYRICS_AUTO_SYNC = "mic_lyrics_auto_sync"
+    private const val KEY_BT_LYRICS_OFFSET_PREFIX = "bt_lyrics_offset_"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"

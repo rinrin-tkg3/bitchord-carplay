@@ -481,6 +481,8 @@ data class ShelfItem(
      * picture the player can show. Drawn as a 16:9 card, as the web player does.
      */
     val isVideo: Boolean = false,
+    /** An artist card (`UC…` channel or circular thumbnail crop), drawn as a circle like YouTube Music. */
+    val isArtist: Boolean = false,
 )
 
 /**
@@ -490,13 +492,19 @@ data class ShelfItem(
  */
 data class KeyedMix(val item: ShelfItem, val englishTitle: String)
 
-/** How a shelf's items are laid out — the web player's `ShelfLayout`, by the same rules. */
+/** How a shelf's items are laid out — matching YouTube Music's real shelf presentations. */
 enum class ShelfLayout {
-    /** Square cards in one scrolling row. */
+    /** Square cards in one scrolling row (albums, playlists, mixes, artists). */
     CARDS,
 
-    /** Track rows, four to a column — Quick picks, Listen again, Recents. */
+    /** Track rows, four to a column — Quick picks / クイック ミックス / song carousels. */
     LIST,
+
+    /** Compact 2-row horizontal grid of square thumbnails — Listen again / もう一度聴く / song thumbnail shelves. */
+    GRID_2ROW,
+
+    /** 3x3 paged square thumbnail grid — Speed dial / クイック アクセス. */
+    SPEED_DIAL,
 
     /** Widescreen cards for music videos. */
     VIDEO,
@@ -547,6 +555,8 @@ data class HomeShelf(
     val moreBrowseId: String? = null,
     val moreParams: String? = null,
     val layout: ShelfLayout = ShelfLayout.CARDS,
+    /** Explicit items-per-column hint from YouTube Music's `musicCarouselShelfRenderer`. */
+    val numItemsPerColumn: Int? = null,
 )
 
 /** These shelves without their music videos, and without any shelf that leaves empty. */
@@ -557,28 +567,64 @@ fun List<HomeShelf>.withoutVideos(): List<HomeShelf> = mapNotNull { shelf ->
 }
 
 /**
- * The layout a shelf of [items] gets, as the web player decides it: rows when
- * YouTube itself listed tracks as rows (or the shelf is Listen again, which the
- * web player shows that way), widescreen cards when most of it is videos.
+ * The layout a shelf of [items] gets, matching YouTube Music's real mobile/web layouts:
+ * - Speed dial / クイック アクセス -> 3x3 thumbnail tile grid ([ShelfLayout.SPEED_DIAL])
+ * - Quick picks / クイック ミックス / 4-row song lists -> 4-row swipeable song list ([ShelfLayout.LIST])
+ * - Listen again / もう一度聴く / 2-row compact song grids -> 2-row square thumbnail grid ([ShelfLayout.GRID_2ROW])
+ * - Video shelves -> 16:9 widescreen cards ([ShelfLayout.VIDEO])
+ * - Albums, playlists, mixes, artists -> single-row cards ([ShelfLayout.CARDS])
  */
-fun shelfLayoutFor(title: String, items: List<ShelfItem>, fromList: Boolean): ShelfLayout {
+fun shelfLayoutFor(
+    title: String,
+    items: List<ShelfItem>,
+    fromList: Boolean,
+    numItemsPerColumn: Int? = null,
+): ShelfLayout {
     if (items.isEmpty()) return ShelfLayout.CARDS
-    val first = items.first()
     val trimmed = title.trim()
-    if (fromList && first.videoId != null) return ShelfLayout.LIST
-    if (first.videoId != null && (
-            trimmed.equals("Listen again", ignoreCase = true) ||
-                trimmed.equals("もう一度聴く", ignoreCase = true) ||
-                trimmed.equals("Nghe lại", ignoreCase = true) ||
-                trimmed.equals("Quick picks", ignoreCase = true) ||
+    val hasPlayableTracks = items.any { it.videoId != null }
+    val mostlySongs = items.count { it.videoId != null && !it.isVideo } * 2 >= items.size
+
+    if (trimmed.equals("Speed dial", ignoreCase = true) ||
+        trimmed.equals("クイック アクセス", ignoreCase = true) ||
+        trimmed.equals("クイックアクセス", ignoreCase = true)
+    ) {
+        return ShelfLayout.SPEED_DIAL
+    }
+    if (items.count { it.isVideo } * 2 > items.size) return ShelfLayout.VIDEO
+
+    if (trimmed.equals("Listen again", ignoreCase = true) ||
+        trimmed.equals("もう一度聴く", ignoreCase = true) ||
+        trimmed.equals("Nghe lại", ignoreCase = true) ||
+        trimmed.equals("Forgotten favorites", ignoreCase = true) ||
+        trimmed.equals("よく聴いたお気に入りの曲", ignoreCase = true) ||
+        trimmed.equals("お気に入りの曲", ignoreCase = true)
+    ) {
+        return if (items.size >= 4) ShelfLayout.GRID_2ROW else ShelfLayout.CARDS
+    }
+
+    if (fromList && hasPlayableTracks) {
+        return if (numItemsPerColumn == 2 && items.size >= 4) ShelfLayout.GRID_2ROW else ShelfLayout.LIST
+    }
+    if (numItemsPerColumn != null && numItemsPerColumn >= 3 && hasPlayableTracks) {
+        return ShelfLayout.LIST
+    }
+    if (numItemsPerColumn == 2 && items.size >= 4) {
+        return ShelfLayout.GRID_2ROW
+    }
+    if (hasPlayableTracks && (
+            trimmed.equals("Quick picks", ignoreCase = true) ||
                 trimmed.equals("クイック ミックス", ignoreCase = true) ||
+                trimmed.equals("おすすめ", ignoreCase = true) ||
                 trimmed.equals("Lựa chọn nhanh", ignoreCase = true) ||
                 trimmed.equals("Chọn nhanh đài phát", ignoreCase = true)
             )
     ) {
         return ShelfLayout.LIST
     }
-    if (items.count { it.isVideo } * 2 > items.size) return ShelfLayout.VIDEO
+    if (mostlySongs && items.size >= 6) {
+        return ShelfLayout.GRID_2ROW
+    }
     return ShelfLayout.CARDS
 }
 

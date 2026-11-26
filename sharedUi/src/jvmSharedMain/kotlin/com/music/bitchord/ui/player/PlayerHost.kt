@@ -184,7 +184,41 @@ interface PlayerHost {
      */
     @Composable
     fun LyricsShareSheet(hazeState: HazeState, request: LyricsShareRequest, onDismiss: () -> Unit) = Unit
+
+    /** Whether microphone-based Bluetooth acoustic lyrics lag auto-compensation is available here. */
+    val micCalibrationSupported: Boolean get() = false
+
+    /** Live status of Bluetooth acoustic lyrics delay calibration. */
+    val micCalibrationState: StateFlow<MicCalibrationUi> get() = DefaultMicCalibration
+
+    /** Enable/disable automatic periodic microphone lag calibration over Bluetooth. */
+    fun setMicLyricsAutoSync(enabled: Boolean) = Unit
+
+    /** Trigger an immediate one-shot acoustic lag calibration measurement via microphone. */
+    fun triggerMicLyricsCalibration() = Unit
+
+    /** Clear the active/remembered automatic Bluetooth lag compensation back to 0 ms. */
+    fun clearAutoLyricsOffset() = Unit
+
+    /** Wraps an action with runtime microphone permission request on platforms that require one. */
+    @Composable
+    fun rememberMicPermissionRequester(onGranted: () -> Unit): () -> Unit = onGranted
 }
+
+/** Live UI snapshot for Bluetooth microphone lyrics delay compensation. */
+data class MicCalibrationUi(
+    val enabled: Boolean = false,
+    val measuring: Boolean = false,
+    val bluetoothConnected: Boolean = false,
+    val deviceName: String? = null,
+    val autoOffsetMs: Int = 0,
+    val lastConfidence: Float = 0f,
+    val statusText: String = "",
+    val hasPermission: Boolean = false,
+)
+
+private val DefaultMicCalibration = MutableStateFlow(MicCalibrationUi())
+private val ZeroIntState = MutableStateFlow(0)
 
 private val NoCast = MutableStateFlow(CastUi())
 
@@ -279,6 +313,8 @@ interface PlayerSettingsSource {
     val playerTheme: StateFlow<PlayerTheme>
     val lyricsBlur: StateFlow<Boolean>
     val lyricsOffsetMs: StateFlow<Int>
+    /** Automatic acoustic Bluetooth lag compensation (ms), added on top of [lyricsOffsetMs]. */
+    val autoAcousticLyricsOffsetMs: StateFlow<Int> get() = ZeroIntState
     val lyricsSourceOrder: StateFlow<List<LyricsSource>>
     val meteredConnection: StateFlow<Boolean?>
     /** A temporary cap over both ceilings, null when none applies — the watch's, on the phone. */

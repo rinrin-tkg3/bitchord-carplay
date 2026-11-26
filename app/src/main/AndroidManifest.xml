@@ -28,6 +28,8 @@
     <!-- Bit-perfect output: setting Android 14's preferred mixer attributes
          for a USB DAC. A normal permission, granted at install. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Optional: microphone acoustic lag measurement to auto-sync lyrics over Bluetooth car audio. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <!--

@@ -151,6 +151,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
         }
         AppSettings.init(this, authStore)
+        com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.init(this)
         // After AppSettings: fetches Automix's models as soon as Automix is on,
         // rather than waiting for the first song it would mix.
         com.music.bitchord.playback.smart.AutomixModels.install(this)
@@ -229,6 +230,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
      */
     private val coilHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .dns(com.music.bitchord.data.Http.client.dns)
             .addInterceptor { chain ->
                 chain.proceed(
                     chain.request().newBuilder()

@@ -41,15 +41,26 @@ object LocalAudioTranscoder {
             val again = getCachedFile(context, videoId)
             if (again != null) return@withLock again
 
-            transcodeInternal(context, videoId, sourceUri)
+            val dir = File(context.cacheDir, "transcoded_ios")
+            if (!dir.exists()) dir.mkdirs()
+            val destFile = File(dir, "$videoId.m4a")
+            if (transcodeFileToM4a(context, sourceUri, destFile, label = videoId)) destFile else null
         }
     }
 
-    private fun transcodeInternal(context: Context, videoId: String, sourceUri: Uri): File? {
-        val dir = File(context.cacheDir, "transcoded_ios")
-        if (!dir.exists()) dir.mkdirs()
-        val tempFile = File(dir, ".$videoId.tmp")
-        val destFile = File(dir, "$videoId.m4a")
+    /**
+     * Transcodes any locally decoded audio stream (Opus/WebM, FLAC, Vorbis, MP3, etc.)
+     * into a standard 256 kbps LC-AAC M4A file at [destFile] using Android's built-in
+     * MediaExtractor + MediaCodec + MediaMuxer pipeline.
+     */
+    fun transcodeFileToM4a(
+        context: Context,
+        sourceUri: Uri,
+        destFile: File,
+        label: String = destFile.nameWithoutExtension,
+    ): Boolean {
+        destFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        val tempFile = File(destFile.parentFile, ".${destFile.name}.tmp")
         tempFile.delete()
 
         var extractor: MediaExtractor? = null
@@ -60,7 +71,7 @@ object LocalAudioTranscoder {
         try {
             extractor = MediaExtractor()
             if (sourceUri.scheme == "file") {
-                val path = sourceUri.path ?: return null
+                val path = sourceUri.path ?: return false
                 extractor.setDataSource(path)
             } else {
                 extractor.setDataSource(context, sourceUri, null)
@@ -80,26 +91,25 @@ object LocalAudioTranscoder {
 
             if (audioTrackIndex < 0 || inputFormat == null) {
                 Log.w(TAG, "No audio track found in $sourceUri")
-                return null
+                return false
             }
 
             extractor.selectTrack(audioTrackIndex)
             val inputMime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "audio/opus"
-            val sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            var sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 48000
-            val channelCount = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            var channelCount = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else 2
 
-            // Configure Opus decoder
             decoder = MediaCodec.createDecoderByType(inputMime)
             decoder.configure(inputFormat, null, null, 0)
             decoder.start()
 
-            // Configure AAC encoder (standard LC-AAC at 192kbps)
+            // Standard LC-AAC at 256 kbps for transparent CarPlay / iOS playback
             val outputFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
-                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, 256_000)
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
             }
@@ -140,14 +150,57 @@ object LocalAudioTranscoder {
                     }
                 }
 
-                // 2. Drain decoder PCM and feed into encoder
+                // 2. Drain decoder PCM and chunk-feed into encoder (safe against BufferOverflowException)
                 if (!decoderDone) {
                     val outIndex = decoder.dequeueOutputBuffer(decBufferInfo, timeoutUs)
-                    if (outIndex >= 0) {
+                    if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = decoder.outputFormat
+                        if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channelCount = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                        }
+                    } else if (outIndex >= 0) {
                         val decBuf = decoder.getOutputBuffer(outIndex)
                         val isEos = (decBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
                         if (decBufferInfo.size > 0 && decBuf != null) {
+                            decBuf.position(decBufferInfo.offset)
+                            decBuf.limit(decBufferInfo.offset + decBufferInfo.size)
+                            val bytesPerSecond = sampleRate.toLong() * channelCount.toLong() * 2L
+                            var bytesConsumed = 0L
+
+                            while (decBuf.hasRemaining() && !encoderDone) {
+                                var encInIndex = encoder.dequeueInputBuffer(timeoutUs)
+                                while (encInIndex < 0 && !encoderDone) {
+                                    val (t, s, d) = drainEncoder(encoder, muxer, encBufferInfo, muxerTrackIndex, muxerStarted)
+                                    muxerTrackIndex = t
+                                    muxerStarted = s
+                                    if (d) encoderDone = true
+                                    if (encoderDone) break
+                                    encInIndex = encoder.dequeueInputBuffer(timeoutUs)
+                                }
+                                if (encInIndex >= 0) {
+                                    val encInBuf = encoder.getInputBuffer(encInIndex)
+                                    if (encInBuf != null) {
+                                        encInBuf.clear()
+                                        val chunkSize = minOf(decBuf.remaining(), encInBuf.remaining())
+                                        val savedLimit = decBuf.limit()
+                                        decBuf.limit(decBuf.position() + chunkSize)
+                                        encInBuf.put(decBuf)
+                                        decBuf.limit(savedLimit)
+
+                                        val chunkPtsUs = decBufferInfo.presentationTimeUs +
+                                            if (bytesPerSecond > 0L) (bytesConsumed * 1_000_000L) / bytesPerSecond else 0L
+                                        bytesConsumed += chunkSize
+                                        val isLastChunk = !decBuf.hasRemaining()
+                                        val flags = if (isEos && isLastChunk) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                                        encoder.queueInputBuffer(encInIndex, 0, chunkSize, chunkPtsUs, flags)
+                                    }
+                                }
+                            }
+                        } else if (isEos) {
                             var encInIndex = encoder.dequeueInputBuffer(timeoutUs)
                             while (encInIndex < 0 && !encoderDone) {
                                 val (t, s, d) = drainEncoder(encoder, muxer, encBufferInfo, muxerTrackIndex, muxerStarted)
@@ -157,18 +210,6 @@ object LocalAudioTranscoder {
                                 if (encoderDone) break
                                 encInIndex = encoder.dequeueInputBuffer(timeoutUs)
                             }
-                            if (encInIndex >= 0) {
-                                val encInBuf = encoder.getInputBuffer(encInIndex)
-                                if (encInBuf != null) {
-                                    decBuf.position(decBufferInfo.offset)
-                                    decBuf.limit(decBufferInfo.offset + decBufferInfo.size)
-                                    encInBuf.put(decBuf)
-                                    val flags = if (isEos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                                    encoder.queueInputBuffer(encInIndex, 0, decBufferInfo.size, decBufferInfo.presentationTimeUs, flags)
-                                }
-                            }
-                        } else if (isEos) {
-                            val encInIndex = encoder.dequeueInputBuffer(timeoutUs)
                             if (encInIndex >= 0) {
                                 encoder.queueInputBuffer(encInIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             }
@@ -192,16 +233,17 @@ object LocalAudioTranscoder {
             muxer = null
 
             if (tempFile.exists() && tempFile.length() > 1024L) {
+                if (destFile.exists()) destFile.delete()
                 if (tempFile.renameTo(destFile) || destFile.exists()) {
-                    Log.i(TAG, "Successfully transcoded $videoId to local AAC (${destFile.length()} bytes)")
-                    return destFile
+                    Log.i(TAG, "Successfully transcoded $label to local 256kbps AAC (${destFile.length()} bytes)")
+                    return true
                 }
             }
-            return null
+            return false
         } catch (e: Exception) {
-            Log.e(TAG, "Transcode failed for $videoId: ${e.message}", e)
+            Log.e(TAG, "Transcode failed for $label: ${e.message}", e)
             tempFile.delete()
-            return null
+            return false
         } finally {
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }

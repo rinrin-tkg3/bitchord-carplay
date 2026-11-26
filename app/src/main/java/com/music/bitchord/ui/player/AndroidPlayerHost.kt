@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.wear.WearBridge
+import android.Manifest
 import android.content.Context
 import android.database.ContentObserver
 import android.media.AudioManager
@@ -8,9 +9,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -27,6 +31,7 @@ import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.AudioRouting
 import com.music.bitchord.playback.AutoMixVisualFeed
+import com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.playback.audio.bitperfect.DacVolume
 import com.music.bitchord.playback.cast.CastController
@@ -91,6 +96,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val playerTheme get() = AppSettings.playerTheme
         override val lyricsBlur get() = AppSettings.lyricsBlur
         override val lyricsOffsetMs get() = AppSettings.lyricsOffsetMs
+        override val autoAcousticLyricsOffsetMs get() = AppSettings.autoAcousticLyricsOffsetMs
         override val lyricsSourceOrder get() = AppSettings.lyricsSourceOrder
         override val meteredConnection get() = AppSettings.meteredConnection
         override val streamCeilingOverride get() = AppSettings.streamCeilingOverride
@@ -278,6 +284,48 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         request: LyricsShareRequest,
         onDismiss: () -> Unit,
     ) = AndroidLyricsShareSheet(hazeState = hazeState, request = request, onDismiss = onDismiss)
+
+    override val micCalibrationSupported: Boolean get() = true
+
+    override val micCalibrationState: StateFlow<MicCalibrationUi>
+        get() = MicLyricsLatencyCalibrator.uiState
+
+    override fun setMicLyricsAutoSync(enabled: Boolean) {
+        MicLyricsLatencyCalibrator.setAutoSyncEnabled(enabled)
+    }
+
+    override fun triggerMicLyricsCalibration() {
+        MicLyricsLatencyCalibrator.triggerImmediateCalibration()
+    }
+
+    override fun clearAutoLyricsOffset() {
+        MicLyricsLatencyCalibrator.clearActiveOffset()
+    }
+
+    @Composable
+    override fun rememberMicPermissionRequester(onGranted: () -> Unit): () -> Unit {
+        val latestOnGranted by rememberUpdatedState(onGranted)
+        val launcher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            MicLyricsLatencyCalibrator.refreshPermissionAndUi()
+            if (granted) {
+                latestOnGranted()
+            } else {
+                showMessage("マイク権限が拒否されました。設定から許可すると遅延を自動補正できます")
+            }
+        }
+        return remember(launcher) {
+            {
+                if (MicLyricsLatencyCalibrator.hasRecordPermission(app)) {
+                    MicLyricsLatencyCalibrator.refreshPermissionAndUi()
+                    latestOnGranted()
+                } else {
+                    launcher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
+    }
 }
 
 /**

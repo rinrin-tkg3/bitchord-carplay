@@ -2,6 +2,7 @@ package com.music.bitchord.ui.screens
 
 import com.music.bitchord.ui.icons.SfIcons
 import com.music.bitchord.wear.WatchInstaller
+import android.Manifest
 import android.content.Context
 import androidx.annotation.StringRes
 import android.content.Intent
@@ -730,12 +731,14 @@ fun SettingsScreen(
             val autoDownloadTarget by AppSettings.autoDownloadTarget.collectAsStateWithLifecycle()
             val autoDownloadQuality by AppSettings.autoDownloadQuality.collectAsStateWithLifecycle()
             val autoDownloadMaxSongs by AppSettings.autoDownloadMaxSongs.collectAsStateWithLifecycle()
-            row(autoDownloadTitle, "auto download", "smart", "wifi", "offline", "data saver") {
+            val aiMatchEnabled by AppSettings.aiMatchVerifierEnabled.collectAsStateWithLifecycle()
+            row(autoDownloadTitle, "auto download", "smart", "wifi", "offline", "data saver", "llm", "ai") {
                 val maxLabel = if (autoDownloadMaxSongs == 0) "全曲無制限" else "最大${autoDownloadMaxSongs}曲"
+                val aiTag = if (aiMatchEnabled) " · AI照合ON" else ""
                 SettingsRow(
                     icon = Icons.Rounded.AutoAwesome,
                     title = autoDownloadTitle,
-                    subtitle = "${autoDownloadTarget.label} · $maxLabel · ${autoDownloadQuality.label}（手動実行・Wi-Fi確認）",
+                    subtitle = "${autoDownloadTarget.label} · $maxLabel · ${autoDownloadQuality.label}$aiTag（手動実行・Wi-Fi限定）",
                     value = "開く",
                     onClick = { showSmartAutoDownloadSheet = true },
                 )
@@ -1524,6 +1527,46 @@ fun SettingsScreen(
                             )
                         },
                         onClick = { AppSettings.setLyricsBlur(!lyricsBlur) },
+                    )
+                }
+                val micLyricsSync by AppSettings.micLyricsAutoSync.collectAsStateWithLifecycle()
+                val micCalState by com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.uiState.collectAsStateWithLifecycle()
+                val micPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission(),
+                ) { granted ->
+                    com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.refreshPermissionAndUi()
+                    if (granted) {
+                        com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.setAutoSyncEnabled(true)
+                    } else {
+                        Toast.makeText(context, "マイク権限を許可するとBluetooth遅延を自動補正できます", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                val toggleMicSync: (Boolean) -> Unit = { enable ->
+                    if (!enable) {
+                        com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.setAutoSyncEnabled(false)
+                    } else if (com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.hasRecordPermission(context)) {
+                        com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.setAutoSyncEnabled(true)
+                    } else {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                val micSyncTitle = "Bluetooth遅延の自動補正 (マイク)"
+                row(micSyncTitle, "lyrics", "bluetooth", "lag", "delay", "mic", "カーナビ", "歌詞", "ズレ", "補正") {
+                    val sub = buildString {
+                        append("カーナビ等のBluetooth再生時にマイクで音を聞き取り歌詞のズレを自動補正")
+                        if (micCalState.autoOffsetMs != 0) append("（現在 +${micCalState.autoOffsetMs} ms）")
+                    }
+                    SettingsRow(
+                        icon = Icons.Rounded.GraphicEq,
+                        title = micSyncTitle,
+                        subtitle = sub,
+                        trailing = {
+                            IosSwitch(
+                                checked = micLyricsSync,
+                                onCheckedChange = toggleMicSync,
+                            )
+                        },
+                        onClick = { toggleMicSync(!micLyricsSync) },
                     )
                 }
                 val lyricsSourcesTitle = stringResource(R.string.lyrics_sources)

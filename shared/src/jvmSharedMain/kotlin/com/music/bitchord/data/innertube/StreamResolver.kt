@@ -517,6 +517,8 @@ object StreamResolver {
         playRefusedUpload: Boolean = false,
     ): Stream? {
         val skip = mutableSetOf<String>()
+        var lowBitrateFallback: Stream? = null
+        val wantHigherQuality = maxKbps > 64 && !requireM4a
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
             val found = try {
                 InnerTubeXResolver.extract(videoId, maxKbps, skip, requireM4a, uploaded, premiumAudio())
@@ -524,12 +526,26 @@ object StreamResolver {
                 throw e
             } catch (e: Exception) {
                 TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
-                return null
-            } ?: return null
+                return lowBitrateFallback
+            } ?: return lowBitrateFallback
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
             if (verdict == Probe.OK) {
+                val stream = Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+                // Never settle for a stray 50kbps/70kbps stream (e.g. itag 249/250) when higher
+                // quality was requested and other clients in the catalog remain untried.
+                if (wantHigherQuality && found.kbps in 1..LOW_BITRATE_REJECT_KBPS && attempt < INNERTUBEX_ATTEMPTS - 1) {
+                    TrackLog.w(
+                        TAG,
+                        "InnerTubeX ${found.profileId} returned low bitrate ${found.kbps}kbps for $videoId; trying next client for higher quality",
+                    )
+                    if (lowBitrateFallback == null || found.kbps > lowBitrateFallback!!.kbps) {
+                        lowBitrateFallback = stream
+                    }
+                    skip += found.profileId
+                    return@repeat
+                }
                 TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
-                return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+                return stream
             }
             TrackLog.w(TAG, "InnerTubeX ${found.profileId} minted an unusable URL for $videoId: $verdict")
 
@@ -545,7 +561,7 @@ object StreamResolver {
                 askAsUpload(videoId, maxKbps, requireM4a)?.let { return it }
             }
         }
-        return null
+        return lowBitrateFallback
     }
 
     /** One ask for [videoId] as the user's own upload; a hit is remembered in [UploadedTracks]. */
@@ -600,6 +616,7 @@ object StreamResolver {
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
 
     private const val INNERTUBEX_ATTEMPTS = 3
+    private const val LOW_BITRATE_REJECT_KBPS = 85
 
     /** Logs how long [block] took, whatever it returns — a timing probe, not a control flow change. */
     private suspend inline fun <T> timed(label: String, block: suspend () -> T): T {
@@ -843,14 +860,15 @@ object StreamResolver {
      * against a first parse that costs seconds.
      */
     suspend fun signatureTimestamp(videoId: String): Int? {
+        // Prefer music.youtube.com's live ytcfg STS first: instant, zero Rhino JS overhead,
+        // and always matches the signed-in WEB_REMIX session.
+        Innertube.shellSignatureTimestamp?.let { return it }
+        if (Innertube.cookie != null) {
+            runCatching { Innertube.ensureSessionScope() }
+            Innertube.shellSignatureTimestamp?.let { return it }
+        }
         cachedSignatureTimestamp?.let { return it }
-        // NewPipe fetches the player script through the downloader [init]
-        // installs. Every other caller has already been through [resolve] or
-        // [downloadStream] by the time it gets here, which hid that this one
-        // never touched it. With Direct Source Stream a track plays from an
-        // addon and YouTube is never resolved at all, so the parse failed
-        // with no downloader, the tracker never got a timestamp, and no play
-        // reached the account's history.
+        // Fallback: NewPipe player JS extraction.
         init
         return runCatching {
             jsPlayerManager { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId) }

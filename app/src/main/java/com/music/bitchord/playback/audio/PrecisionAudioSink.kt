@@ -411,6 +411,11 @@ class PrecisionAudioSink(
             // Process normalized Float32 samples through custom DSP chain
             dspChain.process(audioBlock)
 
+            // Feed audible reference audio to Bluetooth acoustic latency calibrator (no-op when inactive)
+            if (isAudible() && configuredSampleRate > 0) {
+                MicLyricsLatencyCalibrator.onAudibleAudioBlock(audioBlock, configuredSampleRate)
+            }
+
             // Encode processed samples to target PCM output buffer (Float32 or PCM16)
             outputByteBuffer.clear()
             PcmBoundary.encode(

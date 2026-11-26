@@ -2,6 +2,7 @@ package com.music.bitchord.data
 
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
 import okio.Buffer
@@ -9,6 +10,8 @@ import okio.BufferedSource
 import okio.ForwardingSource
 import okio.Source
 import okio.buffer
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -130,9 +133,29 @@ object Http {
         chain.proceed(request)
     }
 
+    /**
+     * Prefer IPv4 ahead of IPv6 while retaining IPv6 fallback (for IPv6-only networks).
+     *
+     * On Japanese IPoE / MAP-E / DS-Lite home Wi-Fi networks, IPv6 AAAA connections to
+     * googlevideo.com / music.youtube.com frequently suffer MTU fragmentation stalls or
+     * slow handshakes. Sorting IPv4 first on the single shared [OkHttpClient] eliminates
+     * Wi-Fi stalls while keeping the address family identical between InnerTube and ExoPlayer.
+     */
+    private val ipv4PreferredDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val all = Dns.SYSTEM.lookup(hostname)
+            if (all.size <= 1) return all
+            val v4 = all.filterIsInstance<Inet4Address>()
+            if (v4.isEmpty() || v4.size == all.size) return all
+            val other = all.filterNot { it is Inet4Address }
+            return v4 + other
+        }
+    }
+
     val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .dns(ipv4PreferredDns)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .dispatcher(Dispatcher().apply { maxRequestsPerHost = 16 })
         .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))

@@ -126,6 +126,8 @@ object Innertube {
                 scope = null
                 visitorData = null
                 visitorDataIsSessionBound = false
+                shellSignatureTimestamp = null
+                detectedPremium = null
                 // The chosen channel belonged to the account that just left.
                 // A `dataSyncId` from one login sent under another's cookie is
                 // answered with 401 on every request, so it goes with it.
@@ -246,6 +248,31 @@ object Innertube {
 
     @Volatile
     private var scope: SessionScope? = null
+
+    /**
+     * Player signature timestamp (`STS`) read directly out of `music.youtube.com`'s
+     * live `ytcfg` shell — instant and guaranteed current without waiting on NewPipe's
+     * JavaScript player fetch/parse, ensuring [PlaybackTracker] always registers history.
+     */
+    @Volatile
+    var shellSignatureTimestamp: Int? = null
+        private set
+
+    /**
+     * Whether the signed-in account was positively detected as having YouTube Music
+     * Premium from `music.youtube.com` shell/account metadata, unlocking 256kbps audio
+     * automatically without requiring the user to hunt for a manual toggle.
+     */
+    @Volatile
+    var detectedPremium: Boolean? = null
+        private set
+
+    fun updateDetectedPremium(isPremium: Boolean?) {
+        if (isPremium != null) {
+            detectedPremium = isPremium
+            Log.d(TAG, "YouTube Premium entitlement detected=$isPremium")
+        }
+    }
 
     private val scopeLock = Mutex()
 
@@ -440,10 +467,16 @@ object Innertube {
         // sending it would 401 every request in the app.
         val signedIn = CONFIG_LOGGED_IN.find(html)?.groupValues?.get(1) == "true"
         val clientVersion = CONFIG_CLIENT_VERSION.find(html)?.groupValues?.get(1)
+        CONFIG_STS.find(html)?.groupValues?.get(1)?.toIntOrNull()?.let { sts ->
+            shellSignatureTimestamp = sts
+        }
         if (!signedIn) {
             Log.w(TAG, "music.youtube.com served a signed-out shell; not scoping requests")
             // Still worth the client version — that part is true either way.
             return clientVersion?.let { SessionScope(null, null, "0", it) }
+        }
+        if (CONFIG_IS_PREMIUM.containsMatchIn(html)) {
+            detectedPremium = true
         }
 
         val pageId = CONFIG_PAGE_ID.find(html)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
@@ -473,6 +506,10 @@ object Innertube {
     private val CONFIG_SESSION_INDEX = Regex(""""SESSION_INDEX"\s*:\s*"?(\d+)""")
     private val CONFIG_VISITOR_DATA = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""")
     private val CONFIG_CLIENT_VERSION = Regex(""""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"""")
+    private val CONFIG_STS = Regex(""""STS"\s*:\s*(\d+)""")
+    private val CONFIG_IS_PREMIUM = Regex(
+        """"(?:IS_PREMIUM|isPremium|HAS_UNLIMITED_ENTITLEMENT|hasUnlimitedEntitlement|IS_MUSIC_PREMIUM)"\s*:\s*true""",
+    )
 
     private const val WEB_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -642,12 +679,32 @@ object Innertube {
 
     /**
      * The watch queue that YouTube Music would play after [videoId] — the
-     * "RDAMVM" radio mix. Used to keep AutoPlay going past the last track.
+     * "RDAMVM" radio mix. Sends `enablePersistentPlaylistPanel` and
+     * `tunerSettingValue` just like the official YouTube Music web client
+     * so YouTube returns the exact server-side Up Next radio queue and its
+     * `nextRadioContinuationData` token.
      */
     suspend fun next(videoId: String): JsonObject = postMusic("next") {
         put("videoId", videoId)
         put("playlistId", "RDAMVM$videoId")
         put("isAudioOnly", true)
+        put("enablePersistentPlaylistPanel", true)
+        put("tunerSettingValue", "AUTOMIX_SETTING_NORMAL")
+    }
+
+    /**
+     * The next page of an active YouTube Music watch/radio queue, following
+     * YouTube Music's own `nextRadioContinuationData` / `nextContinuationData`
+     * token instead of re-querying from scratch on every track.
+     */
+    suspend fun nextContinuation(token: String, playlistId: String? = null): JsonObject = postMusic(
+        endpoint = "next",
+        query = mapOf("ctoken" to token, "continuation" to token, "type" to "next"),
+    ) {
+        put("continuation", token)
+        playlistId?.let { put("playlistId", it) }
+        put("isAudioOnly", true)
+        put("enablePersistentPlaylistPanel", true)
     }
 
     /**
@@ -703,6 +760,8 @@ object Innertube {
             put("playlistId", playlistId)
             params?.let { put("params", it) }
             put("isAudioOnly", true)
+            put("enablePersistentPlaylistPanel", true)
+            put("tunerSettingValue", "AUTOMIX_SETTING_NORMAL")
         }
 
     /** Timed caption transcript used as a last-resort lyrics source. */
@@ -855,28 +914,45 @@ object Innertube {
      * the same thing, it is an ambiguous request whose resolution is Google's
      * to decide.
      */
-    suspend fun pingPlayback(baseUrl: String, cpn: String) = pingStats(baseUrl, cpn) {}
+    suspend fun pingPlayback(baseUrl: String, cpn: String, durationSeconds: Long = 0L) = pingStats(baseUrl, cpn) {
+        if (durationSeconds > 0L) parameter("len", durationSeconds.toString())
+        parameter("muted", "0")
+        parameter("volume", "100")
+    }
 
     /**
      * The follow-up ping reporting how much of the track was actually heard.
      * A history entry with no watchtime behind it reads as a skip, so it
-     * carries little weight in recommendations — [seconds] is what makes the
-     * play count. `st`/`et` are the watched segment's bounds, in seconds.
+     * carries little weight in recommendations — incremental `st`/`et` segments
+     * plus `len` and `rt` mirror the official YouTube Music web client so
+     * YouTube's recommendation engine weights every listen properly.
      *
      * @param final whether this is the last report for the play, which is what
      *   lets Google close the play out rather than leave it looking abandoned.
      */
-    suspend fun pingWatchtime(baseUrl: String, cpn: String, seconds: Long, final: Boolean = false) =
-        pingStats(baseUrl, cpn) {
-            parameter("st", "0")
-            parameter("et", seconds.toString())
-            // Where the playhead is, as distinct from how much was watched.
-            // The web client sends both and they are not redundant: `et` bounds
-            // a segment, `cmt` is a position.
-            parameter("cmt", seconds.toString())
-            parameter("state", if (final) "paused" else "playing")
-            if (final) parameter("final", "1")
-        }
+    suspend fun pingWatchtime(
+        baseUrl: String,
+        cpn: String,
+        seconds: Long,
+        final: Boolean = false,
+        startSeconds: Long = 0L,
+        durationSeconds: Long = 0L,
+        elapsedRealSeconds: Double = 0.0,
+    ) = pingStats(baseUrl, cpn) {
+        val st = startSeconds.coerceIn(0L, seconds)
+        parameter("st", st.toString())
+        parameter("et", seconds.toString())
+        // Where the playhead is, as distinct from how much was watched.
+        // The web client sends both and they are not redundant: `et` bounds
+        // a segment, `cmt` is a position.
+        parameter("cmt", seconds.toString())
+        if (durationSeconds > 0L) parameter("len", durationSeconds.toString())
+        if (elapsedRealSeconds > 0.0) parameter("rt", "%.3f".format(Locale.ROOT, elapsedRealSeconds))
+        parameter("muted", "0")
+        parameter("volume", "100")
+        parameter("state", if (final) "paused" else "playing")
+        if (final) parameter("final", "1")
+    }
 
     /**
      * The `atr` ping, fired a few seconds into a play.

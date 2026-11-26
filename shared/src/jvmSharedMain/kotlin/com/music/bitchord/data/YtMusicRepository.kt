@@ -545,7 +545,9 @@ object YtMusicRepository {
 
     /** Signed-in profile for the settings header. Null when signed out. */
     suspend fun account(): Result<Account> = call("account") {
-        InnertubeParser.parseAccount(Innertube.accountMenu())
+        val response = Innertube.accountMenu()
+        Innertube.updateDetectedPremium(InnertubeParser.parseIsPremium(response))
+        InnertubeParser.parseAccount(response)
             ?: error("No account details")
     }
 
@@ -655,8 +657,45 @@ object YtMusicRepository {
      * video — a station played on from a video stays videos.
      */
     suspend fun radio(videoId: String, preferVideo: Boolean = false): Result<List<Song>> =
+        radioPage(videoId, preferVideo = preferVideo).map { it.songs }
+
+    /**
+     * Full YouTube Music watch-queue page for [videoId], including YouTube Music's
+     * server-side continuation token (`nextRadioContinuationData`) and automix endpoint.
+     */
+    suspend fun radioPage(videoId: String, preferVideo: Boolean = false): Result<InnertubeParser.WatchQueuePage> =
         call("radio:$videoId:$preferVideo") {
-            InnertubeParser.parseWatchQueue(Innertube.next(videoId), preferVideo = preferVideo)
+            InnertubeParser.parseWatchQueuePage(Innertube.next(videoId), preferVideo = preferVideo)
+        }
+
+    /**
+     * Next page of an active YouTube Music radio queue via YouTube's continuation token.
+     */
+    suspend fun radioContinuation(
+        token: String,
+        playlistId: String? = null,
+        preferVideo: Boolean = false,
+    ): Result<InnertubeParser.WatchQueuePage> =
+        call("radio:cont") {
+            InnertubeParser.parseWatchQueuePage(
+                Innertube.nextContinuation(token, playlistId = playlistId),
+                preferVideo = preferVideo,
+            )
+        }
+
+    /**
+     * Automix radio transition offered at the end of a playlist/watch panel.
+     */
+    suspend fun radioAutomix(
+        playlistId: String,
+        params: String? = null,
+        preferVideo: Boolean = false,
+    ): Result<InnertubeParser.WatchQueuePage> =
+        call("radio:automix:$playlistId") {
+            InnertubeParser.parseWatchQueuePage(
+                Innertube.nextPlaylist(playlistId = playlistId, params = params),
+                preferVideo = preferVideo,
+            )
         }
 
     /**

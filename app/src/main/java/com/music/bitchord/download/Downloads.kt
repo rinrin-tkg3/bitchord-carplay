@@ -7,6 +7,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import com.music.bitchord.data.DebugLog as Log
 import androidx.core.content.ContextCompat
+import com.music.bitchord.data.ai.SmartMatchVerifier
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.YtMusicRepository
@@ -188,13 +189,11 @@ object Downloads {
         val id = song.videoId
         val isAuto = from == "AutoDownload" || AutoDownloadManager.isQueuedForAutoDownload(id) || AutoDownloadManager.isTargetSong(id) || AutoDownloadManager.isAutoDownloaded(id)
         if (isAuto) {
-            AutoDownloadManager.markQueued(id)
-            if (AppSettings.isHotspotOnCellular(context) ||
-                AppSettings.meteredConnection.value == true
-            ) {
-                Log.i(TAG, "Refusing auto-download enqueue of $id: hotspot on cellular or metered active")
+            if (!AutoDownloadManager.checkWifiGuard(context).allowed && !servableFromCache(id)) {
+                Log.i(TAG, "Refusing Smart Download enqueue of $id: Wi-Fi guard blocked")
                 return
             }
+            AutoDownloadManager.markQueued(id)
         }
         // A copy straight out of the song cache spends no data, so the Wi-Fi
         // rule has nothing to say about it.
@@ -454,34 +453,24 @@ object Downloads {
             }
         }
 
-        // 4. Check if videoId has a known paired version
+        // 4. Check if videoId has a known paired official audio/video version (only when editions match)
         val pairedSong = runCatching {
             YtMusicRepository.cachedVideoVersion(videoId)
                 ?: YtMusicRepository.cachedAudioVersion(videoId)
         }.getOrNull()
         if (pairedSong != null && pairedSong.videoId.isNotBlank() && pairedSong.videoId != videoId) {
-            val pId = pairedSong.videoId
-            verifiedSavedUri(pId)?.let { return it }
-            val pMeta = _savedMetadata.value[pId]
-            if (pMeta != null && pMeta.uri.isNotBlank() && !isMissingLocalFile(pMeta.uri)) {
-                return pMeta.uri
+            val editionOk = title.isNullOrBlank() || TrackMatcher.areEditionsCompatible(title, pairedSong.title, artist.orEmpty(), pairedSong.artist)
+            if (editionOk) {
+                val pId = pairedSong.videoId
+                verifiedSavedUri(pId)?.let { return it }
+                val pMeta = _savedMetadata.value[pId]
+                if (pMeta != null && pMeta.uri.isNotBlank() && !isMissingLocalFile(pMeta.uri)) {
+                    return pMeta.uri
+                }
             }
         }
 
-        // 5. Match by title / artist in savedMetadata
-        if (!title.isNullOrBlank()) {
-            val normalizedTitle = title.trim().lowercase(java.util.Locale.ROOT)
-            val matchedByTitle = _savedMetadata.value.values.firstOrNull { saved ->
-                val sTitle = saved.title.trim().lowercase(java.util.Locale.ROOT)
-                val titleMatch = sTitle == normalizedTitle || sTitle.contains(normalizedTitle) || normalizedTitle.contains(sTitle)
-                val artistMatch = artist.isNullOrBlank() || saved.artist.contains(artist, ignoreCase = true) || artist.contains(saved.artist, ignoreCase = true)
-                titleMatch && artistMatch && !isMissingLocalFile(saved.uri)
-            }
-            if (matchedByTitle != null) {
-                return matchedByTitle.uri
-            }
-        }
-
+        // Exact-edition-only local fallback (never substring-match "(〇〇MIX)" or "(ソロバージョン)" to original!)
         return null
     }
 
@@ -1060,7 +1049,10 @@ object Downloads {
      */
     internal suspend fun run(context: Context, song: Song) = withContext(Dispatchers.IO) {
         val id = song.videoId
-        if (!AppSettings.downloadsAllowedNow && !servableFromCache(id)) {
+        val smartBlocked = AutoDownloadManager.isQueuedForAutoDownload(id) &&
+            !AutoDownloadManager.checkWifiGuard(context).allowed &&
+            !servableFromCache(id)
+        if (smartBlocked || (!AppSettings.downloadsAllowedNow && !servableFromCache(id))) {
             Log.i(TAG, "Download of $id skipped: connection does not allow downloads now (Wi-Fi only / metered)")
             fail(id, WIFI_ONLY_REFUSAL)
             return@withContext
@@ -1388,20 +1380,18 @@ object Downloads {
             val name = SourceRegistry.config(row.first)?.displayName ?: "its source"
             error("Couldn't download this song from $name — check that it's still connected")
         }
-        // MediaStore.Audio refuses audio/webm on affected Android versions.
-        // Keep Opus for app-private downloads, but prefer AAC-in-MP4 for exported downloads
-        // and auto-downloaded songs (for iPhone/CarPlay zero-data local playback).
-        // Only export strictly enforces M4A; auto-downloads will gracefully fall back to WebM
-        // so songs never fail to download.
+        // MediaStore.Audio refuses audio/webm on affected Android versions, so only
+        // exported downloads ask for M4A. Private & Smart Downloads always keep the
+        // exact native best stream (Opus / FLAC) — LocalAudioTranscoder converts
+        // locally to 256kbps M4A on demand when streaming to iPhone / CarPlay.
         val isExport = AppSettings.exportDownloads.value
-        val isAutoDownload = AutoDownloadManager.isQueuedForAutoDownload(track.videoId)
-        val requireM4a = isExport || isAutoDownload
+        val requireM4a = isExport
         val strictM4a = false
         val stream = try {
             StreamResolver.resolveForDownload(track.videoId, quality.maxKbps, requireM4a = requireM4a, strictM4a = strictM4a)
         } catch (e: Exception) {
-            Log.w(TAG, "Direct resolveForDownload failed for ${track.videoId} ('${track.title}'); trying alternative / search fallback...", e)
-            resolveAlternativeDownloadStream(track, quality, requireM4a, strictM4a) ?: throw e
+            Log.w(TAG, "Direct resolveForDownload failed for ${track.videoId} ('${track.title}'); trying verified alternative...", e)
+            resolveAlternativeDownloadStream(track, quality) ?: throw e
         }
         val isM4a = stream.downloadExtension == "m4a"
         return Route(
@@ -1415,13 +1405,34 @@ object Downloads {
         )
     }
 
-private suspend fun resolveAlternativeDownloadStream(
+    private suspend fun resolveAlternativeDownloadStream(
         track: Song,
         quality: DownloadQuality,
-        requireM4a: Boolean,
-        strictM4a: Boolean,
     ): StreamResolver.Stream? {
-        // 1. Try YouTube Music version switch (official video / audio pair)
+        val target = TrackMatcher.targetOf(track)
+
+        suspend fun verifyCandidate(cand: Song): Boolean {
+            if (cand.videoId.isBlank() || cand.videoId == track.videoId) return false
+            if (!TrackMatcher.areEditionsCompatible(target.title, cand.title, target.artist, cand.artist)) {
+                Log.d(TAG, "Rejected alternative '${cand.title}' for '${target.title}': edition mismatch")
+                return false
+            }
+            val score = TrackMatcher.score(cand, target, strictDuration = true) ?: run {
+                Log.d(TAG, "Rejected alternative '${cand.title}' (${cand.durationText}) for '${target.title}' (${track.durationText}): strict score failed")
+                return false
+            }
+            if (score <= 0) return false
+            if (SmartMatchVerifier.isConfigured()) {
+                val verdict = SmartMatchVerifier.verifyTrackMatch(target, cand)
+                if (verdict != null && !verdict.sameRecording) {
+                    Log.i(TAG, "LLM rejected alternative '${cand.title}' for '${target.title}': ${verdict.reason}")
+                    return false
+                }
+            }
+            return true
+        }
+
+        // 1. Try YouTube Music official video / audio paired version (strictly verified)
         val paired = runCatching {
             YtMusicRepository.cachedVideoVersion(track.videoId)
                 ?: YtMusicRepository.cachedAudioVersion(track.videoId)
@@ -1429,18 +1440,17 @@ private suspend fun resolveAlternativeDownloadStream(
                 ?: YtMusicRepository.resolveAudio(track)
         }.getOrNull()
 
-        if (paired != null && paired.videoId.isNotBlank() && paired.videoId != track.videoId) {
+        if (paired != null && verifyCandidate(paired)) {
             val s = runCatching {
                 StreamResolver.resolveForDownload(paired.videoId, quality.maxKbps, requireM4a = false, strictM4a = false)
             }.getOrNull()
             if (s != null) {
-                Log.i(TAG, "Resolved alternative download stream for '${track.title}' via paired version ${paired.videoId}")
+                Log.i(TAG, "Resolved verified paired stream for '${track.title}' -> ${paired.videoId}")
                 return s
             }
         }
 
-        // 2. Search fallback using TrackMatcher target and queries
-        val target = TrackMatcher.targetOf(track)
+        // 2. Strict search fallback (NO blind firstOrNull! Rejects wrong mix / solo / TV-size / short cuts)
         for (query in TrackMatcher.queries(target)) {
             val candidates = runCatching {
                 YtMusicRepository.search(query, SearchFilter.SONGS).getOrNull()
@@ -1449,22 +1459,24 @@ private suspend fun resolveAlternativeDownloadStream(
                     .orEmpty()
             }.getOrDefault(emptyList())
 
-            val best = TrackMatcher.best(candidates, target)
-                ?: TrackMatcher.bestOfficialAudioForVideo(candidates, target)
-                ?: candidates.firstOrNull { it.videoId != track.videoId && it.title.isNotBlank() }
+            val strictRanked = candidates
+                .mapNotNull { cand -> TrackMatcher.score(cand, target, strictDuration = true)?.let { cand to it } }
+                .sortedByDescending { it.second }
+                .map { it.first }
 
-            if (best != null && best.videoId.isNotBlank() && best.videoId != track.videoId) {
+            for (cand in strictRanked.take(3)) {
+                if (!verifyCandidate(cand)) continue
                 val s = runCatching {
-                    StreamResolver.resolveForDownload(best.videoId, quality.maxKbps, requireM4a = false, strictM4a = false)
+                    StreamResolver.resolveForDownload(cand.videoId, quality.maxKbps, requireM4a = false, strictM4a = false)
                 }.getOrNull()
                 if (s != null) {
-                    Log.i(TAG, "Resolved alternative download stream for '${track.title}' via query '$query' -> ${best.videoId}")
+                    Log.i(TAG, "Resolved verified alternative stream for '${track.title}' via '$query' -> ${cand.videoId} ('${cand.title}')")
                     return s
                 }
             }
         }
 
-        // 3. Search fallback for official music video
+        // 3. Strict official music video fallback (still requires strict TrackMatcher + optional LLM verify)
         val videoCandidates = runCatching {
             YtMusicRepository.search("${track.title} ${track.artist}", SearchFilter.VIDEOS).getOrNull()
                 ?.filterIsInstance<SearchResult.Track>()
@@ -1472,15 +1484,18 @@ private suspend fun resolveAlternativeDownloadStream(
                 .orEmpty()
         }.getOrDefault(emptyList())
 
-        val bestVideo = TrackMatcher.best(videoCandidates, target)
-            ?: videoCandidates.firstOrNull { it.videoId != track.videoId && it.title.isNotBlank() }
+        val strictVideos = videoCandidates
+            .mapNotNull { cand -> TrackMatcher.score(cand, target, strictDuration = true)?.let { cand to it } }
+            .sortedByDescending { it.second }
+            .map { it.first }
 
-        if (bestVideo != null && bestVideo.videoId.isNotBlank() && bestVideo.videoId != track.videoId) {
+        for (cand in strictVideos.take(2)) {
+            if (!verifyCandidate(cand)) continue
             val s = runCatching {
-                StreamResolver.resolveForDownload(bestVideo.videoId, quality.maxKbps, requireM4a = false, strictM4a = false)
+                StreamResolver.resolveForDownload(cand.videoId, quality.maxKbps, requireM4a = false, strictM4a = false)
             }.getOrNull()
             if (s != null) {
-                Log.i(TAG, "Resolved alternative download stream for '${track.title}' via video search -> ${bestVideo.videoId}")
+                Log.i(TAG, "Resolved verified video fallback for '${track.title}' -> ${cand.videoId} ('${cand.title}')")
                 return s
             }
         }

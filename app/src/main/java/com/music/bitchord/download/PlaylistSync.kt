@@ -231,10 +231,13 @@ object PlaylistSync {
         if (approved || likedOnly) running.lock() else if (!running.tryLock()) return
         try {
             if (!storageWritable(context)) return
+            if (AppSettings.wifiOnlyDownloads.value && !AutoDownloadManager.checkWifiGuard(context).allowed) return
             var whole = true
             if (!likedOnly && AppSettings.syncDownloadedPlaylists.value) {
                 for (id in Downloads.collections.value.keys) {
-                    if (!AppSettings.syncDownloadedPlaylists.value || !AppSettings.downloadsAllowedNow) {
+                    if (!AppSettings.syncDownloadedPlaylists.value || !AppSettings.downloadsAllowedNow ||
+                        (AppSettings.wifiOnlyDownloads.value && !AutoDownloadManager.checkWifiGuard(context).allowed)
+                    ) {
                         whole = false
                         break
                     }

@@ -233,8 +233,11 @@ object LyricsRepository {
             LyricsSource.MEGALOBIZ -> Megalobiz.lyrics(title, artist)
             LyricsSource.GENIUS -> Genius.lyrics(title, artist)
         }
-        // An instrumental's "pure music, please enjoy" is no lyrics, whoever relays it.
-        return found?.takeUnless(KuGou::isInstrumentalNotice)
+        // Reject instrumental-only notices, garbled/binary payloads (such as LSD),
+        // and extreme timestamp-vs-duration mismatches across all providers.
+        return found
+            ?.takeUnless(KuGou::isInstrumentalNotice)
+            ?.takeIf { LyricsSanity.isValidLines(it, durationMs) }
     }
 
     /**

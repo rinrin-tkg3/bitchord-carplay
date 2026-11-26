@@ -2,48 +2,48 @@ package com.music.bitchord.playback
 
 import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.listentogether.ListenTogether
+import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.SearchFilter
 import com.music.bitchord.data.model.SearchResult
-import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.QueueCoordinator.asQueueEntry
-import kotlinx.coroutines.CancellationException
 
-/** Most AutoPlay-suggested tracks kept queued ahead of the current one at once. */
-const val MAX_QUEUED_AUTOPLAY = 10
+/**
+ * Most AutoPlay-suggested tracks kept queued ahead of the current one at once.
+ * Matches YouTube Music's real Up Next / Radio batch size so the queue advances
+ * cleanly through YouTube Music's own continuation chain without re-seeding loops.
+ */
+const val MAX_QUEUED_AUTOPLAY = 25
+
+/**
+ * Carries YouTube Music's active Up Next radio / automix continuation state across
+ * queue top-ups so AutoPlay follows the exact server-side YouTube Music recommendation
+ * stream instead of restarting `RDAMVM<current>` from scratch on every track.
+ */
+data class AutoplayRadioSession(
+    val seedVideoId: String,
+    val playlistId: String? = null,
+    val continuation: String? = null,
+    val automixPlaylistId: String? = null,
+    val automixParams: String? = null,
+    val preferVideo: Boolean = false,
+)
+
+data class AutoplayBatch(
+    val songs: List<Song>,
+    val nextSession: AutoplayRadioSession?,
+)
 
 /**
  * Whether AutoPlay is on for the music this device is playing.
- *
- * In a party it is the party's setting and not this phone's: AutoPlay is shared
- * there, so one member's preference cannot be what decides. [localPreference] is
- * `AppSettings.autoplay` and applies everywhere else.
- *
- * Shared by the playback service and by every surface that draws the toggle,
- * because they went their own ways once and the result was a button that lied:
- * the player read the local preference while the service obeyed the party's, so
- * a listener could sit under "AutoPlay on" getting no suggestions at all, press
- * it, and watch the label stay exactly as it was.
  */
 fun autoplayEnabledFor(party: ListenTogether.State, localPreference: Boolean): Boolean =
     if (party.inParty) party.playback.autoplayEnabled else localPreference
 
 /**
  * The one device in a party that tops the queue up, or null if there is none.
- *
- * Everybody runs this over the same membership and gets the same answer, which
- * is what stops five phones appending five different sets of suggestions to one
- * queue. The host supplies while it is connected; otherwise the lowest member id
- * takes over, chosen for being stable rather than for meaning anything.
- *
- * Except in a party locked to its host, where there is no stand-in. The server
- * refuses a `queueAdd` from a listener outright — `host_only`, whatever the
- * listener believes it is doing — so electing one produced a control that was
- * always refused, an error on that listener's phone and suggestions for nobody.
- * Returning null instead lets AutoPlay wait for the host, which is what the
- * party's own policy already says should happen.
  */
 fun autoplaySupplierId(party: ListenTogether.State): String? {
     if (!party.inParty) return null
@@ -57,11 +57,6 @@ fun autoplaySupplierId(party: ListenTogether.State): String? {
 
 /**
  * Whether AutoPlay should forget its last seed and try the current track again.
- *
- * A completed load normally leaves its seed behind to de-duplicate the several
- * player callbacks caused by one queue edit. If that edit leaves the current
- * track with nothing after it, however, the seed is no longer useful: keeping
- * it would make an enabled AutoPlay queue stay empty forever.
  */
 fun autoplayQueueNeedsRefresh(
     enabled: Boolean,
@@ -92,29 +87,98 @@ suspend fun youtubeSeedFor(song: Song): String? {
 }
 
 /**
- * Loads, de-duplicates and resolves one AutoPlay batch. The playback service is
- * the only caller for the AutoPlay toggle; the player UI's explicit radio start
- * uses this same helper for its initial station batch.
+ * Loads the next batch of AutoPlay songs using YouTube Music's EXACT server-side
+ * Up Next / Radio continuation & automix algorithm (no artificial per-artist caps,
+ * no local re-ranking — only deduplicating tracks already in [existing]).
  */
-suspend fun loadAutoplayTracks(
+suspend fun loadAutoplayBatch(
     existing: List<Song>,
     seedSong: Song,
+    session: AutoplayRadioSession? = null,
     limit: Int = MAX_QUEUED_AUTOPLAY,
-): Result<List<Song>> {
-    val seed = youtubeSeedFor(seedSong) ?: return Result.success(emptyList())
-    // A music video plays on with music videos, as YouTube Music does — unless
-    // they would only be converted again, when the station's songs are the answer.
-    val videos = seedSong.isVideo && seed == seedSong.videoId && !MusicOnlyPlayback.isActive()
-    val related = YtMusicRepository.radio(seed, preferVideo = videos).getOrElse { return Result.failure(it) }
-    val extra = QueueBuilder.extend(existing, related, limit, preferVideos = videos)
-    if (extra.isEmpty()) return Result.success(emptyList())
+): Result<AutoplayBatch> {
+    val seed = youtubeSeedFor(seedSong) ?: return Result.success(AutoplayBatch(emptyList(), null))
+    val videos = session?.preferVideo
+        ?: (seedSong.isVideo && seed == seedSong.videoId && !MusicOnlyPlayback.isActive())
 
-    return Result.success(extra.map {
+    // 1. Continue the active YouTube Music radio/automix chain when available
+    val pageResult = when {
+        session?.continuation != null ->
+            YtMusicRepository.radioContinuation(
+                token = session.continuation,
+                playlistId = session.playlistId,
+                preferVideo = videos,
+            )
+        session?.automixPlaylistId != null ->
+            YtMusicRepository.radioAutomix(
+                playlistId = session.automixPlaylistId,
+                params = session.automixParams,
+                preferVideo = videos,
+            )
+        else ->
+            YtMusicRepository.radioPage(seed, preferVideo = videos)
+    }
+
+    var page = pageResult.getOrElse { return Result.failure(it) }
+    var extra = QueueBuilder.extendExact(existing, page.songs, limit)
+
+    // 2. If the continuation token returned only already-played songs, step into automix
+    //    (if offered by YT Music) or open a fresh radio page for the current seed track.
+    if (extra.isEmpty() && page.automixPlaylistId != null && page.automixPlaylistId != session?.automixPlaylistId) {
+        val automixPage = YtMusicRepository.radioAutomix(
+            playlistId = page.automixPlaylistId!!,
+            params = page.automixParams,
+            preferVideo = videos,
+        ).getOrNull()
+        if (automixPage != null) {
+            page = automixPage
+            extra = QueueBuilder.extendExact(existing, page.songs, limit)
+        }
+    }
+
+    if (extra.isEmpty() && session != null) {
+        val freshPage = YtMusicRepository.radioPage(seed, preferVideo = videos).getOrNull()
+        if (freshPage != null) {
+            page = freshPage
+            extra = QueueBuilder.extendExact(existing, page.songs, limit)
+        }
+    }
+
+    val nextSession = if (page.continuation != null || page.automixPlaylistId != null) {
+        AutoplayRadioSession(
+            seedVideoId = session?.seedVideoId ?: seed,
+            playlistId = page.playlistId ?: session?.playlistId,
+            continuation = page.continuation,
+            automixPlaylistId = page.automixPlaylistId,
+            automixParams = page.automixParams,
+            preferVideo = videos,
+        )
+    } else {
+        null
+    }
+
+    val tagged = extra.map {
         it.copy(
             radioName = seedSong.radioName,
             playbackSource = seedSong.playbackSource,
             playbackSourceType = seedSong.playbackSourceType,
             playbackSourceId = seedSong.playbackSourceId,
         ).asQueueEntry(QueueTier.AUTOPLAY)
-    })
+    }
+    return Result.success(AutoplayBatch(songs = tagged, nextSession = nextSession))
 }
+
+/**
+ * Loads, de-duplicates and resolves one AutoPlay batch using YouTube Music's exact
+ * radio ordering (used by explicit radio start and callers that don't track a session).
+ */
+suspend fun loadAutoplayTracks(
+    existing: List<Song>,
+    seedSong: Song,
+    limit: Int = MAX_QUEUED_AUTOPLAY,
+): Result<List<Song>> = loadAutoplayBatch(
+    existing = existing,
+    seedSong = seedSong,
+    session = null,
+    limit = limit,
+).map { it.songs }

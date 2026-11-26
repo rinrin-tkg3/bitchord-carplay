@@ -100,9 +100,21 @@ object TrackMatcher {
         return out.distinct()
     }
 
-    /** The title with the packaging taken off, version markers kept. */
+    /** The title with the packaging taken off, version markers kept (internal prefixes stripped for search). */
     internal fun searchableTitle(title: String, artist: String = ""): String =
-        parseTitle(title, artist).let { (it.words + it.versions).joinToString(" ") }
+        parseTitle(title, artist).let { parts ->
+            val queryVersions = parts.versions.mapNotNull { v ->
+                when {
+                    v == "cut:tvsize" -> "tv size"
+                    v == "cut:gamesize" -> "game size"
+                    v == "cut:short" -> "short"
+                    v.startsWith("edition:") -> v.removePrefix("edition:")
+                        .takeIf { it.isNotBlank() && !it.all(Char::isDigit) }
+                    else -> v
+                }
+            }
+            (parts.words + queryVersions).distinct().joinToString(" ")
+        }
 
     /** The first credited artist — who a catalogue is most likely to file the track under. */
     internal fun primaryArtist(artist: String): String {
@@ -204,7 +216,7 @@ object TrackMatcher {
      * and the next source — ultimately YouTube, which by definition has the
      * track — still plays what the user asked for.
      */
-    fun score(candidate: Song, target: Target): Int? {
+    fun score(candidate: Song, target: Target, strictDuration: Boolean = false): Int? {
         val wanted = parseTitle(target.title, target.artist)
         val got = parseTitle(candidate.title, candidate.artist)
         if (wanted.core.isBlank() || got.core.isBlank()) return null
@@ -224,20 +236,6 @@ object TrackMatcher {
             else -> wanted.core.contains(got.core) || got.core.contains(wanted.core)
         }
         if (!isTitleMatch) return null
-        // Direction matters both ways round: asking for the album cut must not
-        // land on the live take, and asking for the live take must not land on
-        // the album cut. Markers living on the release rather than the row come
-        // in two kinds. A wanted take found on the album completes the row
-        // (Tidal's "KALYANI" + "KALYANI (Remix)"), but only ever in that
-        // direction. The no-vocal takes are bidirectional instead: a row from
-        // an "INSTRUMENTAL EDITION" album *is* the instrumental even when its
-        // title says nothing, so it must neither stand in for the vocal nor be
-        // refused its own instrumental request. Anything else on an album
-        // ("Party Mix 2024", "Deluxe Version") is compilation naming and is
-        // rightly ignored in both directions.
-        // Only markers the request asked for are taken from the album: the
-        // rest of an album name ("Song (Remixes)", "MTV Unplugged") describes
-        // the release, and adding it would refuse the right row.
         val albumMarks = albumVersionMarkers(candidate.albumName)
         val effectiveVersions = got.versions + (albumMarks intersect NOVOCAL_TAKES) +
             (albumMarks intersect wanted.versions)
@@ -247,15 +245,9 @@ object TrackMatcher {
         val duration = durationScore(
             target.durationSec,
             secondsOf(candidate.durationText),
-            // A music video may carry a long visual intro or outro. That drift
-            // is credible only when the catalogue row names the same artist;
-            // duration must never make an unrelated artist into the song.
-            // YouTube does not reliably label official music videos as video
-            // rows (square release artwork is common), so the flag cannot be
-            // the only way through the wider window. Exact title/version plus
-            // a shared artist is strong enough; a different artist still gets
-            // the ordinary 30-second ceiling below.
-            allowVideoDrift = creditedArtist != null,
+            allowVideoDrift = !strictDuration && creditedArtist != null,
+            strict = strictDuration,
+            targetIsVideo = target.isVideo,
         ) ?: return null
         val artist = creditedArtist
         // The credits don't merely differ in spelling, they name different
@@ -358,6 +350,24 @@ object TrackMatcher {
      */
     fun matches(candidate: Song, title: String, artist: String, durationSec: Int? = null): Boolean =
         score(candidate, Target(title, artist, durationSec)) != null
+
+    /**
+     * Extracts normalized edition/version markers from [title] (e.g. MIX, Solo, TV Size,
+     * Short, Acoustic, Live, Remix, Off-vocal), preserving Japanese qualifiers so
+     * "(花陽ソロバージョン)" != "(穂乃果ソロバージョン)" and "(〇〇MIX)" != Original.
+     */
+    fun editionMarkersOf(title: String, artist: String = ""): Set<String> =
+        parseTitle(title, artist).versions
+
+    /**
+     * Whether two titles describe compatible editions/cuts of a song.
+     * Used by downloads and lyrics providers to block Original vs MIX/Solo/Short/TV-size mismatches.
+     */
+    fun areEditionsCompatible(targetTitle: String, candidateTitle: String, targetArtist: String = "", candidateArtist: String = ""): Boolean {
+        val wanted = parseTitle(targetTitle, targetArtist).versions
+        val got = parseTitle(candidateTitle, candidateArtist).versions
+        return wanted == got
+    }
 
     // ── Title ───────────────────────────────────────────────────────────────
 
@@ -498,15 +508,116 @@ object TrackMatcher {
             .map { it.replace(NON_ALNUM, "") }
             .filter { it.isNotEmpty() }
         if (words.isEmpty()) return
-        if (words.joinToString("") in NEUTRAL_SEGMENTS) return
+        val joined = words.joinToString("")
+        if (joined in NEUTRAL_SEGMENTS) return
+        // Ignore Japanese "CV.○○" / "歌:○○" voice-actor credit asides unless they explicitly
+        // also name a solo/mix/short/arrange version.
+        val isPlainCvAside = (words.firstOrNull() == "cv" || joined.startsWith("cv")) &&
+            VERSION_COMPOUND_MARKERS.none { it in joined } &&
+            words.none { it in VERSION_WORDS }
+        if (isPlainCvAside) {
+            context += words.filter { (it.length > 2 || containsCJKChar(it)) && it !in NOISE_WORDS }
+            return
+        }
+
         val marks = words.filter { it in VERSION_WORDS }
-        if (marks.isNotEmpty()) {
-            versions += marks
+        val compoundMatched = VERSION_COMPOUND_MARKERS.any { marker ->
+            marker in joined && !isNeutralCompound(joined, marker)
+        }
+        if (marks.isNotEmpty() || compoundMatched) {
+            // Canonicalize equivalent length/cut spellings (e.g. "TVサイズ" == "TV Size",
+            // "ショートバージョン" == "Short Ver.").
+            val canonicalCut = canonicalCutMarker(joined)
+            if (canonicalCut != null) {
+                versions += canonicalCut
+                return
+            }
+            if (marks.isNotEmpty()) {
+                versions += marks
+            }
+            // No-vocal takes ("絆ノ奇跡 -Instrumental-") and numbered parts ("Part 1")
+            // identify themselves via their take token alone — their surrounding words
+            // are the song title or a part number, NOT a distinct mix/solo qualifier.
+            val isNoVocalOnly = marks.isNotEmpty() && marks.all { it in NOVOCAL_TAKES }
+            val isStructuralPart = marks.isNotEmpty() && marks.all { it == "part" || it == "pt" || it == "chapter" }
+            if (isNoVocalOnly || isStructuralPart) {
+                return
+            }
+            // Preserve the qualifier when a segment names a SPECIFIC edition/mix/solo
+            // (e.g. "花陽ソロバージョン" vs "穂乃果ソロバージョン", "○○MIX" vs "△△MIX",
+            // "ピアノアレンジ" vs "バンドアレンジ"), while keeping bare single English
+            // markers like "(Live)" or "(Remix)" or "(Acoustic)" clean for existing callers.
+            val qualifiers = words
+                .map { stripGenericVersionSuffix(it) }
+                .filter {
+                    it.isNotEmpty() &&
+                        !it.all(Char::isDigit) &&
+                        it !in VERSION_WORDS &&
+                        it !in NOISE_WORDS &&
+                        it !in EDITION_FILLER
+                }
+            if (qualifiers.isNotEmpty()) {
+                val sig = qualifiers.joinToString("")
+                // Only add qualifier signature when it identifies a distinct mix/solo/arrange/version
+                // (skip venue names like "live at wembley" where "at" is a preposition).
+                val isVenuePhrase = words.any { it == "live" || it == "concert" } && words.any { it == "at" || it == "in" || it == "from" }
+                if (!isVenuePhrase && sig.isNotEmpty()) {
+                    versions += "edition:$sig"
+                }
+            } else if (marks.isEmpty() && compoundMatched) {
+                versions += "edition:$joined"
+            }
             return
         }
         // A single CJK syllable is a whole title: the length gate exists
         // for Latin glue words and must not drop it.
         context += words.filter { (it.length > 2 || containsCJKChar(it)) && it !in NOISE_WORDS }
+    }
+
+    private fun isNeutralCompound(joined: String, marker: String): Boolean {
+        if (joined in NEUTRAL_SEGMENTS) return true
+        // Avoid false positives on ordinary English words like "originalmix" or "fullversion"
+        // or "remaster" or "from..."
+        if (marker == "ver" && (joined.contains("cover") || joined.contains("forever") || joined.contains("never") || joined.contains("over") || joined.contains("river") || joined.contains("silver") || joined.contains("ever") || joined.contains("universe") || joined.contains("version"))) {
+            // "version" is handled explicitly by its own marker/neutral check
+            return !joined.endsWith("ver") && !joined.contains("version")
+        }
+        if (marker == "inst" && (joined.contains("against") || joined.contains("instead") || joined.contains("instant"))) {
+            return true
+        }
+        if (marker == "live" && (joined.contains("alive") || joined.contains("deliver") || joined.contains("olive"))) {
+            return true
+        }
+        if (marker == "mix" && (joined == "originalmix" || joined == "radiomix" || joined == "albummix" || joined == "singlemix" || joined == "stereomix")) {
+            return true
+        }
+        if (marker == "edit" && (joined == "radioedit" || joined == "singleedit" || joined == "albumedit")) {
+            return true
+        }
+        if (marker == "short" && joined.contains("shorts")) return false
+        return false
+    }
+
+    private fun canonicalCutMarker(joined: String): String? = when {
+        joined in setOf("tvsize", "tvサイズ", "tvver", "tvversion", "テレビサイズ", "tvショート", "tvshort", "animesize", "アニメサイズ", "animever", "アニメver", "アニメバージョン") ->
+            "cut:tvsize"
+        joined in setOf("gamesize", "ゲームサイズ", "gamever", "gameversion", "ゲームver", "ゲームバージョン", "gameedit") ->
+            "cut:gamesize"
+        joined in setOf("short", "shortver", "shortversion", "shortedit", "ショート", "ショートver", "ショートバージョン", "ショートサイズ", "shortsize", "onechorus", "1chorus", "ワンコーラス", "half", "halfsize", "ハーフサイズ", "preview", "digest", "ダイジェスト", "teaser", "cmver", "cmsize") ->
+            "cut:short"
+        joined in setOf("offvocal", "オフボーカル", "offvocalver", "offvocalversion", "カラオケ", "karaoke", "instrumental", "inst", "インスト", "インストゥルメンタル", "lessvocal", "minusone") ->
+            "instrumental"
+        else -> null
+    }
+
+    private fun stripGenericVersionSuffix(word: String): String {
+        var s = word
+        for (suffix in GENERIC_EDITION_SUFFIXES) {
+            if (s.length > suffix.length && s.endsWith(suffix)) {
+                s = s.dropLast(suffix.length)
+            }
+        }
+        return s
     }
 
     /**
@@ -751,12 +862,25 @@ object TrackMatcher {
      * consulted when both sides state a runtime — most module rows do, and a
      * queue row usually does.
      */
-    private fun durationScore(wanted: Int?, got: Int?, allowVideoDrift: Boolean = false): Int? {
+    private fun durationScore(
+        wanted: Int?,
+        got: Int?,
+        allowVideoDrift: Boolean = false,
+        strict: Boolean = false,
+        targetIsVideo: Boolean = false,
+    ): Int? {
         if (wanted == null || got == null) return 0
         val drift = abs(wanted - got)
+        // Always reject extreme length ratios on audio tracks (e.g. 1:30 short cut vs 4:00 full song)
+        val longer = maxOf(wanted, got)
+        val shorter = minOf(wanted, got)
+        if (!targetIsVideo && longer >= 120 && shorter.toDouble() / longer.toDouble() < 0.65) {
+            return null
+        }
+        val limit = if (strict) STRICT_DURATION_LIMIT_SEC else DURATION_LIMIT_SEC
         return when {
-            drift > DURATION_LIMIT_SEC && allowVideoDrift && drift <= VIDEO_DURATION_LIMIT_SEC -> 0
-            drift > DURATION_LIMIT_SEC -> null
+            drift > limit && allowVideoDrift && drift <= VIDEO_DURATION_LIMIT_SEC -> 0
+            drift > limit -> null
             drift <= DURATION_TIGHT_SEC -> DURATION_TIGHT
             else -> DURATION_LOOSE
         }
@@ -856,6 +980,7 @@ object TrackMatcher {
      * enough to rule out an extended cut or a full-album upload.
      */
     const val DURATION_LIMIT_SEC = 30
+    const val STRICT_DURATION_LIMIT_SEC = 12
 
     /**
      * Whether two runtimes differ by more than [DURATION_LIMIT_SEC], meaning
@@ -952,15 +1077,45 @@ object TrackMatcher {
         // remotely the recording anybody asked for.
         "vocals", "vocal", "acapella", "acappella", "backing", "stems", "stem",
         "cover", "demo", "reprise", "remake", "rework", "extended", "edit",
-        "version", "mix", "dub", "vip", "session", "sessions",
+        "version", "ver", "mix", "dub", "vip", "session", "sessions",
+        "solo", "duet", "arrange", "arrangement", "rearrange", "piano", "guitar",
+        "band", "ballad", "orchestra", "bossa", "jazz", "rock", "club", "eurobeat",
+        "short", "tv", "tvsize", "game", "gamesize", "size", "half", "preview",
+        "digest", "teaser", "offvocal", "inst", "lessvocal", "another", "special",
         "sped", "slowed", "reverb", "nightcore", "lofi", "orchestral", "symphonic",
         "part", "pt", "chapter",
         // Non-Latin spellings of the same takes. Without these a `カバー` or
         // `カラオケ` row carries no version marker and scores as the original.
-        "カバー", "カラオケ", "リミックス", "ライブ", "アコースティック",
-        "インスト", "バージョン", "歌ってみた", "踊ってみた", "弾いてみた",
+        "カバー", "カラオケ", "リミックス", "ミックス", "ライブ", "アコースティック",
+        "インスト", "オフボーカル", "バージョン", "ソロ", "デュエット", "合唱",
+        "ショート", "サイズ", "テレビサイズ", "ゲームサイズ", "アニメサイズ",
+        "ワンコーラス", "ハーフ", "ダイジェスト", "アレンジ", "リアレンジ",
+        "ピアノ", "ギター", "バンド", "バラード", "オーケストラ", "アナザー",
+        "歌ってみた", "踊ってみた", "弾いてみた", "チップチューン",
         "翻唱", "现场", "混音",
         "커버", "라이브", "리믹스",
+    )
+
+    /**
+     * Substring markers for unspaced Japanese / compound bracketed edition tags
+     * such as "(花陽ソロバージョン)", "(○○MIX)", "(TVサイズ)", "(ショートver.)".
+     */
+    private val VERSION_COMPOUND_MARKERS = setOf(
+        "ソロ", "ミックス", "リミックス", "バージョン", "ショート", "サイズ",
+        "アレンジ", "ピアノ", "アコースティック", "オフボーカル", "インスト",
+        "カラオケ", "バラード", "オーケストラ", "ワンコーラス", "ダイジェスト",
+        "デュエット", "カバー", "ライブ", "歌ってみた", "弾いてみた", "チップチューン",
+        "mix", "remix", "solo", "short", "tvsize", "gamesize", "offvocal",
+        "acoustic", "arrange", "ballad", "piano", "karaoke", "inst", "ver", "version",
+    )
+
+    private val EDITION_FILLER = setOf(
+        "version", "ver", "バージョン", "edition", "エディション", "edit", "エディット",
+        "only", "from", "the", "of", "for", "by", "with", "and",
+    )
+
+    private val GENERIC_EDITION_SUFFIXES = listOf(
+        "バージョン", "ヴァージョン", "エディション", "version", "ver",
     )
 
     /**
@@ -995,7 +1150,9 @@ object TrackMatcher {
         "albumversion", "originalversion", "originalmix", "singleversion",
         "radioversion", "radioedit", "stereoversion", "monoversion",
         "studioversion", "fullversion", "standardversion", "explicitversion",
-        "deluxeversion", "originaltrack",
+        "deluxeversion", "originaltrack", "fullver", "fullsize",
+        "フルバージョン", "フルver", "フルサイズ", "オリジナルバージョン", "オリジナルミックス",
+        "アルバムバージョン", "シングルバージョン",
     )
 
     /** Where YouTube Music prints a type instead of an artist: "… — Música". */

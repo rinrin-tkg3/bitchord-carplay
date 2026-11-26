@@ -3,6 +3,7 @@ package com.music.bitchord.data.sources
 import android.net.Uri
 import android.util.Log
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.data.ai.SmartMatchVerifier
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
@@ -1197,6 +1198,29 @@ object SourceResolver {
                     )
                 }
                 matches = sameLength
+            }
+            if (strictLength && SmartMatchVerifier.isConfigured() && matches.isNotEmpty()) {
+                val targetHasEdition = TrackMatcher.editionMarkersOf(matchOn.title).isNotEmpty()
+                val verified = mutableListOf<Song>()
+                for (cand in matches.take(3)) {
+                    val needsLlm = targetHasEdition ||
+                        TrackMatcher.editionMarkersOf(cand.title).isNotEmpty() ||
+                        !cand.title.trim().equals(matchOn.title.trim(), ignoreCase = true)
+                    if (!needsLlm) {
+                        verified += cand
+                    } else {
+                        val verdict = SmartMatchVerifier.verifyTrackMatch(matchOn, cand)
+                        if (verdict == null || verdict.sameRecording) {
+                            verified += cand
+                        } else {
+                            TrackLog.i(
+                                TAG,
+                                "${source.displayName}: LLM rejected '${cand.title}' for '${matchOn.title}': ${verdict.reason}",
+                            )
+                        }
+                    }
+                }
+                matches = verified
             }
             if (matches.isEmpty()) continue
             return streamBest(

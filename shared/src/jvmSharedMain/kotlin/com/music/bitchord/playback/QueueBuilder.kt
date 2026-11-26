@@ -82,6 +82,37 @@ object QueueBuilder {
     }
 
     /**
+     * Exact YouTube Music queue extension: preserves YouTube Music's own server-side
+     * track selection and ranking order with NO artificial per-artist caps or reshuffling,
+     * only deduplicating tracks already present in [existing] (including audio/video twins).
+     */
+    fun extendExact(
+        existing: List<Song>,
+        candidates: List<Song>,
+        limit: Int,
+        preferVideos: Boolean = false,
+    ): List<Song> {
+        val taken = existing.toMutableList()
+        val out = mutableListOf<Song>()
+
+        val songsOnly = candidates.filterNot { it.isVideo }
+        val videosOnly = candidates.filter { it.isVideo }
+        val ordered = when {
+            preferVideos && videosOnly.size >= MIN_VIDEO_STATION -> videosOnly
+            preferVideos -> candidates
+            else -> songsOnly.ifEmpty { candidates }
+        }
+
+        for (candidate in ordered) {
+            if (out.size >= limit) break
+            if (taken.any { isSameRecording(it, candidate) }) continue
+            taken += candidate
+            out += candidate
+        }
+        return out
+    }
+
+    /**
      * Whether two entries are the same recording. Ids differ between the audio
      * and video cuts of a track, which is exactly the case id equality misses.
      */

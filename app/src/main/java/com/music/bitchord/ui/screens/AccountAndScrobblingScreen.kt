@@ -100,13 +100,18 @@ fun AccountAndScrobblingScreen(
                 // With the account because it is a claim about the account: only a
                 // signed-in Premium session is offered the higher Opus rung.
                 RowDivider()
+                val autoPremiumDetected = com.music.bitchord.data.innertube.Innertube.detectedPremium == true
                 SettingsRow(
                     icon = SfIcons.AutoAwesome,
                     title = stringResource(R.string.youtube_premium_audio),
-                    subtitle = stringResource(R.string.youtube_premium_audio_subtitle),
+                    subtitle = if (autoPremiumDetected) {
+                        "YouTube Music Premium を自動検出済み（高音質 256kbps を自動優先します）"
+                    } else {
+                        stringResource(R.string.youtube_premium_audio_subtitle)
+                    },
                     trailing = {
                         IosSwitch(
-                            checked = youtubePremiumAudio,
+                            checked = youtubePremiumAudio || autoPremiumDetected,
                             onCheckedChange = AppSettings::setYoutubePremiumAudio,
                         )
                     },

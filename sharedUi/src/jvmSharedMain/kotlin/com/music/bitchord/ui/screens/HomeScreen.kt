@@ -263,66 +263,15 @@ fun HomeScreen(
     }
 }
 
-/** Recents mirrors the artist page's top-tracks pager; other shelves use square cards. */
-private fun isQuickPicksTitle(title: String): Boolean {
-    val t = title.trim()
-    return t.equals("Quick picks", ignoreCase = true) ||
-        t.equals("クイック ミックス", ignoreCase = true) ||
-        t.equals("おすすめ", ignoreCase = true) ||
-        t.equals("あなたへのおすすめ", ignoreCase = true) ||
-        t.equals("For you", ignoreCase = true) ||
-        t.equals("Lựa chọn nhanh", ignoreCase = true) ||
-        t.equals("Chọn nhanh đài phát", ignoreCase = true)
-}
-
-private fun buildQuickAccessItems(
-    shelves: List<HomeShelf>,
-    recommendedShelf: HomeShelf?,
-): List<ShelfItem> {
-    val recentsShelf = shelves.firstOrNull { it.title.equals(RECENTS_TITLE, ignoreCase = true) }
-    val otherShelves = shelves.filter { it !== recommendedShelf && it !== recentsShelf }
-
-    val songs = buildList {
-        recentsShelf?.items?.forEach(::add)
-        otherShelves.forEach { shelf ->
-            shelf.items.filter { it.videoId != null && !it.isVideo }.forEach(::add)
-        }
-        recommendedShelf?.items?.drop(4)?.forEach(::add)
-        recommendedShelf?.items?.take(4)?.forEach(::add)
-    }
-    val collections = buildList {
-        otherShelves.forEach { shelf ->
-            shelf.items.filter { it.browseId != null && !it.isVideo }.forEach(::add)
-        }
-    }
-
-    val seen = HashSet<String>()
-    val result = ArrayList<ShelfItem>(18)
-    var sIdx = 0
-    var cIdx = 0
-    // Interleave tracks and browsable albums/playlists/artists like YouTube Music's Speed Dial.
-    val pattern = booleanArrayOf(true, false, false, true, true, false, false, false, false)
-    var step = 0
-    while (result.size < 18 && (sIdx < songs.size || cIdx < collections.size)) {
-        val preferSong = pattern[step % pattern.size]
-        step++
-        val candidate = if (preferSong && sIdx < songs.size) {
-            songs[sIdx++]
-        } else if (!preferSong && cIdx < collections.size) {
-            collections[cIdx++]
-        } else if (sIdx < songs.size) {
-            songs[sIdx++]
-        } else {
-            collections[cIdx++]
-        }
-        val key = candidate.videoId ?: candidate.browseId ?: candidate.title
-        if (seen.add(key)) {
-            result.add(candidate)
-        }
-    }
-    return result
-}
-
+/**
+ * Renders YouTube Music's real `FEmusic_home` shelves in YouTube Music's exact order
+ * and visual presentation:
+ * - [ShelfLayout.SPEED_DIAL]: 3×3 paged square thumbnail grid (クイック アクセス / Speed dial)
+ * - [ShelfLayout.LIST]: 4-row swipeable song list with 52dp square thumbnails (クイック ミックス / Quick picks)
+ * - [ShelfLayout.GRID_2ROW]: 2-row compact square thumbnail grid (もう一度聴く / Listen again & song-thumbnail shelves)
+ * - [ShelfLayout.VIDEO]: 16:9 widescreen video cards
+ * - [ShelfLayout.CARDS]: sleek square cards (or circular artist avatars) for albums, playlists, mixes, and artists
+ */
 private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
     shelves: List<HomeShelf>,
     listenerName: String? = null,
@@ -336,75 +285,230 @@ private fun androidx.compose.foundation.lazy.LazyListScope.itemsIndexedShelves(
 ) {
     if (shelves.isEmpty()) return
 
-    // 1. Top shelf: おすすめ (Quick picks / recommended tracks 4-row pager)
-    val recommendedShelf = shelves.firstOrNull { isQuickPicksTitle(it.title) }
-        ?: shelves.firstOrNull {
-            it.layout == ShelfLayout.LIST && !it.title.equals(RECENTS_TITLE, ignoreCase = true)
-        }
-        ?: shelves.firstOrNull { shelf -> shelf.items.any { it.videoId != null } }
-        ?: shelves.first()
-
-    item(key = "top-recommended") {
-        val topShelf = recommendedShelf.copy(
-            title = "おすすめ",
-            subtitle = "",
-            layout = ShelfLayout.LIST,
-        )
-        RecentShelf(
-            shelf = topShelf,
-            onItemClick = { item -> onItemClick(item, topShelf.title) },
-            onItemLongPress = onItemLongPress,
-            currentSong = currentSong,
-            isPlaying = isPlaying,
-        )
-    }
-
-    // 2. Second shelf: クイック アクセス (3x3 paged square grid)
-    val quickAccessItems = buildQuickAccessItems(shelves, recommendedShelf)
-    if (quickAccessItems.isNotEmpty()) {
-        item(key = "quick-access-grid") {
-            QuickAccessShelf(
-                items = quickAccessItems,
-                listenerName = listenerName,
-                listenerAvatarUrl = listenerAvatarUrl,
-                onItemClick = { item -> onItemClick(item, "クイック アクセス") },
-                onItemLongPress = onItemLongPress,
-                currentSong = currentSong,
-                isPlaying = isPlaying,
-            )
-        }
-    }
-
-    // 3. Remaining shelves below
-    val remainingShelves = shelves.filter {
-        it !== recommendedShelf && !it.title.equals(RECENTS_TITLE, ignoreCase = true)
-    }
-    remainingShelves.forEachIndexed { index, shelf ->
-        item(key = shelf.title + index) {
+    shelves.forEachIndexed { index, shelf ->
+        item(key = "${shelf.layout.name}:${shelf.title}:$index") {
             val openItem: (ShelfItem) -> Unit = { item -> onItemClick(item, shelf.title) }
-            if (shelf.layout == ShelfLayout.LIST) {
-                RecentShelf(
-                    shelf = shelf,
-                    onItemClick = openItem,
-                    onItemLongPress = onItemLongPress,
-                    currentSong = currentSong,
-                    isPlaying = isPlaying,
-                )
-            } else {
-                Shelf(
-                    shelf = shelf,
-                    onItemClick = openItem,
-                    onItemLongPress = onItemLongPress,
-                    currentSong = currentSong,
-                    isPlaying = isPlaying,
-                )
+            when (shelf.layout) {
+                ShelfLayout.SPEED_DIAL -> {
+                    QuickAccessShelf(
+                        title = localizeShelfTitle(shelf.title),
+                        items = shelf.items,
+                        listenerName = listenerName,
+                        listenerAvatarUrl = listenerAvatarUrl,
+                        onItemClick = openItem,
+                        onItemLongPress = onItemLongPress,
+                        currentSong = currentSong,
+                        isPlaying = isPlaying,
+                    )
+                }
+                ShelfLayout.LIST -> {
+                    RecentShelf(
+                        shelf = shelf,
+                        onItemClick = openItem,
+                        onItemLongPress = onItemLongPress,
+                        currentSong = currentSong,
+                        isPlaying = isPlaying,
+                    )
+                }
+                ShelfLayout.GRID_2ROW -> {
+                    YouTubeMusicTwoRowGridShelf(
+                        shelf = shelf,
+                        listenerName = if (index == 0) listenerName else null,
+                        listenerAvatarUrl = if (index == 0) listenerAvatarUrl else null,
+                        onItemClick = openItem,
+                        onItemLongPress = onItemLongPress,
+                        currentSong = currentSong,
+                        isPlaying = isPlaying,
+                    )
+                }
+                ShelfLayout.VIDEO, ShelfLayout.CARDS -> {
+                    Shelf(
+                        shelf = shelf,
+                        onItemClick = openItem,
+                        onItemLongPress = onItemLongPress,
+                        currentSong = currentSong,
+                        isPlaying = isPlaying,
+                    )
+                }
             }
         }
     }
 }
 
+/**
+ * YouTube Music-style compact 2-row horizontal song/item thumbnail grid
+ * (used for "もう一度聴く / Listen again", "よく聴いたお気に入りの曲", and song-thumbnail carousels).
+ */
+@Composable
+private fun YouTubeMusicTwoRowGridShelf(
+    shelf: HomeShelf,
+    listenerName: String?,
+    listenerAvatarUrl: String?,
+    onItemClick: (ShelfItem) -> Unit,
+    onItemLongPress: ((ShelfItem) -> Unit)?,
+    currentSong: Song?,
+    isPlaying: Boolean,
+) {
+    val columns = remember(shelf.items) { shelf.items.chunked(2) }
+    val isCurrentItem = shelf.items.playingItemMatcher(currentSong)
+
+    Column(Modifier.padding(bottom = 24.dp)) {
+        if (!listenerAvatarUrl.isNullOrBlank() || !listenerName.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .padding(horizontal = PAGE_GUTTER, vertical = 10.dp)
+                    .fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (!listenerAvatarUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = listenerAvatarUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    if (!listenerName.isNullOrBlank()) {
+                        Text(
+                            text = listenerName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = localizeShelfTitle(shelf.title),
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            SectionHeader(shelf.title, shelf.subtitle)
+        }
+
+        ShelfRow(
+            contentPadding = PaddingValues(horizontal = PAGE_GUTTER),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(columns) { pair ->
+                Column(
+                    modifier = Modifier.width(YT_COMPACT_TILE_WIDTH),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    pair.forEach { item ->
+                        YouTubeMusicCompactTile(
+                            item = item,
+                            onClick = { onItemClick(item) },
+                            onLongPress = onItemLongPress?.let { { it(item) } },
+                            isCurrent = isCurrentItem(item),
+                            isPlaying = isCurrentItem(item) && isPlaying,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val YT_COMPACT_TILE_WIDTH = 112.dp
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun YouTubeMusicCompactTile(
+    item: ShelfItem,
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)?,
+    isCurrent: Boolean,
+    isPlaying: Boolean,
+) {
+    val isArtist = item.isArtist || item.browseId?.startsWith("UC") == true
+    val shape = if (isArtist) CircleShape else RoundedCornerShape(6.dp)
+    val isAuto = (item.videoId != null && item.videoId in AppUi.host.autoDownloadedIds()) ||
+        AppUi.host.isAutoDownloaded(item.videoId)
+
+    Column(
+        modifier = Modifier
+            .width(YT_COMPACT_TILE_WIDTH)
+            .longPressMenuClickable(onClick = onClick, onLongClick = onLongPress)
+            .contextClick(onLongPress),
+        horizontalAlignment = if (isArtist) Alignment.CenterHorizontally else Alignment.Start,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(YT_COMPACT_TILE_WIDTH)
+                .clip(shape)
+                .thumbnailBorder(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            AsyncImage(
+                model = item.thumbnailUrl.artworkAt(CARD_ART_PX),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (isCurrent && isPlaying) {
+                SearchPlayingBars(Modifier.align(Alignment.Center))
+            }
+            if (isAuto && !isArtist) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = 0.68f))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = "保存済",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 8.sp,
+                        ),
+                        color = Color.White,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = item.title,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = FontWeight.Medium,
+                lineHeight = 16.sp,
+            ),
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = if (isArtist) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
 @Composable
 private fun QuickAccessShelf(
+    title: String = "クイック アクセス",
     items: List<ShelfItem>,
     listenerName: String?,
     listenerAvatarUrl: String?,
@@ -413,7 +517,7 @@ private fun QuickAccessShelf(
     currentSong: Song?,
     isPlaying: Boolean,
 ) {
-    val pages = remember(items) { items.take(18).chunked(9) }
+    val pages = remember(items) { items.take(27).chunked(9) }
     val rowState = rememberLazyListState()
     val isCurrentItem = items.playingItemMatcher(currentSong)
 
@@ -459,7 +563,7 @@ private fun QuickAccessShelf(
                     )
                 }
                 Text(
-                    text = "クイック アクセス",
+                    text = title,
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 1,
@@ -738,15 +842,15 @@ fun CompactTrackRow(
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.trackArtSize(48.dp, isVideo)) {
+        Box(Modifier.trackArtSize(52.dp, isVideo)) {
             AsyncImage(
                 model = thumbnailUrl.artworkAt(ROW_ART_PX),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .matchParentSize()
-                    .clip(RoundedCornerShape(7.dp))
-                    .thumbnailBorder(RoundedCornerShape(7.dp))
+                    .clip(RoundedCornerShape(6.dp))
+                    .thumbnailBorder(RoundedCornerShape(6.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
             )
             if (isCurrent && isPlaying) SearchPlayingBars(Modifier.align(Alignment.Center))
@@ -1324,12 +1428,14 @@ internal fun ShelfCard(
                 icon = Icons.Rounded.Storage,
             )
             else -> {
+                val isArtistCard = item.isArtist || item.browseId?.startsWith("UC") == true
+                val cardShape = if (isArtistCard) CircleShape else RoundedCornerShape(8.dp)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .thumbnailBorder(RoundedCornerShape(12.dp))
+                        .clip(cardShape)
+                        .thumbnailBorder(cardShape)
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                 ) {
                     AsyncImage(

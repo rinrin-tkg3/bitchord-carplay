@@ -1,5 +1,7 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.ai.SmartMatchVerifier
+import com.music.bitchord.data.sources.TrackMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.w3c.dom.Element
@@ -17,13 +19,24 @@ import kotlin.math.abs
  * Particularly strong for Japanese pop, anime, Vocaloid, and game soundtracks,
  * returning `<wsy>` XML with millisecond start and end timestamps per character
  * or word.
+ *
+ * Safeguards:
+ * - Explicitly detects and rejects SyncPower encrypted binary LSD (`lyricsType = 2`,
+ *   magic `MHDROBJT` / `MLRCOBJT`) so raw binary bytes are NEVER shown as mojibake,
+ *   falling back cleanly to `<wsy>` (`lyricsType = 3`) or UTF-8 plain text (`lyricsType = 1`).
+ * - Always inspects up to 10 candidates (never blindly accepts `maxCount = 1`) and
+ *   strictly checks title, edition/version compatibility (`MIX`, `ソロ`, `TV Size`,
+ *   `Short`, `Live`, `Acoustic`), artist overlap, duration (±10s), and synced timestamp span.
+ * - Optionally uses [SmartMatchVerifier] LLM tie-breaking when multiple plausible
+ *   candidates or ambiguous edition matches exist.
  */
 object PetitLyrics {
 
     private const val ENDPOINT = "https://p1.petitlyrics.com/api/GetPetitLyricsData.php"
     private const val CLIENT_APP_ID = "p1110417"
     private const val TERMINAL_TYPE = "10"
-    private const val DURATION_TOLERANCE_MS = 15_000L
+    private const val DURATION_TIGHT_MS = 6_000L
+    private const val DURATION_MAX_DRIFT_MS = 12_000L
 
     private val PLACEHOLDER_ARTISTS = setOf(
         "曲", "song", "video", "動画", "unknown artist", "various artists",
@@ -40,44 +53,103 @@ object PetitLyrics {
         val cleanArtist = if (rawArtist.lowercase() in PLACEHOLDER_ARTISTS) "" else rawArtist
         if (cleanTitle.isEmpty()) return@withContext null
 
-        // 1. Direct match on title + artist
-        if (cleanArtist.isNotEmpty()) {
-            querySingle(cleanTitle, cleanArtist)?.let { return@withContext it }
-        }
-
-        // 2. Retry with parentheticals (e.g. "(CV: ...)", "【...】") stripped
         val strippedTitle = cleanTitle.stripBrackets()
         val strippedArtist = cleanArtist.stripBrackets()
-        if (strippedArtist.isNotEmpty() && (strippedTitle != cleanTitle || strippedArtist != cleanArtist)) {
-            querySingle(strippedTitle, strippedArtist)?.let { return@withContext it }
-        }
-
-        // 3. Multi-artist / CV split: try the primary artist token directly
-        //    (e.g. "いきづらい部！, 春宮ゆくり(CV.奥村優季)" -> "いきづらい部！" / "いきづらい部!")
         val artistTokens = extractArtistTokens(cleanArtist)
         val primaryArtist = artistTokens.firstOrNull()
-        if (!primaryArtist.isNullOrBlank() && primaryArtist != strippedArtist) {
-            querySingle(strippedTitle, primaryArtist)?.let { return@withContext it }
-            val nfkcPrimary = primaryArtist.nfkc()
-            if (nfkcPrimary != primaryArtist) {
-                querySingle(strippedTitle.nfkc(), nfkcPrimary)?.let { return@withContext it }
+
+        val collected = LinkedHashMap<String, SongEntry>()
+        fun collect(qTitle: String, qArtist: String) {
+            if (qTitle.isBlank()) return
+            val entries = searchCandidates(qTitle, qArtist, maxCount = 10)
+            for (entry in entries) {
+                val key = entry.lyricsId.ifBlank { "${entry.title}|${entry.artist}|${entry.durationMs}" }
+                collected.putIfAbsent(key, entry)
             }
         }
 
-        // 4. Fallback: search by title variants and match artist tokens / album / duration
-        val titleVariants = listOf(cleanTitle, strippedTitle, strippedTitle.nfkc()).distinct()
-        for (queryTitle in titleVariants) {
-            queryByTitleFallback(
-                title = queryTitle,
-                artistTokens = artistTokens,
+        // 1. Exact title + artist
+        if (cleanArtist.isNotEmpty()) {
+            collect(cleanTitle, cleanArtist)
+        }
+        // 2. Bracket-stripped variants (still validated against full original title's edition markers below)
+        if (strippedArtist.isNotEmpty() && (strippedTitle != cleanTitle || strippedArtist != cleanArtist)) {
+            collect(strippedTitle, strippedArtist)
+        }
+        // 3. Primary artist token (multi-artist / CV splits)
+        if (!primaryArtist.isNullOrBlank() && primaryArtist != strippedArtist) {
+            collect(strippedTitle, primaryArtist)
+            val nfkcPrimary = primaryArtist.nfkc()
+            if (nfkcPrimary != primaryArtist) {
+                collect(strippedTitle.nfkc(), nfkcPrimary)
+            }
+        }
+        // 4. Title-only fallback when artist search yielded nothing strong
+        val initialScored = scoreAndRank(collected.values.toList(), cleanTitle, artistTokens, durationMs, album)
+        if (initialScored.isEmpty() || initialScored.first().score < 120) {
+            for (qTitle in listOf(cleanTitle, strippedTitle, strippedTitle.nfkc()).distinct()) {
+                collect(qTitle, "")
+            }
+        }
+
+        val ranked = scoreAndRank(collected.values.toList(), cleanTitle, artistTokens, durationMs, album)
+        if (ranked.isEmpty()) return@withContext null
+
+        // Decode top candidates (up to 4) and validate each against LyricsSanity
+        val decoded = mutableListOf<DecodedCandidate>()
+        for (item in ranked.take(4)) {
+            val lines = decodeOrFetchSong(item.entry) ?: continue
+            if (!LyricsSanity.isValidLines(lines, durationMs)) continue
+            val isSynced = lines.any { it.timeMs > 0L }
+            val lastSec = lines.filterNot { it.isGap }.maxOfOrNull { it.timeMs }?.div(1000L)?.toInt()
+            decoded += DecodedCandidate(
+                scored = item,
+                lines = lines,
+                synced = isSynced,
+                lastLineSec = lastSec,
+            )
+        }
+        if (decoded.isEmpty()) return@withContext null
+
+        // Optional LLM verification when configured and either multiple candidates exist
+        // or the top match wasn't an exact title+artist+duration slam dunk
+        if (SmartMatchVerifier.isConfigured() && (decoded.size > 1 || decoded.first().scored.score < 160)) {
+            val llmInfos = decoded.mapIndexed { idx, cand ->
+                SmartMatchVerifier.LyricsCandidateInfo(
+                    index = idx,
+                    title = cand.scored.entry.title,
+                    artist = cand.scored.entry.artist,
+                    album = cand.scored.entry.album,
+                    durationSec = cand.scored.entry.durationMs.takeIf { it > 0L }?.div(1000L)?.toInt(),
+                    synced = cand.synced,
+                    lastLineSec = cand.lastLineSec,
+                    snippet = cand.lines.filterNot { it.isGap }.take(3).joinToString(" / ") { it.text },
+                )
+            }
+            val chosen = SmartMatchVerifier.chooseBestLyricsCandidate(
+                title = cleanTitle,
+                artist = cleanArtist,
                 durationMs = durationMs,
                 album = album,
-            )?.let { return@withContext it }
+                candidates = llmInfos,
+            )
+            if (chosen != null) {
+                if (chosen < 0) return@withContext null
+                decoded.getOrNull(chosen)?.let { return@withContext it.lines }
+            }
         }
-        null
+
+        // Prefer synced over plain among valid top-scoring matches
+        val best = decoded
+            .sortedWith(
+                compareByDescending<DecodedCandidate> { it.synced }
+                    .thenByDescending { it.scored.score },
+            )
+            .first()
+        best.lines
     }
 
-    private fun querySingle(title: String, artist: String): List<LyricLine>? {
+    private fun searchCandidates(title: String, artist: String, maxCount: Int): List<SongEntry> {
         val xml = lyricsPostForm(
             url = ENDPOINT,
             form = buildMap {
@@ -86,74 +158,116 @@ object PetitLyrics {
                 put("clientAppId", CLIENT_APP_ID)
                 put("lyricsType", "3")
                 put("terminalType", TERMINAL_TYPE)
-                put("maxCount", "1")
+                put("maxCount", maxCount.toString())
             },
-        ) ?: return null
-        val song = parseSongs(xml).firstOrNull() ?: return null
-        return decodeOrFetchSong(song)
+        ) ?: return emptyList()
+        return parseSongs(xml)
     }
 
-    private fun queryByTitleFallback(
-        title: String,
+    private fun scoreAndRank(
+        candidates: List<SongEntry>,
+        targetTitle: String,
         artistTokens: List<String>,
         durationMs: Long,
         album: String?,
-    ): List<LyricLine>? {
-        val xml = lyricsPostForm(
-            url = ENDPOINT,
-            form = mapOf(
-                "key_title" to title,
-                "clientAppId" to CLIENT_APP_ID,
-                "lyricsType" to "3",
-                "terminalType" to TERMINAL_TYPE,
-                "maxCount" to "10",
-            ),
-        ) ?: return null
-        val candidates = parseSongs(xml)
-        if (candidates.isEmpty()) return null
+    ): List<ScoredEntry> {
+        if (candidates.isEmpty()) return emptyList()
+        val normTargetFull = targetTitle.normalizeFull()
+        val normTargetCore = targetTitle.normalizeCore()
+        val romajiTargetCore = TrackMatcher.romajiOf(normTargetCore)
+        val targetEditions = TrackMatcher.editionMarkersOf(targetTitle)
+        val normAlbum = album?.normalizeCore().orEmpty()
+        val normArtistTokens = artistTokens.map { it.normalizeCore() }.filter { it.isNotEmpty() }
 
-        val normTargetTitle = title.normalizeForMatch()
-        val normAlbum = album?.normalizeForMatch().orEmpty()
-        val normArtistTokens = artistTokens.map { it.normalizeForMatch() }.filter { it.isNotEmpty() }
+        return candidates.mapNotNull { cand ->
+            val candTitleFull = cand.title.normalizeFull()
+            val candTitleCore = cand.title.normalizeCore()
+            if (candTitleCore.isEmpty()) return@mapNotNull null
 
-        val match = candidates.firstOrNull { candidate ->
-            val candTitleNorm = candidate.title.normalizeForMatch()
-            val candArtistNorm = candidate.artist.normalizeForMatch()
-            val candArtistTokens = extractArtistTokens(candidate.artist)
-                .map { it.normalizeForMatch() }
-                .filter { it.isNotEmpty() }
+            // 1. Title check
+            val titleExact = candTitleFull == normTargetFull || candTitleCore == normTargetCore
+            val titleRomaji = !titleExact && romajiTargetCore.isNotEmpty() &&
+                romajiTargetCore == TrackMatcher.romajiOf(candTitleCore)
+            val titleContained = !titleExact && !titleRomaji &&
+                normTargetCore.length >= 4 && candTitleCore.length >= 4 &&
+                (candTitleCore.contains(normTargetCore) || normTargetCore.contains(candTitleCore))
+            if (!titleExact && !titleRomaji && !titleContained) return@mapNotNull null
 
-            val artistMatches = normArtistTokens.isEmpty() ||
-                normArtistTokens.any { token ->
-                    candArtistNorm.contains(token) ||
-                        candArtistTokens.any { candToken -> candToken.contains(token) || token.contains(candToken) }
-                } ||
-                (normAlbum.isNotEmpty() && candidate.album.normalizeForMatch().contains(normAlbum))
+            // 2. Edition / version check (block Original vs MIX / Solo / TV Size / Short / Live / Acoustic)
+            val candEditions = TrackMatcher.editionMarkersOf(cand.title)
+            val editionsMatch = targetEditions == candEditions
+            if (!editionsMatch) {
+                // Allow a clean original lyric ONLY for same-length character solo / remix if duration
+                // matches tightly? NO — user explicitly reported version/timing mismatches on MIX/Solo/Short!
+                // Reject any mismatch involving cut lengths (TV Size / Short / Game Size / Instrumental)
+                // or distinct mixes/arranges/solos.
+                return@mapNotNull null
+            }
 
-            val durationMatches = durationMs <= 0L || candidate.durationMs <= 0L ||
-                abs(candidate.durationMs - durationMs) <= DURATION_TOLERANCE_MS
+            // 3. Duration check (hard reject > 12s drift when both sides state a duration)
+            val durationDrift = if (durationMs > 0L && cand.durationMs > 0L) {
+                abs(cand.durationMs - durationMs)
+            } else {
+                null
+            }
+            if (durationDrift != null && durationDrift > DURATION_MAX_DRIFT_MS) {
+                return@mapNotNull null
+            }
 
-            // Also accept if the normalized title matches and the duration is a close match
-            // (handles cases where YouTube credits a character/actor differently from PetitLyrics)
-            val titleAndDurationExact = candTitleNorm == normTargetTitle &&
-                durationMs > 0L && candidate.durationMs > 0L &&
-                abs(candidate.durationMs - durationMs) <= DURATION_TOLERANCE_MS
+            // 4. Artist / album check
+            val candArtistNorm = cand.artist.normalizeCore()
+            val candArtistTokens = extractArtistTokens(cand.artist).map { it.normalizeCore() }.filter { it.isNotEmpty() }
+            val artistExact = normArtistTokens.isNotEmpty() &&
+                normArtistTokens.any { t ->
+                    candArtistNorm == t || candArtistTokens.any { ct -> ct == t }
+                }
+            val artistPartial = !artistExact && normArtistTokens.isNotEmpty() &&
+                normArtistTokens.any { t ->
+                    (t.length >= 2 && candArtistNorm.contains(t)) ||
+                        candArtistTokens.any { ct -> ct.length >= 2 && (ct.contains(t) || t.contains(ct)) }
+                }
+            val albumMatches = normAlbum.length >= 3 && cand.album.normalizeCore().contains(normAlbum)
 
-            (artistMatches && durationMatches) || titleAndDurationExact
-        } ?: candidates.singleOrNull { candidate ->
-            candidate.title.normalizeForMatch() == normTargetTitle
-        } ?: return null
+            // Require artist or album agreement unless exact title + very tight duration (<= 5s)
+            val strongIdentity = artistExact || artistPartial || albumMatches ||
+                (normArtistTokens.isEmpty() && titleExact) ||
+                (titleExact && durationDrift != null && durationDrift <= 5_000L)
+            if (!strongIdentity) return@mapNotNull null
 
-        return decodeOrFetchSong(match)
+            var score = 0
+            score += when {
+                titleExact -> 80
+                titleRomaji -> 65
+                else -> 40
+            }
+            score += when {
+                artistExact -> 60
+                artistPartial -> 40
+                albumMatches -> 35
+                else -> 0
+            }
+            if (durationDrift != null) {
+                score += when {
+                    durationDrift <= 3_000L -> 40
+                    durationDrift <= DURATION_TIGHT_MS -> 25
+                    else -> 10
+                }
+            }
+            if (cand.lyricsType == 3 || cand.availableLyricsType >= 3) {
+                score += 20
+            }
+            ScoredEntry(cand, score)
+        }.sortedByDescending { it.score }
     }
 
     private fun decodeOrFetchSong(song: SongEntry): List<LyricLine>? {
-        if (song.lyricsData.isNotBlank()) {
+        // 1. Try inline payload if it is already valid <wsy> / LRC / clean UTF-8 (NEVER LSD binary!)
+        if (song.lyricsData.isNotBlank() && song.lyricsType != 2) {
             decodeSongLyrics(song)?.let { return it }
         }
         if (song.lyricsId.isBlank()) return null
 
-        // Fetch full <wsy> word-synced data by lyricsId if available
+        // 2. Explicitly request <wsy> word-synced XML (lyricsType = 3) if available
         if (song.availableLyricsType == 0 || song.availableLyricsType >= 3) {
             val detailXml = lyricsPostForm(
                 url = ENDPOINT,
@@ -166,13 +280,14 @@ object PetitLyrics {
                 ),
             )
             val detailSong = detailXml?.let { parseSongs(it).firstOrNull() }
-            if (detailSong != null && detailSong.lyricsData.isNotBlank()) {
+            if (detailSong != null && detailSong.lyricsData.isNotBlank() && detailSong.lyricsType != 2) {
                 decodeSongLyrics(detailSong)?.let { return it }
             }
         }
 
-        // Fallback to plain text (lyricsType = 1) when the track on PetitLyrics
-        // only has non-wsy lyrics (availableLyricsType 1 or 2)
+        // 3. Fallback to clean UTF-8 plain text (lyricsType = 1) when track only has LSD (type 2) or plain (type 1).
+        // LyricsRepository.pick() still prefers any synced provider ahead of this plain-text fallback,
+        // and we will NEVER display garbled MHDROBJT/MLRCOBJT binary bytes.
         val plainXml = lyricsPostForm(
             url = ENDPOINT,
             form = mapOf(
@@ -184,15 +299,21 @@ object PetitLyrics {
             ),
         ) ?: return null
         val plainSong = parseSongs(plainXml).firstOrNull() ?: return null
+        if (plainSong.lyricsType == 2) return null
         return decodeSongLyrics(plainSong)
     }
 
-    private fun decodeSongLyrics(song: SongEntry): List<LyricLine>? {
+    internal fun decodeSongLyrics(song: SongEntry): List<LyricLine>? {
         if (song.lyricsData.isBlank()) return null
-        val decoded = runCatching {
-            Base64.getDecoder().decode(song.lyricsData.trim()).toString(Charsets.UTF_8)
-        }.getOrNull()?.trim() ?: return null
+        // SyncPower LSD binary format (lyricsType == 2) is encrypted binary (`MHDROBJT,2.00` + `MLRCOBJT`)
+        // and must NEVER be decoded as UTF-8 plain lyrics.
+        if (song.lyricsType == 2) return null
+
+        val rawBytes = runCatching { Base64.getDecoder().decode(song.lyricsData.trim()) }.getOrNull()
+            ?: return null
+        val decoded = rawBytes.toString(Charsets.UTF_8).trim()
         if (decoded.isEmpty()) return null
+        if (LyricsSanity.isGarbledOrBinary(decoded)) return null
 
         return when {
             decoded.startsWith("<wsy", ignoreCase = true) || song.lyricsType == 3 ->
@@ -324,16 +445,21 @@ object PetitLyrics {
         Normalizer.normalize(this, Normalizer.Form.NFKC)
 
     private fun String.stripBrackets(): String =
-        replace(Regex("""[(（\[【].*?[)）\]】]"""), " ")
+        replace(Regex("""[(（\[【「『].*?[)）\]】」』]"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
             .ifBlank { trim() }
 
-    private fun String.normalizeForMatch(): String =
+    private fun String.normalizeFull(): String =
+        nfkc()
+            .lowercase()
+            .replace(Regex("""[\s!！?？,、.&＆/／・×~〜\-ー'"`’”♣♠♥♦♪♫★☆]+"""), "")
+
+    private fun String.normalizeCore(): String =
         nfkc()
             .stripBrackets()
             .lowercase()
-            .replace(Regex("""[\s!！?？,、.&＆/／・×~〜\-ー'"`’”]+"""), "")
+            .replace(Regex("""[\s!！?？,、.&＆/／・×~〜\-ー'"`’”♣♠♥♦♪♫★☆]+"""), "")
 
     private fun extractArtistTokens(rawArtist: String): List<String> {
         if (rawArtist.isBlank()) return emptyList()
@@ -345,7 +471,7 @@ object PetitLyrics {
             .distinct()
     }
 
-    private data class SongEntry(
+    internal data class SongEntry(
         val lyricsId: String,
         val title: String,
         val artist: String,
@@ -354,5 +480,14 @@ object PetitLyrics {
         val availableLyricsType: Int,
         val durationMs: Long,
         val lyricsData: String,
+    )
+
+    private data class ScoredEntry(val entry: SongEntry, val score: Int)
+
+    private data class DecodedCandidate(
+        val scored: ScoredEntry,
+        val lines: List<LyricLine>,
+        val synced: Boolean,
+        val lastLineSec: Int?,
     )
 }

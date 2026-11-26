@@ -242,22 +242,50 @@ object InnerTubeXResolver {
         innerTube.cookie = Innertube.cookie
         innerTube.visitorData = Innertube.ensureVisitorData()
         innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
-        // Premium's rung is ~256kbps; a ceiling under that couldn't keep it.
-        val premiumOpus = premium && !requireM4a && maxKbps >= PREMIUM_OPUS_KBPS
-        val stream = extractor.extract(
-            videoId = videoId,
-            hints = ContentHints(isUploaded = true.takeIf { uploaded })
-                .withPremium(premiumOpus)
-                .withStreamCapabilities(allowHls = false, allowSabr = false, allowBoundedRange = true),
-            excludedClients = excludedFor(videoId) + skipClients,
-            audioQuality = when {
-                requireM4a -> AudioQuality.MP4
-                maxKbps <= LOW_KBPS -> AudioQuality.LOW
-                premiumOpus -> AudioQuality.HIGH
-                else -> AudioQuality.AUTO
-            },
-            clientPlaybackNonce = generateClientPlaybackNonce(),
-        ) ?: return null
+        // Use YouTube Premium 256kbps (itag 774 Opus / itag 141 AAC) when either explicitly
+        // enabled or positively detected from the signed-in YouTube Music session.
+        val hasCookie = !Innertube.cookie.isNullOrBlank()
+        val effectivePremium = hasCookie && (premium || Innertube.detectedPremium == true)
+        val premiumHigh = effectivePremium && !requireM4a && maxKbps >= PREMIUM_OPUS_KBPS
+
+        // Always use AudioQuality.HIGH (highest bitrate wins: 256 > 160 > 132 > 70 > 50 kbps)
+        // instead of AudioQuality.AUTO! AUTO prefers ANY audio/webm over audio/mp4 before
+        // comparing bitrate, which caused 50kbps WebM (itag 249) to beat 132kbps AAC (itag 140)
+        // and 132kbps WebM (itag 251) to beat 256kbps AAC (itag 141).
+        val requestedQuality = when {
+            requireM4a -> AudioQuality.MP4
+            maxKbps <= LOW_KBPS -> AudioQuality.LOW
+            else -> AudioQuality.HIGH
+        }
+
+        val stream = run {
+            if (premiumHigh) {
+                val premStream = runCatching {
+                    extractor.extract(
+                        videoId = videoId,
+                        hints = ContentHints(isUploaded = true.takeIf { uploaded })
+                            .withPremium(true)
+                            .withStreamCapabilities(allowHls = false, allowSabr = false, allowBoundedRange = true),
+                        excludedClients = excludedFor(videoId) + skipClients,
+                        audioQuality = AudioQuality.HIGH,
+                        clientPlaybackNonce = generateClientPlaybackNonce(),
+                    )
+                }.onFailure {
+                    if (it is CancellationException) throw it
+                    TrackLog.w(TAG, "InnerTubeX premium route failed for $videoId; falling back to standard HIGH: ${it.message}", about = videoId)
+                }.getOrNull()
+                if (premStream != null) return@run premStream
+            }
+            extractor.extract(
+                videoId = videoId,
+                hints = ContentHints(isUploaded = true.takeIf { uploaded })
+                    .withPremium(false)
+                    .withStreamCapabilities(allowHls = false, allowSabr = false, allowBoundedRange = true),
+                excludedClients = excludedFor(videoId) + skipClients,
+                audioQuality = requestedQuality,
+                clientPlaybackNonce = generateClientPlaybackNonce(),
+            )
+        } ?: return null
         check(stream.sabrBootstrap == null) { "SABR is not supported by this playback engine" }
         val mime = stream.mimeType.orEmpty()
         val extracted = Extracted(

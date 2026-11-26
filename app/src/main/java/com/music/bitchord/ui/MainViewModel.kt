@@ -1652,8 +1652,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onHomeShown() {
         if (!homeStale) return
         homeStale = false
-        // A first load already in flight will pick the new play up by itself.
-        if (_home.value is UiState.Success) refreshHomeRecents()
+        // Re-fetch YouTube Music's real FEmusic_home feed after listening so
+        // recommendations update just like the official YouTube Music app.
+        if (_home.value is UiState.Success) refresh(Feed.HOME)
     }
 
     /**
@@ -1859,53 +1860,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         homeContinuation = null
         homeSeenTitles.clear()
         _homeLoadingMore.value = false
-        _homeRecentlyPlayedLoading.value = _signedIn.value
-        // The core feed plus one browse per supplement. Recently played is left
-        // out: it has its own skeleton at the head of the page rather than the
-        // one at the tail.
-        _homePendingShelves.value = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
+        _homeRecentlyPlayedLoading.value = false
+        // Fetch ONLY YouTube Music's native FEmusic_home feed in exact server order
+        // (no synthetic Recents prepend, no supplement browse overrides).
+        _homePendingShelves.value = 1
         viewModelScope.launch {
-            launch {
-                try {
-                    YtMusicRepository.home()
-                        .onSuccess { feed ->
-                            if (!isCurrentHomeLoad(identity, generation)) return@onSuccess
-                            homeContinuation = feed.continuation
-                            publishHomeShelves(feed.shelves)
-                        }
-                        .onFailure { failure ->
-                            if (isCurrentHomeLoad(identity, generation) && _home.value !is UiState.Success) {
-                                _home.value = UiState.Error(failure.friendly())
-                            }
-                        }
-                } finally {
-                    homeShelfRequestSettled(identity, generation)
-                }
-            }
-            if (_signedIn.value) {
-                launch {
-                    YtMusicRepository.homeRecentlyPlayed()
-                        .onSuccess { shelf ->
-                            if (isCurrentHomeLoad(identity, generation)) {
-                                _homeRecentlyPlayedLoading.value = false
-                                shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
-                            }
-                        }
-                        .onFailure {
-                            if (isCurrentHomeLoad(identity, generation)) _homeRecentlyPlayedLoading.value = false
-                        }
-                }
-            }
-            YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEach { browseId ->
-                launch {
-                    try {
-                        YtMusicRepository.homeSupplement(browseId).onSuccess { shelves ->
-                            if (isCurrentHomeLoad(identity, generation)) publishHomeShelves(shelves)
-                        }
-                    } finally {
-                        homeShelfRequestSettled(identity, generation)
+            try {
+                YtMusicRepository.home()
+                    .onSuccess { feed ->
+                        if (!isCurrentHomeLoad(identity, generation)) return@onSuccess
+                        homeContinuation = feed.continuation
+                        publishHomeShelves(feed.shelves)
                     }
-                }
+                    .onFailure { failure ->
+                        if (isCurrentHomeLoad(identity, generation) && _home.value !is UiState.Success) {
+                            _home.value = UiState.Error(failure.friendly())
+                        }
+                    }
+            } finally {
+                homeShelfRequestSettled(identity, generation)
             }
         }
     }
@@ -2093,45 +2066,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             t.contains("quick")
     }
 
-    /** Refreshes the core feed without blanking the current Play page first. */
-    private suspend fun refreshHome(identity: String?) = coroutineScope {
-        val recent = if (_signedIn.value) async { YtMusicRepository.homeRecentlyPlayed() } else null
-        // Rebuild Top Picks on manual pull-to-refresh so fresh content appears immediately
-        loadTopPicks(identity, rebuild = true)
-        val supplements = YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.map { browseId ->
-            async {
-                runCatching { YtMusicRepository.homeSupplement(browseId).getOrNull() }.getOrNull().orEmpty()
-            }
-        }
-        val existingShelves = (_home.value as? UiState.Success)?.data.orEmpty()
-        val previousRecItems = existingShelves.firstOrNull { isHomeRecommendationShelf(it.title) }?.items.orEmpty()
-
+    /** Refreshes YouTube Music's exact FEmusic_home feed without artificial shuffling or synthetic shelves. */
+    private suspend fun refreshHome(identity: String?) {
         YtMusicRepository.home().onSuccess { feed ->
             if (identity != listenerKey()) return@onSuccess
             homeContinuation = feed.continuation
             homeSeenTitles.clear()
-            val baseShelves = feed.shelves.withoutDismissed().withoutRepeatsOf(emptyList())
+            val exactShelves = feed.shelves.withoutDismissed().withoutRepeatsOf(emptyList())
                 .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
-            val refreshedShelves = baseShelves.map { shelf ->
-                if (isHomeRecommendationShelf(shelf.title)) {
-                    val mergedItems = (shelf.items + previousRecItems)
-                        .distinctBy { it.videoId ?: it.browseId ?: it.title }
-                        .shuffled()
-                    shelf.copy(items = mergedItems)
-                } else if (shelf.layout == com.music.bitchord.data.model.ShelfLayout.LIST && shelf.items.size > 1) {
-                    shelf.copy(items = shelf.items.shuffled())
-                } else {
-                    shelf
-                }
-            }
-            if (refreshedShelves.isNotEmpty()) _home.value = UiState.Success(refreshedShelves)
-        }
-        recent?.await()?.onSuccess { shelf ->
-            if (identity == listenerKey()) shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
-        }
-        val supplementShelves = supplements.flatMap { it.await() }
-        if (identity == listenerKey() && supplementShelves.isNotEmpty()) {
-            publishHomeShelves(supplementShelves)
+            if (exactShelves.isNotEmpty()) _home.value = UiState.Success(exactShelves)
         }
     }
 

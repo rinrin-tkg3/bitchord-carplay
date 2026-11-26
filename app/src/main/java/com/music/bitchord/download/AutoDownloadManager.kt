@@ -4,18 +4,12 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.ProcessLifecycleOwner
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.music.bitchord.data.DebugLog as Log
@@ -29,30 +23,32 @@ import com.music.bitchord.data.settings.DownloadQuality
 import com.music.bitchord.data.spotify.LocalPlaylistStore
 import com.music.bitchord.data.stats.ListeningStats
 import com.music.bitchord.data.stats.ReplayPeriod
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 /**
- * Automatically downloads the listener's most frequently played and liked songs
- * in the background when connected to Wi-Fi.
+ * Manual-only, Wi-Fi-guarded Smart Download manager.
  *
- * All downloaded tracks are subsequently played directly from local storage
- * across the app (Home, Search, Playlists, Queue, and CarPlay Companion),
- * consuming 0 bytes of mobile data.
+ * Unlike the legacy automatic background worker (which could wake up during network
+ * handovers and consume mobile data, or saturate Wi-Fi in the background), Smart Download
+ * ONLY executes when the user explicitly taps the download button AND passes a strict
+ * real-time Wi-Fi check.
+ *
+ * If Wi-Fi drops at any point while collecting tracks or while queued Smart Downloads are
+ * still downloading, all pending/running Smart Downloads are cancelled immediately.
  */
 object AutoDownloadManager {
 
@@ -63,10 +59,24 @@ object AutoDownloadManager {
     private const val KEY_LAST_SYNC = "last_sync_time"
     private const val KEY_AUTO_DOWNLOADED_IDS = "auto_downloaded_ids"
     private const val KEY_QUEUED_IDS = "queued_auto_download_ids"
+    private const val KEY_LAST_TARGET_IDS = "last_target_ids"
 
-    private const val PERIOD_HOURS = 12L
-    private const val FLEX_HOURS = 4L
-    private const val CATCH_UP_MILLIS = 4L * 60 * 60 * 1000 // 4 hours
+    data class WifiGuardResult(
+        val allowed: Boolean,
+        val title: String,
+        val reason: String,
+    )
+
+    sealed class SmartDownloadRunState {
+        data object Idle : SmartDownloadRunState()
+        data class Collecting(val stage: String) : SmartDownloadRunState()
+        data class Downloading(val queued: Int, val total: Int, val currentTitle: String) : SmartDownloadRunState()
+        data class Completed(val queued: Int, val alreadySaved: Int, val skippedByLimit: Int) : SmartDownloadRunState()
+        data class BlockedNotWifi(val title: String, val reason: String) : SmartDownloadRunState()
+        data class AbortedNotWifi(val reason: String) : SmartDownloadRunState()
+        data object Cancelled : SmartDownloadRunState()
+        data class Error(val message: String) : SmartDownloadRunState()
+    }
 
     private val syncMutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -74,15 +84,21 @@ object AutoDownloadManager {
     private val _autoDownloadedIds = MutableStateFlow<Set<String>>(emptySet())
     val autoDownloadedIds: StateFlow<Set<String>> = _autoDownloadedIds.asStateFlow()
 
+    private val _runState = MutableStateFlow<SmartDownloadRunState>(SmartDownloadRunState.Idle)
+    val runState: StateFlow<SmartDownloadRunState> = _runState.asStateFlow()
+
     private val queuedAutoDownloadIds = ConcurrentHashMap.newKeySet<String>()
     private val lastTargetIds = ConcurrentHashMap.newKeySet<String>()
 
     private var appContext: Context? = null
-
-    private const val KEY_LAST_TARGET_IDS = "last_target_ids"
+    private var manualSyncJob: Job? = null
+    private var activeWifiCallback: ConnectivityManager.NetworkCallback? = null
 
     fun init(app: Application) {
         appContext = app
+
+        // Cancel any legacy automatic WorkManager tasks from older versions immediately.
+        cancelLegacyWork(app)
 
         // Restore saved auto-downloaded IDs and prune ones no longer existing on disk
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -128,59 +144,174 @@ object AutoDownloadManager {
             }
         }
 
+        // Release mid-download Wi-Fi watcher automatically once all Smart Download items finish
         scope.launch {
-            combine(
-                AppSettings.autoDownloadFavorites,
-                AppSettings.meteredConnection,
-                AppSettings.autoDownloadOnlyWhenCharging,
-                AppSettings.autoDownloadWifiOnly,
-                com.music.bitchord.carplay.CarPlayWebBridge.serverRunning,
-            ) { on, metered, charging, wifiOnly, carPlayRunning ->
-                AutoDownloadCondition(on, metered, charging, wifiOnly, carPlayRunning)
-            }
-                .distinctUntilChanged()
-                .collect { cond ->
-                    if (cond.on) {
-                        val hotspotOnCellular = AppSettings.isHotspotOnCellular(app)
-                        if (hotspotOnCellular) {
-                            cancelPendingAutoDownloads()
-                        } else if ((!cond.wifiOnly || cond.metered == false) &&
-                            (!cond.onlyCharging || isDeviceCharging(app))
-                        ) {
-                            schedule(app)
-                            syncNow(app)
-                        }
-                    } else {
-                        cancel(app)
-                    }
+            DownloadSession.state.collect { state ->
+                val hasActiveSmart = state.items.any { item ->
+                    item.from == "AutoDownload" && !item.progress.settled
                 }
+                if (!hasActiveSmart && manualSyncJob?.isActive != true) {
+                    unregisterWifiDropGuard()
+                }
+            }
+        }
+    }
+
+    internal fun cancelLegacyWork(context: Context) {
+        runCatching {
+            val work = WorkManager.getInstance(context)
+            work.cancelUniqueWork(PERIODIC_WORK)
+            work.cancelUniqueWork(ONE_OFF_WORK)
+        }
+    }
+
+    /**
+     * Performs a strict real-time check against Android's [ConnectivityManager]
+     * to guarantee that downloads only run over an unmetered Wi-Fi connection.
+     */
+    fun checkWifiGuard(context: Context): WifiGuardResult {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return WifiGuardResult(
+                allowed = false,
+                title = "ネットワーク状態を確認できません",
+                reason = "通信環境を取得できなかったため、モバイルデータ消費防止のためダウンロードを停止しました。",
+            )
+
+        val active = cm.activeNetwork
+            ?: return WifiGuardResult(
+                allowed = false,
+                title = "Wi-Fiに接続されていません",
+                reason = "インターネット未接続です。Wi-Fiに接続してからスマートダウンロードを実行してください。",
+            )
+
+        val caps = cm.getNetworkCapabilities(active)
+            ?: return WifiGuardResult(
+                allowed = false,
+                title = "Wi-Fi接続を確認できません",
+                reason = "ネットワーク情報を取得できないため、モバイルデータ消費防止のため停止しました。",
+            )
+
+        val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val isUnmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val linkIface = cm.getLinkProperties(active)?.interfaceName.orEmpty()
+        val isHotspotIface = linkIface.startsWith("swlan") || linkIface.startsWith("ap") || linkIface.startsWith("wigig")
+
+        if (AppSettings.isHotspotOnCellular(context) || isHotspotIface) {
+            return WifiGuardResult(
+                allowed = false,
+                title = "テザリング中（モバイル回線）のため停止しました",
+                reason = "モバイルデータ回線を使用したテザリング（ホットスポット）が有効なため、ギガ消費を防ぐためダウンロードを中止しました。",
+            )
         }
 
-        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) {
-                if (AppSettings.autoDownloadFavorites.value &&
-                    !com.music.bitchord.carplay.CarPlayWebBridge.serverRunning.value &&
-                    (!AppSettings.autoDownloadWifiOnly.value || AppSettings.meteredConnection.value == false) &&
-                    (!AppSettings.autoDownloadOnlyWhenCharging.value || isDeviceCharging(app)) &&
-                    isCatchUpDue(app)
-                ) {
-                    syncNow(app)
+        if (!hasWifi || hasCellular || !hasInternet) {
+            return WifiGuardResult(
+                allowed = false,
+                title = "Wi-Fiに接続されていません",
+                reason = "現在モバイルデータ通信（4G/5G等）またはWi-Fi未接続の状態です。ギガ消費を防ぐためダウンロードを停止しました。自宅などのWi-Fiに接続してから再度実行してください。",
+            )
+        }
+
+        if (!isUnmetered || cm.isActiveNetworkMetered) {
+            return WifiGuardResult(
+                allowed = false,
+                title = "従量制Wi-Fiを検出したため停止しました",
+                reason = "接続中のWi-Fiが従量制ネットワーク（他端末のテザリングやポケットWi-Fiの制限設定など）として認識されたため、ギガ消費を防ぐため停止しました。",
+            )
+        }
+
+        return WifiGuardResult(
+            allowed = true,
+            title = "Wi-Fi接続中（実行可能）",
+            reason = "定額Wi-Fiネットワークに接続されています。モバイルデータは消費されません。",
+        )
+    }
+
+    /**
+     * Explicit user-triggered Smart Download entry point.
+     * Immediately verifies real-time Wi-Fi status before doing ANY network call.
+     */
+    fun startManualSync(context: Context): WifiGuardResult {
+        val app = context.applicationContext
+        val guard = checkWifiGuard(app)
+        if (!guard.allowed) {
+            _runState.value = SmartDownloadRunState.BlockedNotWifi(guard.title, guard.reason)
+            return guard
+        }
+
+        if (manualSyncJob?.isActive == true) {
+            return guard
+        }
+
+        registerWifiDropGuard(app)
+        manualSyncJob = scope.launch {
+            try {
+                performManualSync(app)
+            } catch (_: CancellationException) {
+                if (_runState.value !is SmartDownloadRunState.AbortedNotWifi) {
+                    _runState.value = SmartDownloadRunState.Cancelled
                 }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Manual Smart Download failed: ${t.message}")
+                _runState.value = SmartDownloadRunState.Error(t.message ?: "スマートダウンロード中にエラーが発生しました")
             }
-        })
+        }
+        return guard
     }
 
-    private data class AutoDownloadCondition(
-        val on: Boolean,
-        val metered: Boolean?,
-        val onlyCharging: Boolean,
-        val wifiOnly: Boolean,
-        val carPlayRunning: Boolean,
-    )
-
-    fun isHotspotActive(context: Context): Boolean {
-        return AppSettings.isHotspotActive(context)
+    fun cancelManualSync() {
+        manualSyncJob?.cancel()
+        manualSyncJob = null
+        cancelPendingAutoDownloads()
+        unregisterWifiDropGuard()
+        _runState.value = SmartDownloadRunState.Cancelled
     }
+
+    fun resetRunState() {
+        val cur = _runState.value
+        if (cur !is SmartDownloadRunState.Collecting && cur !is SmartDownloadRunState.Downloading) {
+            _runState.value = SmartDownloadRunState.Idle
+        }
+    }
+
+    private fun registerWifiDropGuard(context: Context) {
+        unregisterWifiDropGuard()
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                verifyStillOnWifi(context)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                verifyStillOnWifi(context)
+            }
+        }
+        activeWifiCallback = callback
+        runCatching { cm.registerDefaultNetworkCallback(callback) }
+    }
+
+    private fun unregisterWifiDropGuard() {
+        val cb = activeWifiCallback ?: return
+        activeWifiCallback = null
+        val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun verifyStillOnWifi(context: Context) {
+        val guard = checkWifiGuard(context)
+        if (!guard.allowed) {
+            Log.w(TAG, "Wi-Fi lost during Smart Download (${guard.title}); aborting immediately!")
+            manualSyncJob?.cancel()
+            manualSyncJob = null
+            cancelPendingAutoDownloads()
+            unregisterWifiDropGuard()
+            _runState.value = SmartDownloadRunState.AbortedNotWifi(guard.reason)
+        }
+    }
+
+    fun isHotspotActive(context: Context): Boolean = AppSettings.isHotspotActive(context)
 
     fun cancelPendingAutoDownloads() {
         val autoDownloadIds = DownloadSession.state.value.items
@@ -188,10 +319,12 @@ object AutoDownloadManager {
             .map { it.videoId }
             .toSet()
         if (autoDownloadIds.isNotEmpty()) {
-            Log.i(TAG, "Cancelling ${autoDownloadIds.size} pending/running auto-downloads due to hotspot/CarPlay activity")
+            Log.i(TAG, "Cancelling ${autoDownloadIds.size} pending/running smart downloads")
             for (id in autoDownloadIds) {
                 Downloads.cancel(id)
+                queuedAutoDownloadIds.remove(id)
             }
+            persistQueuedIds()
         }
     }
 
@@ -286,9 +419,9 @@ object AutoDownloadManager {
 
     fun isQueuedForAutoDownload(videoId: String): Boolean =
         queuedAutoDownloadIds.contains(videoId) ||
-        lastTargetIds.contains(videoId) ||
-        _autoDownloadedIds.value.contains(videoId) ||
-        Downloads.savedMetadata.value[videoId]?.isAutoDownloaded == true
+            lastTargetIds.contains(videoId) ||
+            _autoDownloadedIds.value.contains(videoId) ||
+            Downloads.savedMetadata.value[videoId]?.isAutoDownloaded == true
 
     fun effectiveDownloadQualityFor(videoId: String): DownloadQuality {
         if (queuedAutoDownloadIds.contains(videoId)) {
@@ -385,56 +518,6 @@ object AutoDownloadManager {
         status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
     }.getOrDefault(false)
 
-    fun syncNow(context: Context) {
-        val request = OneTimeWorkRequestBuilder<AutoDownloadWorker>()
-            .setConstraints(constraints())
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            ONE_OFF_WORK,
-            ExistingWorkPolicy.REPLACE,
-            request,
-        )
-    }
-
-    private fun schedule(context: Context) {
-        val request = PeriodicWorkRequestBuilder<AutoDownloadWorker>(
-            PERIOD_HOURS,
-            TimeUnit.HOURS,
-            FLEX_HOURS,
-            TimeUnit.HOURS,
-        ).setConstraints(constraints()).build()
-
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC_WORK,
-            ExistingPeriodicWorkPolicy.KEEP,
-            request,
-        )
-    }
-
-    private fun cancel(context: Context) {
-        val work = WorkManager.getInstance(context)
-        work.cancelUniqueWork(PERIODIC_WORK)
-        work.cancelUniqueWork(ONE_OFF_WORK)
-    }
-
-    private fun constraints(): Constraints = Constraints.Builder().apply {
-        if (AppSettings.autoDownloadWifiOnly.value) {
-            setRequiredNetworkType(NetworkType.UNMETERED)
-        } else {
-            setRequiredNetworkType(NetworkType.CONNECTED)
-        }
-        if (AppSettings.autoDownloadOnlyWhenCharging.value) {
-            setRequiresCharging(true)
-        }
-        setRequiresBatteryNotLow(true)
-        setRequiresStorageNotLow(true)
-    }.build()
-
-    private fun isCatchUpDue(context: Context): Boolean {
-        val last = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_LAST_SYNC, 0L)
-        return System.currentTimeMillis() - last >= CATCH_UP_MILLIS
-    }
-
     private fun recordSyncSuccess(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -442,21 +525,22 @@ object AutoDownloadManager {
             .apply()
     }
 
-    suspend fun performSync(context: Context): Boolean = syncMutex.withLock {
-        if (!AppSettings.autoDownloadFavorites.value) return@withLock false
-        if (AppSettings.isHotspotOnCellular(context)) {
-            Log.i(TAG, "Hotspot on cellular active; skipping auto-download to preserve mobile hotspot data")
-            cancelPendingAutoDownloads()
-            return@withLock false
+    private suspend fun performManualSync(context: Context) = syncMutex.withLock {
+        fun ensureWifiOrAbort(): Boolean {
+            val g = checkWifiGuard(context)
+            if (!g.allowed) {
+                cancelPendingAutoDownloads()
+                _runState.value = SmartDownloadRunState.AbortedNotWifi(g.reason)
+                return false
+            }
+            return true
         }
-        if (AppSettings.autoDownloadWifiOnly.value && AppSettings.meteredConnection.value != false) return@withLock false
-        if (AppSettings.autoDownloadOnlyWhenCharging.value && !isDeviceCharging(context)) return@withLock false
-        if (!AppSettings.downloadsAllowedNow) return@withLock false
+
+        if (!ensureWifiOrAbort()) return@withLock
 
         val maxSongs = AppSettings.autoDownloadMaxSongs.value
         val maxStorageMb = AppSettings.autoDownloadMaxStorageMb.value
         val maxStorageBytes = if (maxStorageMb > 0) maxStorageMb.toLong() * 1024L * 1024L else Long.MAX_VALUE
-
         val target = AppSettings.autoDownloadTarget.value
         val candidates = LinkedHashMap<String, Song>()
 
@@ -469,15 +553,17 @@ object AutoDownloadManager {
 
         fun hasReachedCapacity(): Boolean = maxSongs > 0 && candidates.size >= maxSongs
 
-        // 1. Liked songs (if target includes liked: BOTH or LIKED_ONLY)
+        // 1. Liked songs (BOTH or LIKED_ONLY)
         if (target == AutoDownloadTarget.BOTH || target == AutoDownloadTarget.LIKED_ONLY) {
-            // A. Online Liked Songs from YouTube Music (VLLM / LM) with pagination
+            _runState.value = SmartDownloadRunState.Collecting("高く評価した曲を取得中...")
+            if (!ensureWifiOrAbort()) return@withLock
             runCatching {
                 withTimeoutOrNull(25_000L) {
                     var page = YtMusicRepository.browseSongs(YtMusicRepository.LIKED_MUSIC).getOrNull()
                         ?: YtMusicRepository.browseSongs("LM").getOrNull()
                     var pagesRead = 0
-                    while (page != null && pagesRead < 50) { // Up to ~5000 songs
+                    while (page != null && pagesRead < 50) {
+                        if (!ensureWifiOrAbort()) break
                         page.songs.forEach { addCandidate(it) }
                         if (hasReachedCapacity()) break
                         val token = page.continuation ?: break
@@ -487,34 +573,29 @@ object AutoDownloadManager {
                 }
             }
 
-            // B. Offline Liked Songs from OfflinePlaylists
             runCatching {
                 OfflinePlaylists.playlists.value.firstOrNull { it.isLiked }?.songs.orEmpty()
             }.getOrNull()?.forEach { addCandidate(it) }
         }
 
-        // 2. Frequently listened songs (if target includes top played: BOTH or TOP_PLAYED_ONLY)
+        // 2. Frequently listened songs (BOTH or TOP_PLAYED_ONLY)
         if (!hasReachedCapacity() && (target == AutoDownloadTarget.BOTH || target == AutoDownloadTarget.TOP_PLAYED_ONLY)) {
-            // This month's top played songs
+            _runState.value = SmartDownloadRunState.Collecting("よく聴く曲を集計中...")
             runCatching {
                 ListeningStats.summary(ReplayPeriod.THIS_MONTH).songs
-            }.getOrNull()?.forEach { ranked ->
-                addCandidate(ranked.song)
-            }
+            }.getOrNull()?.forEach { ranked -> addCandidate(ranked.song) }
 
-            // All-time top played songs
             if (!hasReachedCapacity()) {
                 runCatching {
                     ListeningStats.summary(ReplayPeriod.ALL_TIME).songs
-                }.getOrNull()?.forEach { ranked ->
-                    addCandidate(ranked.song)
-                }
+                }.getOrNull()?.forEach { ranked -> addCandidate(ranked.song) }
             }
         }
 
-        // 3. User Playlists & History (if still under capacity)
+        // 3. History & Playlists (if still under capacity)
         if (!hasReachedCapacity()) {
-            // YouTube Music account listening history
+            if (!ensureWifiOrAbort()) return@withLock
+            _runState.value = SmartDownloadRunState.Collecting("再生履歴・プレイリストを確認中...")
             runCatching {
                 withTimeoutOrNull(10_000L) {
                     YtMusicRepository.history().getOrNull().orEmpty()
@@ -523,24 +604,22 @@ object AutoDownloadManager {
         }
 
         if (!hasReachedCapacity()) {
-            // BitChord Local Playlists (imported/created)
             runCatching {
                 LocalPlaylistStore.playlists.value.flatMap { it.songs }
             }.getOrNull()?.forEach { addCandidate(it) }
 
-            // All other Offline Playlists
             runCatching {
                 OfflinePlaylists.playlists.value.filterNot { it.isLiked }.flatMap { it.songs }
             }.getOrNull()?.forEach { addCandidate(it) }
         }
 
         if (!hasReachedCapacity()) {
-            // YouTube Music Library Playlists
+            if (!ensureWifiOrAbort()) return@withLock
             runCatching {
                 withTimeoutOrNull(20_000L) {
                     val libShelves = YtMusicRepository.libraryPlaylists().getOrNull().orEmpty()
                     for (shelf in libShelves) {
-                        if (hasReachedCapacity()) break
+                        if (hasReachedCapacity() || !ensureWifiOrAbort()) break
                         val bId = shelf.browseId ?: continue
                         val pSongs = YtMusicRepository.browseSongs(bId).getOrNull()?.songs.orEmpty()
                         pSongs.forEach { addCandidate(it) }
@@ -549,30 +628,30 @@ object AutoDownloadManager {
             }
         }
 
-        // 4. Smart Taste Expansion (if still under capacity):
-        // When the user's liked and played library has fewer tracks than maxSongs,
-        // intelligently pull recommended tracks based on user taste so the download quota is fulfilled!
+        // 4. Fill remaining quota with YouTube Music's own Quick Picks / Radio (if target != LIKED_ONLY)
         if (!hasReachedCapacity() && target != AutoDownloadTarget.LIKED_ONLY) {
-            // A. Quick Picks / Recommended from Home
+            if (!ensureWifiOrAbort()) return@withLock
+            _runState.value = SmartDownloadRunState.Collecting("おすすめ曲から候補を補完中...")
             runCatching {
                 withTimeoutOrNull(10_000L) {
                     YtMusicRepository.quickPicks(excludeSongIds = candidates.keys).getOrNull().orEmpty()
                 }
             }.getOrNull()?.forEach { addCandidate(it) }
 
-            // B. Radio stations seeded by the user's top played songs
             if (!hasReachedCapacity()) {
-                val seedTracks = candidates.values.take(20) // Up to 20 top songs as seeds
+                val seedTracks = candidates.values.take(8)
                 for (seed in seedTracks) {
-                    if (hasReachedCapacity()) break
+                    if (hasReachedCapacity() || !ensureWifiOrAbort()) break
                     runCatching {
-                        withTimeoutOrNull(10_000L) {
+                        withTimeoutOrNull(8_000L) {
                             YtMusicRepository.radio(seed.videoId).getOrNull().orEmpty()
                         }
                     }.getOrNull()?.forEach { addCandidate(it) }
                 }
             }
         }
+
+        if (!ensureWifiOrAbort()) return@withLock
 
         val targetList = if (maxSongs > 0) candidates.values.take(maxSongs) else candidates.values.toList()
         val targetIdSet = targetList.map { it.videoId }.toSet()
@@ -585,15 +664,13 @@ object AutoDownloadManager {
                 .apply()
         }
 
-        // --- SMART ROTATION & PRUNING ---
-        // Automatically prune old auto-downloaded songs that are no longer in active target rotation.
-        // Safety guard: only prune if targetList is non-empty to avoid wiping out offline files on transient error.
+        // Smart rotation & pruning when over maxSongs
         val currentAutoSet = _autoDownloadedIds.value.toSet()
         val excessCount = if (maxSongs > 0) (currentAutoSet.size - maxSongs).coerceAtLeast(0) else 0
         val obsoleteCandidates = (currentAutoSet - targetIdSet).toList()
         val obsoleteIds = if (excessCount > 0) obsoleteCandidates.take(excessCount).toSet() else emptySet()
         if (targetList.isNotEmpty() && obsoleteIds.isNotEmpty()) {
-            Log.i(TAG, "Pruning ${obsoleteIds.size} excess obsolete auto-downloads to fit within maxSongs ($maxSongs)")
+            Log.i(TAG, "Pruning ${obsoleteIds.size} excess obsolete smart-downloads to fit maxSongs ($maxSongs)")
             for (oldId in obsoleteIds) {
                 runCatching { Downloads.delete(context, oldId) }
             }
@@ -607,7 +684,7 @@ object AutoDownloadManager {
 
         var currentBytes = totalAutoDownloadedBytes(context)
 
-        // Storage ceiling enforcement: If existing auto-downloads exceed storage limit, prune from least prioritized
+        // Storage ceiling enforcement
         if (maxStorageMb > 0 && currentBytes > maxStorageBytes) {
             val reversedTargets = targetList.reversed()
             for (lowPriSong in reversedTargets) {
@@ -622,78 +699,80 @@ object AutoDownloadManager {
             }
         }
 
-        // Self-heal: Ensure any candidates already saved on disk are tracked in _autoDownloadedIds
+        var alreadySaved = 0
         for (song in targetList) {
             val id = song.videoId
             if (Downloads.verifiedSavedUri(id) != null) {
                 markAutoDownloaded(id)
+                alreadySaved++
             }
         }
 
         val needed = targetList.filter { song ->
             Downloads.verifiedSavedUri(song.videoId) == null &&
-            Downloads.active.value[song.videoId].let { it !is DownloadState.Queued && it !is DownloadState.Running }
+                Downloads.active.value[song.videoId].let { it !is DownloadState.Queued && it !is DownloadState.Running }
         }
 
         if (needed.isEmpty()) {
             recordSyncSuccess(context)
-            return@withLock true
+            _runState.value = SmartDownloadRunState.Completed(queued = 0, alreadySaved = alreadySaved, skippedByLimit = 0)
+            unregisterWifiDropGuard()
+            return@withLock
         }
 
-        Log.i(TAG, "Starting auto-download for ${needed.size} songs on Wi-Fi (target: ${target.name}, total candidates: ${candidates.size})")
-        val approxSongBytes = 8L * 1024 * 1024 // ~8 MB estimate
+        Log.i(TAG, "Starting manual Smart Download for ${needed.size} songs on Wi-Fi (target: ${target.name})")
+        val approxSongBytes = when (AppSettings.autoDownloadQuality.value) {
+            AutoDownloadQuality.LOSSLESS -> 30L * 1024 * 1024
+            AutoDownloadQuality.STANDARD -> 4L * 1024 * 1024
+            else -> 8L * 1024 * 1024
+        }
+        var queuedCount = 0
+        var skippedByLimit = 0
+
         for (song in needed) {
-            if (AppSettings.isHotspotOnCellular(context)) {
-                Log.i(TAG, "Hotspot on cellular active; cancelling and pausing auto-download")
-                cancelPendingAutoDownloads()
-                break
-            }
-            if (AppSettings.autoDownloadWifiOnly.value && AppSettings.meteredConnection.value != false) {
-                Log.i(TAG, "Network condition changed; pausing auto-download")
-                break
-            }
-            if (AppSettings.autoDownloadOnlyWhenCharging.value && !isDeviceCharging(context)) {
-                Log.i(TAG, "Device disconnected from charger; pausing auto-download")
-                break
-            }
-            if (!AppSettings.downloadsAllowedNow) break
+            if (!ensureWifiOrAbort()) return@withLock
 
             if (maxStorageMb > 0 && (currentBytes + approxSongBytes > maxStorageBytes)) {
-                Log.i(TAG, "Storage ceiling (${maxStorageMb}MB) reached; stopping auto-download")
+                skippedByLimit = needed.size - queuedCount
+                Log.i(TAG, "Storage ceiling (${maxStorageMb}MB) reached; stopping enqueue")
                 break
             }
 
+            _runState.value = SmartDownloadRunState.Downloading(
+                queued = queuedCount + 1,
+                total = needed.size,
+                currentTitle = song.title,
+            )
             markQueued(song.videoId)
             Downloads.enqueue(context, song, from = "AutoDownload")
+            queuedCount++
             currentBytes += approxSongBytes
             delay(30L)
         }
 
         recordSyncSuccess(context)
-        return@withLock true
+        _runState.value = SmartDownloadRunState.Completed(
+            queued = queuedCount,
+            alreadySaved = alreadySaved,
+            skippedByLimit = skippedByLimit,
+        )
     }
 
-    private fun isLocalUriOnly(videoId: String): Boolean {
-        return videoId.isBlank() || videoId.startsWith("content://") || videoId.startsWith("file://") || videoId.startsWith("/")
-    }
+    private fun isLocalUriOnly(videoId: String): Boolean =
+        videoId.isBlank() || videoId.startsWith("content://") || videoId.startsWith("file://") || videoId.startsWith("/")
 }
 
+/**
+ * Legacy WorkManager entry point kept solely so any already-scheduled job from an older
+ * APK cleans itself up without downloading anything in the background.
+ */
 class AutoDownloadWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        if (!AppSettings.autoDownloadFavorites.value) return Result.success()
-        if (AppSettings.isHotspotOnCellular(applicationContext)) {
-            AutoDownloadManager.cancelPendingAutoDownloads()
-            return Result.success()
-        }
-        if (AppSettings.autoDownloadWifiOnly.value && AppSettings.meteredConnection.value != false) return Result.success()
-        if (AppSettings.autoDownloadOnlyWhenCharging.value && !AutoDownloadManager.isDeviceCharging(applicationContext)) {
-            return Result.retry()
-        }
-        val success = AutoDownloadManager.performSync(applicationContext)
-        return if (success) Result.success() else Result.retry()
+        AutoDownloadManager.cancelLegacyWork(applicationContext)
+        return Result.success()
     }
 }

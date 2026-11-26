@@ -43,7 +43,10 @@ object PlaybackTracker {
 
     private const val TAG = "BitChord"
 
-    /** Report watched time once this much new audio has gone by. */
+    /** First watchtime report threshold so short listens register promptly. */
+    private const val INITIAL_REPORT_SECONDS = 10L
+
+    /** Report watched time once this much new audio has gone by after the initial report. */
     private const val REPORT_INTERVAL_SECONDS = 30L
 
     /**
@@ -74,6 +77,8 @@ object PlaybackTracker {
         var videoId: String,
         val cpn: String,
         val tracking: Innertube.PlaybackTracking,
+        var durationSeconds: Long = 0L,
+        val startedAtMs: Long = System.currentTimeMillis(),
     ) {
         var reportedSeconds = 0L
 
@@ -110,23 +115,21 @@ object PlaybackTracker {
      * queue moves on. A no-op while the same track is already being tracked, so
      * a pause/resume does not register a second play.
      */
-    fun onPlaying(videoId: String) {
+    fun onPlaying(videoId: String, durationSeconds: Long = 0L) {
         if (!VIDEO_ID.matches(videoId)) return
         if (Innertube.cookie == null) return
-        // A downloaded track plays perfectly well with the radio off — the
-        // whole point of downloading it — so this is the one place that has
-        // to ask before trying rather than let a request find out the hard
-        // way. [meteredConnection] is null exactly when there is no active
-        // network, which is the one case worth skipping outright rather than
-        // spending three retries on: nothing here is urgent enough to wait
-        // for connectivity to return, and the play was still counted by
-        // whichever surface reads local listening history.
         if (AppSettings.meteredConnection.value == null) return
-        if (session?.videoId == videoId || opening == videoId) return
+        if (session?.videoId == videoId) {
+            if (durationSeconds > 0L && (session?.durationSeconds ?: 0L) <= 0L) {
+                session?.durationSeconds = durationSeconds
+            }
+            return
+        }
+        if (opening == videoId) return
         opening = videoId
         scope.launch(TrackLog.about(videoId)) {
             try {
-                openWithRetries(videoId)
+                openWithRetries(videoId, durationSeconds)
             } finally {
                 if (opening == videoId) opening = null
             }
@@ -164,9 +167,12 @@ object PlaybackTracker {
      * Cheap to call often — it only hits the network every
      * [REPORT_INTERVAL_SECONDS] of new audio.
      */
-    fun onProgress(videoId: String, positionSeconds: Long) {
+    fun onProgress(videoId: String, positionSeconds: Long, durationSeconds: Long = 0L) {
         val current = session ?: return
         if (current.videoId != videoId) return
+        if (durationSeconds > 0L && current.durationSeconds <= 0L) {
+            current.durationSeconds = durationSeconds
+        }
         if (!current.atrSent && positionSeconds >= current.tracking.atrAfterSeconds) {
             current.atrSent = true
             val atrUrl = current.tracking.atrUrl
@@ -177,11 +183,9 @@ object PlaybackTracker {
                 }
             }
         }
-        // Against `flushingTo`, not `reportedSeconds`. The sampler runs every
-        // five seconds and a ping takes longer than that on a bad connection,
-        // so gating on a value only written *after* the request returned fired
-        // the same report several times over.
-        if (positionSeconds - maxOf(current.reportedSeconds, current.flushingTo) < REPORT_INTERVAL_SECONDS) return
+        val anchor = maxOf(current.reportedSeconds, current.flushingTo)
+        val threshold = if (anchor == 0L) INITIAL_REPORT_SECONDS else REPORT_INTERVAL_SECONDS
+        if (positionSeconds - anchor < threshold) return
         scope.launch(TrackLog.about(videoId)) {
             runCatching { flush(current, positionSeconds) }
                 .onFailure { TrackLog.w(TAG, "watchtime ping failed for $videoId: ${it.message}") }
@@ -218,11 +222,11 @@ object PlaybackTracker {
      * YouTube declining to issue a tracking block for this track at all. Only
      * genuine failures are repeated.
      */
-    private suspend fun openWithRetries(videoId: String) {
+    private suspend fun openWithRetries(videoId: String, durationSeconds: Long) {
         repeat(OPEN_ATTEMPTS) { attempt ->
             if (opening != videoId) return
             val settled = try {
-                open(videoId)
+                open(videoId, durationSeconds)
             } catch (e: CancellationException) {
                 // Not a failure, and not ours to swallow: the only thing that
                 // cancels this is the tracker's own scope going away.
@@ -244,7 +248,7 @@ object PlaybackTracker {
      * @return whether there is anything left to try. False means the attempt is
      *   worth repeating — the answer was a failure, not a verdict.
      */
-    private suspend fun open(videoId: String): Boolean = lock.withLock {
+    private suspend fun open(videoId: String, durationSeconds: Long): Boolean = lock.withLock {
         // The one thing the tracking request cannot be answered without. Fetched
         // through [StreamResolver] so it is shared with — and usually already
         // warmed by — the resolve that is starting this very track.
@@ -260,8 +264,8 @@ object PlaybackTracker {
             // gets the same answer.
             return@withLock true
         }
-        val fresh = Session(videoId, Innertube.newCpn(), tracking)
-        val status = Innertube.pingPlayback(tracking.playbackUrl, fresh.cpn)
+        val fresh = Session(videoId, Innertube.newCpn(), tracking, durationSeconds = durationSeconds)
+        val status = Innertube.pingPlayback(tracking.playbackUrl, fresh.cpn, durationSeconds = durationSeconds)
         session = fresh
         _registeredPlays.value++
         TrackLog.d(TAG, "history entry created for $videoId (HTTP $status)")
@@ -275,11 +279,21 @@ object PlaybackTracker {
         if (!final && positionSeconds <= target.reportedSeconds) return
         target.flushingTo = maxOf(target.flushingTo, positionSeconds)
         lock.withLock {
-            val status = Innertube.pingWatchtime(url, target.cpn, positionSeconds, final)
+            val startSec = target.reportedSeconds.coerceIn(0L, positionSeconds)
+            val elapsedRealSec = ((System.currentTimeMillis() - target.startedAtMs).coerceAtLeast(0L)) / 1000.0
+            val status = Innertube.pingWatchtime(
+                baseUrl = url,
+                cpn = target.cpn,
+                seconds = positionSeconds,
+                final = final,
+                startSeconds = startSec,
+                durationSeconds = target.durationSeconds,
+                elapsedRealSeconds = elapsedRealSec,
+            )
             target.reportedSeconds = maxOf(target.reportedSeconds, positionSeconds)
             TrackLog.d(
                 TAG,
-                "watchtime ${positionSeconds}s reported for ${target.videoId}" +
+                "watchtime ${startSec}s->${positionSeconds}s reported for ${target.videoId}" +
                     "${if (final) " (final)" else ""} (HTTP $status)",
             )
         }

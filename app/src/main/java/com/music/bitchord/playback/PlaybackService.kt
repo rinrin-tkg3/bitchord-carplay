@@ -153,6 +153,7 @@ import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.data.sources.StreamFormat
 import com.music.bitchord.data.sources.TrackMatcher
+import com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
 import com.music.bitchord.playback.smart.VersionAudioAligner
 import com.music.bitchord.ui.player.discardBlockedAutoMixAmbient
@@ -934,6 +935,8 @@ class PlaybackService : MediaLibraryService() {
     /** The upcoming ids read-ahead was last asked to warm, so an unchanged queue isn't asked again. */
     private var preferredPrefetchRequest: List<String>? = null
     private var autoplaySeed: String? = null
+    /** Active YouTube Music Up Next radio / automix continuation chain for exact server recommendations. */
+    private var autoplayRadioSession: AutoplayRadioSession? = null
 
     /** Index in the live queue represented by entry zero of the persisted window. */
     private var persistedQueueStart = 0
@@ -1028,6 +1031,7 @@ class PlaybackService : MediaLibraryService() {
                 consecutiveErrorSkips = 0
             }
             if (isPlaying) registerCurrentPlay()
+            MicLyricsLatencyCalibrator.onLocalPlaybackStateChanged(isPlaying && !speakers.active)
             // Nothing to read ahead for while paused, and a pause is often
             // the last thing that happens before the process goes idle.
             if (isPlaying) prefetchAround(exoPlayer) else cancelPrefetch()
@@ -1119,6 +1123,7 @@ class PlaybackService : MediaLibraryService() {
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 invalidateQueueUndo()
                 lastSeekAt = SystemClock.elapsedRealtime()
+                MicLyricsLatencyCalibrator.onPlaybackSeekOrReset()
                 if (exoPlayer.isPlaying) pushDiscordPresence(exoPlayer)
                 updateLyricSubtitle()
                 // The watch extrapolates its progress ring from the last
@@ -1179,9 +1184,17 @@ class PlaybackService : MediaLibraryService() {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 partySync?.onLocalIntent()
             }
+            MicLyricsLatencyCalibrator.onPlaybackSeekOrReset()
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null
             autoplaySeed = null
+            // Keep YouTube Music's active radio continuation chain when advancing into
+            // AutoPlay items; reset only when jumping into a new user/context track.
+            if (mediaItem != null && !mediaItem.fromAutoplay &&
+                reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+            ) {
+                autoplayRadioSession = null
+            }
             loadAutoplayForCurrentTrack()
             loadLyricsForCurrentTrack()
             if (exoPlayer.isPlaying) startLyricsTicker()
@@ -1529,7 +1542,10 @@ class PlaybackService : MediaLibraryService() {
             bluetoothTracker.telemetry
                 .map { it.copy(lastUpdatedMs = 0L) }
                 .distinctUntilChanged()
-                .collect { requestOutputReconfiguration() }
+                .collect { telemetry ->
+                    MicLyricsLatencyCalibrator.onBluetoothChanged(telemetry)
+                    requestOutputReconfiguration()
+                }
         }
         scope.launch {
             // Every resolve reads the ceiling afresh, but not everything that
@@ -3822,11 +3838,13 @@ class PlaybackService : MediaLibraryService() {
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null
             autoplaySeed = null
+            autoplayRadioSession = null
             loadAutoplayForCurrentTrack()
         } else {
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null
             autoplaySeed = null
+            autoplayRadioSession = null
             dropAutoplayTracksFromQueue()
             // Switching AutoPlay off is the listener saying they don't want
             // those tracks; leaving a stash behind would put them back the next
@@ -3890,6 +3908,11 @@ class PlaybackService : MediaLibraryService() {
                 val queueSongs = (0 until activePlayer.mediaItemCount)
                     .map { activePlayer.getMediaItemAt(it).toSong() } +
                     activeParty.queue.items.takeIf { activeParty.inParty }.orEmpty().map { it.toSong() }
+                if (AppSettings.dontRepeatSuggestions.value &&
+                    sessionSongHistory.none { QueueBuilder.isSameRecording(it, current) }
+                ) {
+                    sessionSongHistory += current
+                }
                 val existing = if (AppSettings.dontRepeatSuggestions.value) {
                     queueSongs + sessionSongHistory
                 } else {
@@ -3901,15 +3924,17 @@ class PlaybackService : MediaLibraryService() {
                     val at = activePlayer.currentMediaItemIndex - seedBack
                     if (at >= 0) activePlayer.getMediaItemAt(at).toSong() else current
                 }
-                val result = loadAutoplayTracks(existing, seedSong, remaining)
-                val resolved = result.getOrElse {
+                val activeSession = if (seedBack == 0) autoplayRadioSession else null
+                val batchResult = loadAutoplayBatch(existing, seedSong, activeSession, remaining)
+                val batch = batchResult.getOrElse {
                     TrackLog.w(
                         "BitChord",
                         "notification autoplay failed: ${it.message}",
                         about = current.videoId,
                     )
-                    emptyList()
+                    AutoplayBatch(emptyList(), null)
                 }
+                val resolved = batch.songs
                 val latestPlayer = player ?: return@launch
                 val latestParty = ListenTogether.state.value
                 if (!autoplayEnabled(latestParty) ||
@@ -3920,11 +3945,8 @@ class PlaybackService : MediaLibraryService() {
                     return@launch
                 }
                 if (resolved.isNotEmpty()) {
+                    autoplayRadioSession = batch.nextSession
                     if (latestParty.inParty) {
-                        // Do not mutate ExoPlayer directly here. The server's
-                        // state broadcast reconciles every device atomically,
-                        // including this one, and keeps the AutoPlay section
-                        // identical for all listeners.
                         val landed = topUpPartyAutoplay(current.videoId, resolved)
                         if (!landed) {
                             TrackLog.w(
@@ -3932,16 +3954,10 @@ class PlaybackService : MediaLibraryService() {
                                 "party did not take AutoPlay's tracks; releasing the seed to retry",
                                 about = current.videoId,
                             )
-                            // Nothing was queued, so these are still unheard and
-                            // must not be written off as already suggested.
                             autoplaySeed = null
                             return@launch
                         }
                     } else {
-                        // The queue may have changed while the radio request
-                        // was out — a station landing behind it is the usual
-                        // case — so check against what is queued now, not the
-                        // snapshot the batch was picked against.
                         val queuedNow = (0 until latestPlayer.mediaItemCount)
                             .map { latestPlayer.getMediaItemAt(it).toSong() }
                         val room = MAX_QUEUED_AUTOPLAY -
@@ -3955,6 +3971,8 @@ class PlaybackService : MediaLibraryService() {
                     if (AppSettings.dontRepeatSuggestions.value) sessionSongHistory += resolved
                     return@launch
                 }
+                // Continuation yielded no new songs; drop stale session so next retry opens fresh YT radio
+                autoplayRadioSession = null
 
                 // Empty and failed responses used to leave [autoplaySeed]
                 // latched to this track, suppressing every later callback and
@@ -4326,7 +4344,10 @@ class PlaybackService : MediaLibraryService() {
     )
 
     private fun registerCurrentPlay() {
-        player?.currentMediaItem?.mediaId?.let(PlaybackTracker::onPlaying)
+        val activePlayer = player ?: return
+        val mediaId = activePlayer.currentMediaItem?.mediaId ?: return
+        val durSec = activePlayer.duration.takeIf { it > 0L }?.div(1000L) ?: 0L
+        PlaybackTracker.onPlaying(mediaId, durSec)
     }
 
     /**
@@ -6880,6 +6901,7 @@ class PlaybackService : MediaLibraryService() {
         autoplayLoadJob?.cancel()
         autoplayLoadJob = null
         autoplaySeed = null
+        autoplayRadioSession = null
         repeatAllStash = emptyList()
         repeatAllStashSeed = null
         sessionSongHistory.clear()
@@ -7416,8 +7438,9 @@ class PlaybackService : MediaLibraryService() {
                 val player = this@PlaybackService.player
                 if (player != null && player.isPlaying) {
                     lastPositionSeconds = player.currentPosition / 1000
+                    val durSec = player.duration.takeIf { it > 0L }?.div(1000L) ?: 0L
                     player.currentMediaItem?.mediaId?.let {
-                        PlaybackTracker.onProgress(it, lastPositionSeconds)
+                        PlaybackTracker.onProgress(it, lastPositionSeconds, durSec)
                     }
                     // The device's own listening record — see [ListeningRecorder],
                     // which counts wall-clock time between ticks rather than
@@ -7449,9 +7472,15 @@ class PlaybackService : MediaLibraryService() {
                     // (it follows the receiver), and the receiver knows the real length.
                     val playingRemotely = speakers.isPlaying
                     if (playingRemotely) {
+                        val length = speakers.durationMs.takeIf { d -> d != C.TIME_UNSET && d > 0 }
+                            ?: (player?.duration ?: 0L)
+                        player?.currentMediaItem?.mediaId?.let { id ->
+                            val remotePosSec = (speakers.positionMs.coerceAtLeast(0L)) / 1000L
+                            val remoteDurSec = length.coerceAtLeast(0L) / 1000L
+                            PlaybackTracker.onPlaying(id, remoteDurSec)
+                            PlaybackTracker.onProgress(id, remotePosSec, remoteDurSec)
+                        }
                         player?.currentMediaItem?.toSong()?.let {
-                            val length = speakers.durationMs.takeIf { d -> d != C.TIME_UNSET && d > 0 }
-                                ?: (player?.duration ?: 0L)
                             ListeningRecorder.onSample(it, length)
                         }
                     } else if (remoteSampling) {
@@ -8640,6 +8669,7 @@ class PlaybackService : MediaLibraryService() {
         CastController.detach(castPlayback)
         castPlayback.release()
         closeAudioEffectSession()
+        MicLyricsLatencyCalibrator.onLocalPlaybackStateChanged(false)
         bluetoothTracker.stop()
         audioManager?.unregisterAudioDeviceCallback(outputDeviceCallback)
         partySync?.stop()
