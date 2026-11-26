@@ -1188,10 +1188,18 @@ class PlaybackService : MediaLibraryService() {
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null
             autoplaySeed = null
-            // Keep YouTube Music's active radio continuation chain when advancing into
-            // AutoPlay items; reset only when jumping into a new user/context track.
+            // Keep YouTube Music's active radio continuation chain ONLY while
+            // advancing through AutoPlay tracks (or staying on the exact same
+            // non-autoplay track with an intact AutoPlay tail). Starting a new
+            // song/queue via setMediaItems fires PLAYLIST_CHANGED with no
+            // AutoPlay tail (and a new mediaId) and MUST reset the stale session
+            // so the new song gets a fresh RDAMVM<current> queue immediately.
+            val currentAheadAutoplay = (exoPlayer.currentMediaItemIndex + 1 until exoPlayer.mediaItemCount)
+                .count { exoPlayer.getMediaItemAt(it).fromAutoplay }
             if (mediaItem != null && !mediaItem.fromAutoplay &&
-                reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+                (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
+                    currentAheadAutoplay == 0 ||
+                    mediaItem.mediaId != autoplayRadioSession?.seedVideoId)
             ) {
                 autoplayRadioSession = null
             }
@@ -4069,6 +4077,9 @@ class PlaybackService : MediaLibraryService() {
                 autoplayLoadJob?.isActive != true)
         ) {
             return
+        }
+        if (aheadNow == 0 && exoPlayer.currentMediaItem?.fromAutoplay != true) {
+            autoplayRadioSession = null
         }
         autoplayLoadJob = null
         autoplaySeed = null

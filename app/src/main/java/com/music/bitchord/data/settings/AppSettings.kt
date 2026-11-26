@@ -284,9 +284,14 @@ object AppSettings {
     val autoDownloadOnlyWhenCharging = MutableStateFlow(false)
     val autoDownloadWifiOnly = MutableStateFlow(true)
 
-    /** Optional LLM semantic verifier for Smart Download & Lyrics matching. */
-    val aiMatchVerifierEnabled = MutableStateFlow(false)
+    /** Whether a built-in Gemini API key was bundled at build time via local.properties. */
+    val hasBuiltInGeminiKey: Boolean
+        get() = BuildConfig.GEMINI_API_KEY.isNotBlank()
+
+    /** Built-in / optional LLM semantic verifier for Smart Download & Lyrics matching. */
+    val aiMatchVerifierEnabled = MutableStateFlow(BuildConfig.GEMINI_API_KEY.isNotBlank())
     val aiMatchProvider = MutableStateFlow(SmartMatchVerifier.Provider.GEMINI)
+    /** User-supplied override API key; when blank and built-in key exists, BuildConfig.GEMINI_API_KEY is used automatically. */
     val aiMatchApiKey = MutableStateFlow("")
     val aiMatchBaseUrl = MutableStateFlow(SmartMatchVerifier.Provider.GEMINI.defaultBaseUrl)
     val aiMatchModel = MutableStateFlow(SmartMatchVerifier.Provider.GEMINI.defaultModel)
@@ -535,9 +540,10 @@ object AppSettings {
 
     /**
      * The "Best Part" button on the player's artwork, which skips to the part of
-     * the song listeners replay most. On unless turned off.
+     * the song listeners replay most. Off by default (can be toggled on in Settings)
+     * to keep the artwork clean and avoid extra YouTube heatmap network calls.
      */
-    val showBestPart = MutableStateFlow(true)
+    val showBestPart = MutableStateFlow(false)
 
     /** Show the output / Listen Together pill under the player's transport. */
     val showListenTogetherButton = MutableStateFlow(false)
@@ -1154,7 +1160,7 @@ object AppSettings {
         autoDownloadMaxStorageMb.value = prefs.getInt(KEY_AUTO_DOWNLOAD_MAX_STORAGE_MB, 2000)
         autoDownloadOnlyWhenCharging.value = prefs.getBoolean(KEY_AUTO_DOWNLOAD_ONLY_CHARGING, false)
         autoDownloadWifiOnly.value = prefs.getBoolean(KEY_AUTO_DOWNLOAD_WIFI_ONLY, true)
-        aiMatchVerifierEnabled.value = prefs.getBoolean(KEY_AI_MATCH_VERIFIER_ENABLED, false)
+        aiMatchVerifierEnabled.value = prefs.getBoolean(KEY_AI_MATCH_VERIFIER_ENABLED, hasBuiltInGeminiKey)
         aiMatchProvider.value = runCatching {
             SmartMatchVerifier.Provider.valueOf(
                 prefs.getString(KEY_AI_MATCH_PROVIDER, null) ?: SmartMatchVerifier.Provider.GEMINI.name,
@@ -1164,9 +1170,14 @@ object AppSettings {
         aiMatchBaseUrl.value = prefs.getString(KEY_AI_MATCH_BASE_URL, null)
             ?.takeIf { it.isNotBlank() }
             ?: aiMatchProvider.value.defaultBaseUrl
-        aiMatchModel.value = prefs.getString(KEY_AI_MATCH_MODEL, null)
-            ?.takeIf { it.isNotBlank() }
-            ?: aiMatchProvider.value.defaultModel
+        val savedModel = prefs.getString(KEY_AI_MATCH_MODEL, null)?.takeIf { it.isNotBlank() }
+        val retiredGeminiModels = setOf("gemini-2.0-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash")
+        aiMatchModel.value = when {
+            savedModel == null -> aiMatchProvider.value.defaultModel
+            aiMatchProvider.value == SmartMatchVerifier.Provider.GEMINI && savedModel in retiredGeminiModels ->
+                aiMatchProvider.value.defaultModel
+            else -> savedModel
+        }
         publishAiMatchVerifierConfig()
         downloadLikedSongs.value = prefs.getBoolean(KEY_DOWNLOAD_LIKED_SONGS, false)
         crossfadeSeconds.value = prefs.getInt(KEY_CROSSFADE, 0)
@@ -1221,7 +1232,7 @@ object AppSettings {
         shuffleEnabled.value = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
         repeatMode.value = prefs.getInt(KEY_REPEAT_MODE, Player.REPEAT_MODE_OFF)
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
-        showBestPart.value = prefs.getBoolean(KEY_BEST_PART, true)
+        showBestPart.value = prefs.getBoolean(KEY_BEST_PART, false)
         showListenTogetherButton.value = prefs.getBoolean(KEY_LISTEN_TOGETHER_BUTTON, false)
         reduceAnimation.value = prefs.getBoolean(KEY_REDUCE_ANIMATION, false)
         onboardingComplete.value = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
@@ -2268,13 +2279,17 @@ object AppSettings {
     }
 
     private fun publishAiMatchVerifierConfig() {
+        val provider = aiMatchProvider.value
+        val effectiveKey = aiMatchApiKey.value.ifBlank {
+            if (provider == SmartMatchVerifier.Provider.GEMINI) BuildConfig.GEMINI_API_KEY else ""
+        }
         SmartMatchVerifier.updateConfig(
             SmartMatchVerifier.Config(
                 enabled = aiMatchVerifierEnabled.value,
-                provider = aiMatchProvider.value,
-                apiKey = aiMatchApiKey.value,
-                baseUrl = aiMatchBaseUrl.value.ifBlank { aiMatchProvider.value.defaultBaseUrl },
-                model = aiMatchModel.value.ifBlank { aiMatchProvider.value.defaultModel },
+                provider = provider,
+                apiKey = effectiveKey,
+                baseUrl = aiMatchBaseUrl.value.ifBlank { provider.defaultBaseUrl },
+                model = aiMatchModel.value.ifBlank { provider.defaultModel },
             ),
         )
     }

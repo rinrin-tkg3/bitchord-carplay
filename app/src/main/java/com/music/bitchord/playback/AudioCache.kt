@@ -1562,7 +1562,9 @@ object AudioCache {
                     if (addon == null) DirectSourceGate.startedOnYouTube(id, upcoming.target)
                 }
             }
-            fetch(id, 0, PRELOAD_BYTES)
+            if (AppSettings.meteredConnection.value != true) {
+                fetch(id, 0, PRELOAD_BYTES)
+            }
         }
     }
 

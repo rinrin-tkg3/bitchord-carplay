@@ -172,6 +172,7 @@ import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.settings.LastPlayerScreen
 import com.music.bitchord.data.settings.PlayerTheme
 import com.music.bitchord.data.model.LikeStatus
+import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
 import com.music.bitchord.data.model.PLAYER_ART_PX
 import com.music.bitchord.data.model.QueueEntryIdentity
@@ -347,7 +348,9 @@ private fun PlayerMeshBackdrop(
     val mix = ambient.mixFor(seed != null)
     val url = imageUrl ?: ambient.incoming?.resolvedUrl
     val frame = canvasFrame()
-    val mesh = key(entry ?: trackKey, snapKey) { rememberArtworkMesh(url, frame, ART_PX, seed, canvasKey) }
+    val meteredConnection by PlayerSettings.meteredConnection.collectAsStateWithLifecycle()
+    val meshArtPx = if (meteredConnection == true) NOTIFICATION_ART_PX else ART_PX
+    val mesh = key(entry ?: trackKey, snapKey) { rememberArtworkMesh(url, frame, meshArtPx, seed, canvasKey) }
     val currentSeamTarget by rememberUpdatedState(seamTarget)
     val seam = remember { Animatable(Snapshot.withoutReadObservation { seamTarget() }, Dp.VectorConverter) }
     // Glides to a clip's edge as the clip fades in, and is put straight where
@@ -992,10 +995,12 @@ fun NowPlayingScreen(
     // every surface below reads the same value rather than each triggering
     // its own extraction.
     val remoteArt = rememberRemoteArtworkUrl(song)
+    val meteredConnection by PlayerSettings.meteredConnection.collectAsStateWithLifecycle()
+    val activeArtPx = if (meteredConnection == true) NOTIFICATION_ART_PX else ART_PX
     // This is produced by the palette's existing 128 px decode and cache. It
     // samples the upper band rather than the whole sleeve because that is what
     // lies beneath the status bar when the player expands to full bleed.
-    val artTopLuminance = rememberArtworkTopBandLuminance(remoteArt, ART_PX)
+    val artTopLuminance = rememberArtworkTopBandLuminance(remoteArt, activeArtPx)
     val artworkStatusScrimAlpha = topBandScrimAlpha(artTopLuminance)
 
     // Media-player convention: the player always owns light status icons. The
@@ -1619,13 +1624,13 @@ fun NowPlayingScreen(
     // had and never re-emits, so the `onState` that is the sole writer here
     // never fires again. Keyed on the cover there is nothing to reset: the
     // bitmap really is still loaded, so the state stays true.
-    val art = rememberPlayerArtwork(remoteArt)
+    val art = rememberPlayerArtwork(remoteArt, activeArtPx)
     val autoMixCover = rememberAutoMixCover(coverEntry, art, artworkGate)
     val autoMixFrames = autoMixCover.framesFor(coverEntry, artworkGate)
     val heroIncomingStill = autoMixFrames?.incoming.takeIf {
         heroMode && pair?.liveOutgoing == true && !pair.liveIncoming
     }
-    fun coverLoaded() = autoMixFrames != null || art.loaded
+    fun coverLoaded() = autoMixFrames != null || art.loaded || art.hasSameSongPlaceholder
     // Sticky, unlike [PlayerArtwork.loaded]: the banner is the shape of the player rather
     // than a property of the track in it. Waiting on each new cover would
     // collapse the banner into a card and blow it back out on every skip —
@@ -1649,7 +1654,7 @@ fun NowPlayingScreen(
     LaunchedEffect(art, coverEntry, canvasRenderedState, artworkGate) {
         if (heroSettled) return@LaunchedEffect
         snapshotFlow {
-            autoMixCover.framesFor(coverEntry, artworkGate) != null || art.loaded || canvasRenderedState.value
+            autoMixCover.framesFor(coverEntry, artworkGate) != null || art.loaded || art.hasSameSongPlaceholder || canvasRenderedState.value
         }.first { it }
         heroSettled = true
         lastHeroSettled = true
@@ -2032,7 +2037,7 @@ fun NowPlayingScreen(
     val blurSnapKey = rememberAmbientSnapKey(ambient.snapKey(blurSeed != null))
     val fullArtworkBlurImage = rememberFullArtworkBlurImage(
         imageUrl = ambientBlurUrl,
-        artPx = ART_PX,
+        artPx = activeArtPx,
         seed = blurSeed,
         currentSelectionOnly = ambient.direct != null,
         prepare = playerTheme == PlayerTheme.SIMPLE || landscape || tabletArtworkBackdrop ||

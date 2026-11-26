@@ -1,8 +1,12 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.ai.SmartMatchVerifier
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.QueueBuilder
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -185,5 +189,55 @@ class LyricsAndTrackMatchHardeningTest {
         // Deduplicates already-existing tracks while preserving remaining order
         val extendedAgain = QueueBuilder.extendExact(existing + ytRelated.take(2), ytRelated, limit = 10)
         assertEquals(listOf("yt000000003", "yt000000004", "yt000000005"), extendedAgain.map { it.videoId })
+    }
+
+    @Test
+    fun smartMatchVerifierConfigReadinessAndJsonParsing() {
+        val disabled = SmartMatchVerifier.Config(
+            enabled = false,
+            provider = SmartMatchVerifier.Provider.GEMINI,
+            apiKey = "dummy-key",
+        )
+        assertFalse(disabled.isReady)
+
+        val geminiNoKey = SmartMatchVerifier.Config(
+            enabled = true,
+            provider = SmartMatchVerifier.Provider.GEMINI,
+            apiKey = "",
+        )
+        assertFalse(geminiNoKey.isReady)
+
+        val geminiReady = SmartMatchVerifier.Config(
+            enabled = true,
+            provider = SmartMatchVerifier.Provider.GEMINI,
+            apiKey = "dummy-key",
+        )
+        assertTrue(geminiReady.isReady)
+        assertEquals("gemini-flash-lite-latest", geminiReady.model)
+
+        val localOpenAi = SmartMatchVerifier.Config(
+            enabled = true,
+            provider = SmartMatchVerifier.Provider.OPENAI_COMPATIBLE,
+            apiKey = "",
+            baseUrl = "http://127.0.0.1:11434/v1",
+            model = "gemma3",
+        )
+        assertTrue(localOpenAi.isReady)
+
+        val fenced = SmartMatchVerifier.parseJsonObject(
+            """
+            ```json
+            {"same_recording": false, "confidence": 0.95, "reason": "Solo version vs original"}
+            ```
+            """.trimIndent(),
+        )
+        assertNotNull(fenced)
+        assertEquals(false, fenced["same_recording"]?.jsonPrimitive?.booleanOrNull)
+
+        val wrapped = SmartMatchVerifier.parseJsonObject("""Answer: {"best_index": 2, "reason": "Exact match"} done""")
+        assertNotNull(wrapped)
+        assertEquals(2, wrapped["best_index"]?.jsonPrimitive?.intOrNull)
+
+        assertNull(SmartMatchVerifier.parseJsonObject("not json at all"))
     }
 }

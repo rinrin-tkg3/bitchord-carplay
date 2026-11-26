@@ -306,7 +306,11 @@ internal fun LyricsOffsetSheet(
                                 },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Color.White,
-                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedTrackColor = Color(0xFF34C759),
+                                    checkedBorderColor = Color.Transparent,
+                                    uncheckedThumbColor = Color.White.copy(alpha = 0.90f),
+                                    uncheckedTrackColor = Color.White.copy(alpha = 0.22f),
+                                    uncheckedBorderColor = Color.White.copy(alpha = 0.18f),
                                 ),
                             )
                         }

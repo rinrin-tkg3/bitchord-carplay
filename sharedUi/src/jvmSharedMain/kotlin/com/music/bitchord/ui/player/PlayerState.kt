@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import coil3.PlatformContext
+import coil3.SingletonImageLoader
 import coil3.compose.LocalPlatformContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImagePainter
@@ -27,7 +28,11 @@ import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import com.music.bitchord.data.canvas.CanvasArtwork
 import com.music.bitchord.data.canvas.CanvasSource
+import com.music.bitchord.data.model.CARD_ART_PX
+import com.music.bitchord.data.model.HEADER_ART_PX
+import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PLAYER_ART_MEMORY_CACHE_KEY_EXTRA
+import com.music.bitchord.data.model.ROW_ART_PX
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.artworkAt
 import kotlin.math.abs
@@ -101,9 +106,13 @@ internal fun rememberCanvasArtwork(song: Song): CanvasArtwork? {
  * next track's hold-over placeholder came up pixelated. The extra keeps the full-size
  * decode in its own slot; same-size widget requests use the same extra.
  */
-internal fun playerCoverRequest(context: PlatformContext, artworkUrl: String?): ImageRequest.Builder =
-    ImageRequest.Builder(context).data(artworkUrl).size(ART_PX)
-        .memoryCacheKeyExtra(PLAYER_ART_MEMORY_CACHE_KEY_EXTRA, ART_PX.toString())
+internal fun playerCoverRequest(
+    context: PlatformContext,
+    artworkUrl: String?,
+    artPx: Int = ART_PX,
+): ImageRequest.Builder =
+    ImageRequest.Builder(context).data(artworkUrl).size(artPx)
+        .memoryCacheKeyExtra(PLAYER_ART_MEMORY_CACHE_KEY_EXTRA, artPx.toString())
 
 /**
  * The player's cover: the one request every surface draws it from, whether it
@@ -115,8 +124,11 @@ internal fun playerCoverRequest(context: PlatformContext, artworkUrl: String?): 
 internal class PlayerArtwork(
     val url: String?,
     private val context: PlatformContext,
-    /** The last track's cover, drawn in this one's place until it loads — see [lastCover]. */
+    /** The last track's cover, or this track's already-cached smaller thumbnail — see [lastCover]. */
     private val holdOver: MemoryCache.Key? = null,
+    private val artPx: Int = ART_PX,
+    /** True when [holdOver] is an already-cached rendition of THIS exact song (e.g. Home card/row). */
+    val hasSameSongPlaceholder: Boolean = false,
 ) {
     /**
      * Whether the cover is on screen. Keyed on the artwork rather than on the
@@ -187,7 +199,7 @@ internal class PlayerArtwork(
      */
     val request: ImageRequest by derivedStateOf {
         val attempt = attempt
-        playerCoverRequest(context, url)
+        playerCoverRequest(context, url, artPx)
             // Not part of the cache key, so the AutoMix prepared cover still shares it.
             .placeholderMemoryCacheKey(holdOver)
             // What makes a retry a new request as far as Coil's model comparison
@@ -220,13 +232,49 @@ internal class PlayerArtwork(
     }
 }
 
+/**
+ * Looks up an already-decoded memory-cache entry for THIS exact song across
+ * smaller artwork rungs (Home cards, list rows, notification art) so opening
+ * NowPlaying on a slow network paints the exact jacket in 0 ms while the higher
+ * resolution rendition loads in the background.
+ */
+private fun findCachedArtworkPlaceholder(
+    context: PlatformContext,
+    remoteArt: String?,
+    targetPx: Int,
+): MemoryCache.Key? {
+    if (remoteArt.isNullOrBlank()) return null
+    val cache = runCatching { SingletonImageLoader.get(context).memoryCache }.getOrNull() ?: return null
+    val keys = cache.keys
+    if (keys.isEmpty()) return null
+    val candidates = linkedSetOf<String>()
+    remoteArt.artworkAt(targetPx)?.let(candidates::add)
+    remoteArt.artworkAt(HEADER_ART_PX)?.let(candidates::add)
+    remoteArt.artworkAt(NOTIFICATION_ART_PX)?.let(candidates::add)
+    remoteArt.artworkAt(CARD_ART_PX)?.let(candidates::add)
+    remoteArt.artworkAt(ROW_ART_PX)?.let(candidates::add)
+    candidates.add(remoteArt)
+    for (candidate in candidates) {
+        val match = keys.firstOrNull { it.key == candidate }
+        if (match != null && cache[match] != null) return match
+    }
+    return null
+}
+
 @Composable
-internal fun rememberPlayerArtwork(remoteArt: String?): PlayerArtwork {
+internal fun rememberPlayerArtwork(remoteArt: String?, artPx: Int = ART_PX): PlayerArtwork {
     val context = LocalPlatformContext.current
-    val artUrl = remoteArt?.artworkAt(ART_PX)
+    val artUrl = remoteArt?.artworkAt(artPx)
     val last = remember { arrayOfNulls<PlayerArtwork>(1) }
-    val art = remember(artUrl) {
-        PlayerArtwork(artUrl, context, last[0]?.lastCover).also { last[0] = it }
+    val art = remember(artUrl, artPx) {
+        val cachedSelf = findCachedArtworkPlaceholder(context, remoteArt, artPx)
+        PlayerArtwork(
+            url = artUrl,
+            context = context,
+            holdOver = cachedSelf ?: last[0]?.lastCover,
+            artPx = artPx,
+            hasSameSongPlaceholder = cachedSelf != null,
+        ).also { last[0] = it }
     }
     LaunchedEffect(artUrl, art.failed) {
         // A track with no artwork at all fails immediately and would fail

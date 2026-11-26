@@ -1,5 +1,6 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.ai.SmartMatchVerifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -136,13 +137,15 @@ object LyricsRepository {
                     val found = fetch(
                         source,
                         videoId,
-                        searchTitle,
-                        searchArtist,
-                        durationMs,
-                        album,
-                        recording,
-                        hit,
-                        documents::get,
+                        rawTitle = title,
+                        rawArtist = artist,
+                        title = searchTitle,
+                        artist = searchArtist,
+                        durationMs = durationMs,
+                        album = album,
+                        isrc = recording,
+                        hit = hit,
+                        get = documents::get,
                     )?.let { result(source, it) }
                     onSourceResult?.invoke(source, found)
                     found
@@ -157,13 +160,44 @@ object LyricsRepository {
         }
 
         try {
-            pick(racing.map { (source, job) -> source to suspend { job.await() } }, prioritizeSyllableSync)
+            pick(
+                racing = racing.map { (source, job) -> source to suspend { job.await() } },
+                prioritizeSyllableSync = prioritizeSyllableSync,
+                verify = { candidate -> verifySelectedLyrics(candidate, title, artist, album, durationMs) },
+            )
         } finally {
             // Whoever lost the race is no longer worth waiting on, and
             // coroutineScope will not return while they are still running.
             racing.forEach { it.second.cancel() }
             documents.cancel()
         }
+    }
+
+    /**
+     * Runs the built-in LLM content check on ONLY the winning lyrics candidate (max 1 call
+     * per track instead of once per parallel provider), conserving mobile data and API quota.
+     */
+    private suspend fun verifySelectedLyrics(
+        candidate: Result,
+        rawTitle: String,
+        rawArtist: String,
+        album: String?,
+        durationMs: Long,
+    ): Boolean {
+        val skipLlmCheck = candidate.source == LyricsSource.YOUTUBE_MUSIC ||
+            candidate.source == LyricsSource.YOUTUBE_TRANSCRIPT ||
+            candidate.source == LyricsSource.PETIT_LYRICS ||
+            candidate.source == LyricsSource.KUGOU
+        if (skipLlmCheck || !SmartMatchVerifier.isConfigured()) return true
+        val verdict = SmartMatchVerifier.verifyLyricsBelongToTrack(
+            title = rawTitle,
+            artist = rawArtist,
+            album = album,
+            durationMs = durationMs,
+            sourceName = candidate.source.label,
+            lines = candidate.lines,
+        )
+        return verdict == null || verdict.matches || verdict.confidence < 0.75
     }
 
     /**
@@ -177,6 +211,7 @@ object LyricsRepository {
     internal suspend fun pick(
         racing: List<Pair<LyricsSource, suspend () -> Result?>>,
         prioritizeSyllableSync: Boolean,
+        verify: suspend (Result) -> Boolean = { true },
     ): Result? {
         var lineSynced: Result? = null
         var plain: Result? = null
@@ -185,11 +220,17 @@ object LyricsRepository {
             if ((lineSynced ?: plain) != null && source == LyricsSource.GENIUS) continue
 
             val found = runCatching { await() }.getOrNull() ?: continue
-            if (found.lines.any { it.isWordSynced }) return found
+            if (found.lines.any { it.isWordSynced }) {
+                if (verify(found)) return found
+                continue
+            }
             if (found.lines.any { it.timeMs > 0 }) {
-                if (!prioritizeSyllableSync) return found
-                if (lineSynced == null) lineSynced = found
-            } else if (plain == null) {
+                if (!prioritizeSyllableSync) {
+                    if (verify(found)) return found
+                    continue
+                }
+                if (lineSynced == null && verify(found)) lineSynced = found
+            } else if (plain == null && verify(found)) {
                 plain = found
             }
         }
@@ -199,6 +240,8 @@ object LyricsRepository {
     private suspend fun fetch(
         source: LyricsSource,
         videoId: String,
+        rawTitle: String,
+        rawArtist: String,
         title: String,
         artist: String,
         durationMs: Long,
@@ -210,7 +253,7 @@ object LyricsRepository {
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
-            LyricsSource.PETIT_LYRICS -> PetitLyrics.lyrics(title, artist, durationMs, album)
+            LyricsSource.PETIT_LYRICS -> PetitLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)
@@ -229,7 +272,7 @@ object LyricsRepository {
             LyricsSource.PAXSENIX -> PaxSenix.lyrics(title, artist, durationMs, album)
             LyricsSource.PAXSENIX_SPOTIFY -> PaxSenix.spotifyLyrics(title, artist, durationMs)
             LyricsSource.PAXSENIX_MUSIXMATCH -> PaxSenix.musixmatchLyrics(title, artist, durationMs)
-            LyricsSource.KUGOU -> KuGou.lyrics(title, artist, durationMs, album)
+            LyricsSource.KUGOU -> KuGou.lyrics(rawTitle, rawArtist, durationMs, album)
             LyricsSource.MEGALOBIZ -> Megalobiz.lyrics(title, artist)
             LyricsSource.GENIUS -> Genius.lyrics(title, artist)
         }

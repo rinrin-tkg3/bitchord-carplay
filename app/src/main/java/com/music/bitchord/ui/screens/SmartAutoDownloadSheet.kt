@@ -27,6 +27,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
@@ -144,6 +146,13 @@ fun SmartAutoDownloadSheet(
 
     var wifiWarningDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showApiKey by remember { mutableStateOf(false) }
+    var showAdvancedLlmConfig by remember {
+        mutableStateOf(
+            !AppSettings.hasBuiltInGeminiKey ||
+                aiApiKey.isNotBlank() ||
+                aiProvider != SmartMatchVerifier.Provider.GEMINI,
+        )
+    }
     var testingLlm by remember { mutableStateOf(false) }
     var llmTestResult by remember { mutableStateOf<String?>(null) }
 
@@ -676,9 +685,9 @@ fun SmartAutoDownloadSheet(
                     }
                 }
 
-                // Optional AI (LLM) Track & Lyrics Semantic Verifier Card
+                // Built-in / Custom AI (LLM) Track & Lyrics Semantic Verifier Card
                 item {
-                    SheetSectionHeader(title = "AI (LLM) 楽曲バージョン・歌詞照合 (オプション)")
+                    SheetSectionHeader(title = "AI (LLM) 楽曲バージョン・歌詞照合")
                     SheetCard {
                         Column(
                             modifier = Modifier
@@ -704,7 +713,7 @@ fun SmartAutoDownloadSheet(
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     Text(
-                                        text = "(〇〇MIX)・(ソロバージョン)・ショート版と原曲の取り違えや、PetitLyrics/KuGou歌詞の誤一致をLLMで精密判定します",
+                                        text = "(〇〇MIX)・(ソロバージョン)・ショート版と原曲の取り違えや、全プロバイダーの歌詞誤一致をLLMで精密判定します",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -717,88 +726,45 @@ fun SmartAutoDownloadSheet(
                             }
 
                             if (aiEnabled) {
+                                val usingBuiltInGemini = AppSettings.hasBuiltInGeminiKey &&
+                                    aiProvider == SmartMatchVerifier.Provider.GEMINI &&
+                                    aiApiKey.isBlank()
+
                                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
-                                Text(
-                                    text = "プロバイダー",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    SmartMatchVerifier.Provider.entries.forEach { prov ->
-                                        val selected = aiProvider == prov
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                            contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                if (usingBuiltInGemini) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xFF2E7D32).copy(alpha = 0.14f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
                                             modifier = Modifier
-                                                .weight(1f)
-                                                .clickable {
-                                                    AppSettings.setAiMatchProvider(prov)
-                                                    llmTestResult = null
-                                                },
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text(
-                                                text = if (prov == SmartMatchVerifier.Provider.GEMINI) "Gemini API" else "OpenAI互換",
-                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            Icon(
+                                                Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = Color(0xFF4CAF50),
+                                                modifier = Modifier.size(18.dp),
                                             )
+                                            Spacer(Modifier.width(8.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "内蔵 Gemini AI 設定済み（自動有効）",
+                                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = Color(0xFF4CAF50),
+                                                )
+                                                Text(
+                                                    text = "モデル: ${aiModel.ifBlank { aiProvider.defaultModel }}（ローカルキャッシュ対応・追加設定不要）",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                     }
-                                }
-
-                                OutlinedTextField(
-                                    value = aiApiKey,
-                                    onValueChange = {
-                                        AppSettings.setAiMatchApiKey(it)
-                                        llmTestResult = null
-                                    },
-                                    label = { Text("APIキー") },
-                                    placeholder = {
-                                        Text(
-                                            if (aiProvider == SmartMatchVerifier.Provider.GEMINI) "AIza..." else "sk-... (ローカルLLMは空欄可)",
-                                        )
-                                    },
-                                    singleLine = true,
-                                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                                    trailingIcon = {
-                                        IconButton(onClick = { showApiKey = !showApiKey }) {
-                                            Icon(
-                                                if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                contentDescription = null,
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-
-                                OutlinedTextField(
-                                    value = aiModel,
-                                    onValueChange = {
-                                        AppSettings.setAiMatchModel(it)
-                                        llmTestResult = null
-                                    },
-                                    label = { Text("モデル名") },
-                                    placeholder = { Text(aiProvider.defaultModel) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-
-                                if (aiProvider == SmartMatchVerifier.Provider.OPENAI_COMPATIBLE) {
-                                    OutlinedTextField(
-                                        value = aiBaseUrl,
-                                        onValueChange = {
-                                            AppSettings.setAiMatchBaseUrl(it)
-                                            llmTestResult = null
-                                        },
-                                        label = { Text("エンドポイント Base URL") },
-                                        placeholder = { Text(aiProvider.defaultBaseUrl) },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
                                 }
 
                                 OutlinedButton(
@@ -834,8 +800,121 @@ fun SmartAutoDownloadSheet(
                                     Text(
                                         text = msg,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (msg.startsWith("✓")) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
+                                        color = if (msg.startsWith("✓")) Color(0xFF4CAF50) else MaterialTheme.colorScheme.error,
                                     )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { showAdvancedLlmConfig = !showAdvancedLlmConfig }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "カスタムAPIキー・詳細設定",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Icon(
+                                        imageVector = if (showAdvancedLlmConfig) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+
+                                if (showAdvancedLlmConfig) {
+                                    Text(
+                                        text = "プロバイダー",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        SmartMatchVerifier.Provider.entries.forEach { prov ->
+                                            val selected = aiProvider == prov
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                                contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clickable {
+                                                        AppSettings.setAiMatchProvider(prov)
+                                                        llmTestResult = null
+                                                    },
+                                            ) {
+                                                Text(
+                                                    text = if (prov == SmartMatchVerifier.Provider.GEMINI) "Gemini API" else "OpenAI互換",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = aiApiKey,
+                                        onValueChange = {
+                                            AppSettings.setAiMatchApiKey(it)
+                                            llmTestResult = null
+                                        },
+                                        label = { Text("APIキー（任意の上書き）") },
+                                        placeholder = {
+                                            Text(
+                                                when {
+                                                    aiProvider == SmartMatchVerifier.Provider.GEMINI && AppSettings.hasBuiltInGeminiKey ->
+                                                        "空欄時は内蔵 Gemini キーを自動使用"
+                                                    aiProvider == SmartMatchVerifier.Provider.GEMINI ->
+                                                        "AIza..."
+                                                    else ->
+                                                        "sk-... (ローカルLLMは空欄可)"
+                                                },
+                                            )
+                                        },
+                                        singleLine = true,
+                                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                                Icon(
+                                                    if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = null,
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+
+                                    OutlinedTextField(
+                                        value = aiModel,
+                                        onValueChange = {
+                                            AppSettings.setAiMatchModel(it)
+                                            llmTestResult = null
+                                        },
+                                        label = { Text("モデル名") },
+                                        placeholder = { Text(aiProvider.defaultModel) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+
+                                    if (aiProvider == SmartMatchVerifier.Provider.OPENAI_COMPATIBLE) {
+                                        OutlinedTextField(
+                                            value = aiBaseUrl,
+                                            onValueChange = {
+                                                AppSettings.setAiMatchBaseUrl(it)
+                                                llmTestResult = null
+                                            },
+                                            label = { Text("エンドポイント Base URL") },
+                                            placeholder = { Text(aiProvider.defaultBaseUrl) },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
                                 }
                             }
                         }

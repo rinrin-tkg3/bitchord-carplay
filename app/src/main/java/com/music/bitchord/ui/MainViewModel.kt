@@ -2734,6 +2734,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Direct Source Stream fetches nothing before it is played. Warming
         // here would also pin JioSaavn's quick answer ahead of the addon.
         if (DirectSourceGate.isActive()) return
+        // Avoid speculative stream-URL lookups over metered mobile data.
+        if (AppSettings.meteredConnection.value == true) return
         viewModelScope.launch {
             runCatching {
                 val audio = song
