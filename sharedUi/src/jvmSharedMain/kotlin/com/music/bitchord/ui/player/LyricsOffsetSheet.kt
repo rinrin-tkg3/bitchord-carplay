@@ -283,7 +283,7 @@ internal fun LyricsOffsetSheet(
                                     color = Color.White,
                                 )
                                 Text(
-                                    text = "再生中の音をマイクで定期的に聞き取りカーナビ等の遅延を補正",
+                                    text = "接続ごと・曲ごとにマイクで自動再計測し 0〜5000ms の遅延へ即時追従",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color.White.copy(alpha = 0.58f),
                                 )

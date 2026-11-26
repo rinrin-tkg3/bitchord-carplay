@@ -31,29 +31,48 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Periodically (and on-demand) listens via the Android microphone during active playback
- * to measure Bluetooth / car-navigation acoustic output latency and automatically compensate
- * synced lyrics timing.
+ * Adaptive real-time acoustic latency calibrator for Bluetooth / car navigation systems.
  *
- * - Tap into audible Float32 PCM in [PrecisionAudioSink] ONLY when enabled or measuring.
- * - Captures a brief 3.5-second 16kHz mono mic window, immediately releases `AudioRecord`,
- *   and cross-correlates 8-band mid-frequency spectral flux (300–3600 Hz) against the
- *   reference ring buffer via [AcousticLatencyEngine].
- * - Rejects noisy/quiet/speech windows using Peak-to-Sidelobe Ratio (PSR) gating.
- * - Remembers calibrated offset per Bluetooth device name and auto-resets active offset
- *   to 0 ms whenever Bluetooth disconnects.
+ * Designed specifically for real-world car head units whose Bluetooth A2DP lag:
+ * - Changes on EVERY new connection (never restores stale offsets from previous drives!).
+ * - Can be ~0 ms on Track 1 and suddenly jump to +2,000..+5,000 ms on Track 2 (or vice versa)
+ *   after a track transition, seek, pause/resume, or mid-song Bluetooth re-buffer.
+ *
+ * Strategy:
+ * - Supports full **0 .. 5,000 ms** lag detection using a 15-second rolling reference buffer
+ *   (`capacityFrames = 750` at 50 Hz) aligned directly to ExoPlayer's playhead timeline.
+ * - Immediately triggers fresh measurement ~6.5 s after every track change, seek, or resume
+ *   (giving 6.5 s + 3.5 s = 10 s of reference audio to cover the full 0..5,000 ms range on
+ *   the very first shot!), with fast 5 s retries if the intro was silent/noisy.
+ * - Continues monitoring every 20 s mid-song:
+ *   - High-confidence large lag jumps (>= 200 ms, corr >= 0.30, PSR >= 4.5) apply IMMEDIATELY
+ *     so sudden car-nav desyncs are fixed in one shot without waiting minutes for a median window.
+ *   - Moderate-confidence jumps confirm with a quick 3 s follow-up capture before applying.
+ *   - Small steady-state jitter (< 200 ms) is smoothed with a 3-sample median + 25 ms deadband.
+ * - Automatically resets to 0 ms on Bluetooth disconnect or new connection.
  */
 object MicLyricsLatencyCalibrator {
 
     private const val TAG = "MicLyricsCalibrator"
     private const val CAPTURE_DURATION_MS = 3_500L
-    private const val INITIAL_DELAY_MS = 8_000L
-    private const val PERIODIC_INTERVAL_MS = 45_000L
-    private const val MAX_RECENT_SAMPLES = 5
+    private const val MIN_REF_PREFILL_MS = 5_600L
+    private const val TRACK_CHANGE_DELAY_MS = 6_500L
+    private const val FAST_RETRY_DELAY_MS = 5_000L
+    private const val JUMP_CONFIRM_DELAY_MS = 3_000L
+    private const val PERIODIC_INTERVAL_MS = 20_000L
+    private const val MAX_FAST_RETRIES = 3
+
+    private const val MIN_LAG_MS = -150
+    private const val MAX_LAG_MS = AppSettings.MAX_AUTO_LYRICS_OFFSET_MS // 5,000 ms
+    private const val MAX_RECENT_SAMPLES = 3
+    private const val LARGE_JUMP_THRESHOLD_MS = 200
+    private const val STRONG_CORR_THRESHOLD = 0.30f
+    private const val STRONG_PSR_THRESHOLD = 4.5f
+    private const val ZERO_SNAP_THRESHOLD_MS = 35
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val measureLock = Mutex()
-    private val referenceRing = AcousticLatencyEngine.ReferenceRingBuffer(capacityFrames = 500)
+    private val referenceRing = AcousticLatencyEngine.ReferenceRingBuffer(capacityFrames = 750)
 
     private var appContext: Context? = null
     private var periodicJob: Job? = null
@@ -68,7 +87,8 @@ object MicLyricsLatencyCalibrator {
     private var bluetoothState = BluetoothTelemetry()
 
     private val recentSamples = ArrayDeque<Int>(MAX_RECENT_SAMPLES)
-    private var activeDeviceKey: String? = null
+    private var pendingJumpMs: Int? = null
+    private var trackLocked = false
 
     private val _uiState = MutableStateFlow(MicCalibrationUi())
     val uiState: StateFlow<MicCalibrationUi> = _uiState.asStateFlow()
@@ -80,12 +100,14 @@ object MicLyricsLatencyCalibrator {
             AppSettings.micLyricsAutoSync.collect { enabled ->
                 if (!enabled) {
                     stopPeriodicLoop()
+                    clearSessionMeasurements()
                     AppSettings.setAutoAcousticLyricsOffsetMs(0)
-                    updateUi(enabled = false, measuring = false, statusText = "オフ")
+                    updateUi(enabled = false, measuring = false, autoOffsetMs = 0, statusText = "オフ")
                 } else {
-                    restoreDeviceOffsetIfConnected()
-                    updateUi(enabled = true, statusText = idleStatusText())
-                    maybeStartPeriodicLoop()
+                    clearSessionMeasurements()
+                    AppSettings.setAutoAcousticLyricsOffsetMs(0)
+                    updateUi(enabled = true, autoOffsetMs = 0, statusText = idleStatusText())
+                    restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
                 }
             }
         }
@@ -95,24 +117,54 @@ object MicLyricsLatencyCalibrator {
     fun isReferenceTapNeeded(): Boolean =
         manualMeasuring || (AppSettings.micLyricsAutoSync.value && bluetoothState.isConnected && isLocallyPlaying)
 
-    /** Called on the audible player's audio thread right after DSP processing. */
-    fun onAudibleAudioBlock(block: AudioBlock, sampleRateHz: Int) {
+    /**
+     * Called on the audible player's audio thread right after DSP processing.
+     * [playheadBlockEndNanos] is the wall-clock `elapsedRealtimeNanos` instant when ExoPlayer's
+     * playhead (the lyrics clock) reaches the end of [block], eliminating AudioTrack buffer bias.
+     */
+    fun onAudibleAudioBlock(
+        block: AudioBlock,
+        sampleRateHz: Int,
+        playheadBlockEndNanos: Long = SystemClock.elapsedRealtimeNanos(),
+    ) {
         if (!isReferenceTapNeeded()) return
-        referenceRing.pushAudioBlock(block, sampleRateHz, SystemClock.elapsedRealtimeNanos())
+        referenceRing.pushAudioBlock(block, sampleRateHz, playheadBlockEndNanos)
     }
 
+    /**
+     * Called on every track transition (normal advance, skip, or crossfade handoff).
+     * Car navigation systems frequently shift Bluetooth A2DP latency dramatically between songs
+     * (e.g. 0 ms on Track 1 -> 2,500+ ms on Track 2), so we flush the previous song's samples
+     * and schedule an immediate fresh measurement for the new song.
+     */
+    fun onTrackChanged() {
+        referenceRing.reset()
+        clearSessionMeasurements()
+        if (AppSettings.micLyricsAutoSync.value && bluetoothState.isConnected && isLocallyPlaying) {
+            updateUi(statusText = "曲切替を検知 · 新しい曲の遅延を自動再計測中...")
+            restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+        }
+    }
+
+    /** Called on user seek; flushes reference buffer and re-checks delay in case BT buffer shifted. */
     fun onPlaybackSeekOrReset() {
         referenceRing.reset()
+        pendingJumpMs = null
+        trackLocked = false
+        if (AppSettings.micLyricsAutoSync.value && bluetoothState.isConnected && isLocallyPlaying) {
+            restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+        }
     }
 
     fun onLocalPlaybackStateChanged(playing: Boolean) {
         if (isLocallyPlaying == playing) return
         isLocallyPlaying = playing
+        referenceRing.reset()
+        clearSessionMeasurements()
         if (!playing) {
-            referenceRing.reset()
             stopPeriodicLoop()
         } else {
-            maybeStartPeriodicLoop()
+            restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
         }
         refreshPermissionAndUi()
     }
@@ -123,8 +175,8 @@ object MicLyricsLatencyCalibrator {
         bluetoothState = telemetry
 
         if (!telemetry.isConnected) {
-            activeDeviceKey = null
-            recentSamples.clear()
+            referenceRing.reset()
+            clearSessionMeasurements()
             stopPeriodicLoop()
             AppSettings.setAutoAcousticLyricsOffsetMs(0)
             updateUi(
@@ -138,21 +190,20 @@ object MicLyricsLatencyCalibrator {
 
         val devKey = telemetry.deviceName?.takeIf { it.isNotBlank() } ?: "Bluetooth Audio"
         if (!prevConnected || devKey != prevName) {
-            activeDeviceKey = devKey
-            recentSamples.clear()
+            // NEVER restore stale offset from a previous connection — car nav lag varies every session!
+            referenceRing.reset()
+            clearSessionMeasurements()
+            AppSettings.setAutoAcousticLyricsOffsetMs(0)
             if (AppSettings.micLyricsAutoSync.value) {
-                val saved = AppSettings.savedBluetoothLyricsOffset(devKey)
-                AppSettings.setAutoAcousticLyricsOffsetMs(saved)
-                if (saved != 0) recentSamples.addLast(saved)
                 updateUi(
                     bluetoothConnected = true,
                     deviceName = devKey,
-                    autoOffsetMs = saved,
-                    statusText = if (saved != 0) "記憶済みの遅延を適用中 (${formatSigned(saved)})" else "再生中に自動測定します",
+                    autoOffsetMs = 0,
+                    statusText = "新規接続を検知 · 今回の遅延を自動測定します (0〜5000ms対応)",
                 )
-                maybeStartPeriodicLoop()
+                restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
             } else {
-                updateUi(bluetoothConnected = true, deviceName = devKey)
+                updateUi(bluetoothConnected = true, deviceName = devKey, autoOffsetMs = 0)
             }
         }
     }
@@ -162,9 +213,8 @@ object MicLyricsLatencyCalibrator {
     }
 
     fun clearActiveOffset() {
-        recentSamples.clear()
+        clearSessionMeasurements()
         AppSettings.setAutoAcousticLyricsOffsetMs(0)
-        activeDeviceKey?.let { AppSettings.clearBluetoothLyricsOffset(it) }
         updateUi(autoOffsetMs = 0, statusText = "自動補正を 0 ms にリセットしました")
     }
 
@@ -183,36 +233,43 @@ object MicLyricsLatencyCalibrator {
         }
     }
 
-    private fun restoreDeviceOffsetIfConnected() {
-        if (!bluetoothState.isConnected) {
-            AppSettings.setAutoAcousticLyricsOffsetMs(0)
-            return
-        }
-        val devKey = bluetoothState.deviceName?.takeIf { it.isNotBlank() } ?: "Bluetooth Audio"
-        activeDeviceKey = devKey
-        val saved = AppSettings.savedBluetoothLyricsOffset(devKey)
-        AppSettings.setAutoAcousticLyricsOffsetMs(saved)
-        if (saved != 0 && recentSamples.isEmpty()) {
-            recentSamples.addLast(saved)
-        }
+    private fun clearSessionMeasurements() {
+        recentSamples.clear()
+        pendingJumpMs = null
+        trackLocked = false
     }
 
-    private fun maybeStartPeriodicLoop() {
+    private fun restartPeriodicLoop(initialDelayMs: Long) {
+        stopPeriodicLoop()
         val ctx = appContext ?: return
         if (!AppSettings.micLyricsAutoSync.value || !isLocallyPlaying || !bluetoothState.isConnected) {
-            stopPeriodicLoop()
             return
         }
         if (!hasRecordPermission(ctx)) {
             updateUi(hasPermission = false, statusText = "マイク権限が必要です")
             return
         }
-        if (periodicJob?.isActive == true) return
         periodicJob = scope.launch {
-            delay(INITIAL_DELAY_MS)
+            delay(initialDelayMs)
+            var fastRetriesLeft = MAX_FAST_RETRIES
             while (isActive && AppSettings.micLyricsAutoSync.value && isLocallyPlaying && bluetoothState.isConnected) {
-                runSingleMeasurement(ctx, manual = false)
-                delay(PERIODIC_INTERVAL_MS)
+                val outcome = runSingleMeasurement(ctx, manual = false)
+                val nextDelay = when (outcome) {
+                    MeasureOutcome.NEED_JUMP_CONFIRM -> JUMP_CONFIRM_DELAY_MS
+                    MeasureOutcome.LOCKED -> {
+                        fastRetriesLeft = 0
+                        PERIODIC_INTERVAL_MS
+                    }
+                    MeasureOutcome.NO_LOCK -> {
+                        if (!trackLocked && fastRetriesLeft > 0) {
+                            fastRetriesLeft--
+                            FAST_RETRY_DELAY_MS
+                        } else {
+                            PERIODIC_INTERVAL_MS
+                        }
+                    }
+                }
+                delay(nextDelay)
             }
         }
     }
@@ -222,43 +279,57 @@ object MicLyricsLatencyCalibrator {
         periodicJob = null
     }
 
+    private enum class MeasureOutcome {
+        LOCKED,
+        NEED_JUMP_CONFIRM,
+        NO_LOCK,
+    }
+
     @SuppressLint("MissingPermission")
-    private suspend fun runSingleMeasurement(context: Context, manual: Boolean) = measureLock.withLock {
+    private suspend fun runSingleMeasurement(context: Context, manual: Boolean): MeasureOutcome = measureLock.withLock {
         if (!hasRecordPermission(context)) {
             updateUi(hasPermission = false, measuring = false, statusText = "マイク権限がありません")
-            return@withLock
+            return@withLock MeasureOutcome.NO_LOCK
         }
         if (!isLocallyPlaying) {
             updateUi(measuring = false, statusText = "再生停止中のため待機しています")
-            return@withLock
+            return@withLock MeasureOutcome.NO_LOCK
         }
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager != null && audioManager.mode != AudioManager.MODE_NORMAL) {
             updateUi(measuring = false, statusText = "通話中のためスキップしました")
-            return@withLock
+            return@withLock MeasureOutcome.NO_LOCK
         }
 
         manualMeasuring = true
-        updateUi(hasPermission = true, measuring = true, statusText = "周囲の音楽をマイクで聞き取り中 (約3.5秒)...")
-
         try {
-            // Ensure reference ring buffer has filled with at least ~2.5s of fresh audible PCM
-            if (referenceRing.snapshot().size < 120) {
-                delay(2_600L)
+            // Ensure reference ring buffer has enough history (>= 5.6s -> 280 frames) so that
+            // after 3.5s mic capture (~9.1s total), lags all the way up to 5,000 ms have full overlap!
+            val minPrefillFrames = (MIN_REF_PREFILL_MS / AcousticLatencyEngine.FRAME_MS).toInt()
+            val curFrames = referenceRing.snapshot().size
+            if (curFrames < minPrefillFrames) {
+                val neededMs = ((minPrefillFrames - curFrames) * AcousticLatencyEngine.FRAME_MS.toLong())
+                    .coerceIn(500L, MIN_REF_PREFILL_MS)
+                updateUi(
+                    hasPermission = true,
+                    measuring = true,
+                    statusText = "最大5000ms遅延を検出するため基準音声を収集中 (${(neededMs / 1000.0).roundToInt().coerceAtLeast(1)}秒)...",
+                )
+                delay(neededMs)
             }
             if (!isLocallyPlaying) {
                 updateUi(measuring = false, statusText = "再生が停止したため中断しました")
-                return@withLock
+                return@withLock MeasureOutcome.NO_LOCK
             }
 
+            updateUi(hasPermission = true, measuring = true, statusText = "周囲の音楽をマイクで聞き取り中 (約3.5秒)...")
             val capture = captureMicAudio()
             if (capture == null) {
                 updateUi(measuring = false, statusText = "マイクの初期化に失敗しました")
-                return@withLock
+                return@withLock MeasureOutcome.NO_LOCK
             }
 
             val (micSamples, count, endNanos) = capture
-            // Verify microphone audio isn't silence
             var energy = 0.0
             for (i in 0 until count) {
                 val s = micSamples[i]
@@ -267,8 +338,11 @@ object MicLyricsLatencyCalibrator {
             val rms = sqrt(energy / count.coerceAtLeast(1))
             if (rms < 0.0025) {
                 Log.d(TAG, "Mic signal too quiet (rms=$rms); skipping calibration")
-                updateUi(measuring = false, statusText = "音が小さすぎるため検出できませんでした（音量を上げて再試行）")
-                return@withLock
+                updateUi(
+                    measuring = false,
+                    statusText = if (manual) "音が小さすぎるため検出できませんでした（音量を上げて再試行）" else idleStatusText(),
+                )
+                return@withLock MeasureOutcome.NO_LOCK
             }
 
             val refSnapshot = referenceRing.snapshot()
@@ -276,8 +350,8 @@ object MicLyricsLatencyCalibrator {
             val estimate = AcousticLatencyEngine.estimateLag(
                 refFrames = refSnapshot,
                 micFrames = micFrames,
-                minLagMs = -100,
-                maxLagMs = 3_000,
+                minLagMs = MIN_LAG_MS,
+                maxLagMs = MAX_LAG_MS,
             )
 
             if (estimate == null || !estimate.confident) {
@@ -292,43 +366,92 @@ object MicLyricsLatencyCalibrator {
                     lastConfidence = estimate?.peakCorrelation ?: 0f,
                     statusText = if (manual) "$detail — 前回の補正を維持" else idleStatusText(),
                 )
-                return@withLock
+                return@withLock MeasureOutcome.NO_LOCK
             }
 
-            // Round to nearest 10 ms and clamp to sane acoustic lag window [0 .. 3000 ms]
-            val measuredMs = ((estimate.lagMs.coerceIn(0, 3_000) / 10.0).roundToInt() * 10)
+            // Round to nearest 10 ms, clamp to [0 .. 5000 ms], and snap tiny <35 ms readings to clean 0 ms
+            val clampedRaw = estimate.lagMs.coerceIn(0, MAX_LAG_MS)
+            val measuredMs = if (clampedRaw < ZERO_SNAP_THRESHOLD_MS) {
+                0
+            } else {
+                ((clampedRaw / 10.0).roundToInt() * 10).coerceIn(0, MAX_LAG_MS)
+            }
+
+            val prevApplied = AppSettings.autoAcousticLyricsOffsetMs.value
+            val jumpDelta = abs(measuredMs - prevApplied)
+            val isStrongLock = estimate.peakCorrelation >= STRONG_CORR_THRESHOLD && estimate.psr >= STRONG_PSR_THRESHOLD
+            val isFreshTrackOrManual = manual || !trackLocked || recentSamples.isEmpty()
+
+            // Handle sudden large lag changes between tracks or mid-song (e.g. 0 ms -> 3500 ms or 3500 ms -> 0 ms)
+            if (jumpDelta >= LARGE_JUMP_THRESHOLD_MS) {
+                val pending = pendingJumpMs
+                val confirmedByFollowUp = pending != null && abs(measuredMs - pending) <= 160
+                if (isFreshTrackOrManual || isStrongLock || confirmedByFollowUp) {
+                    // Apply immediately without waiting for old samples to drain out of a median buffer!
+                    recentSamples.clear()
+                    recentSamples.addLast(measuredMs)
+                    pendingJumpMs = null
+                    trackLocked = true
+                    AppSettings.setAutoAcousticLyricsOffsetMs(measuredMs)
+                    Log.i(
+                        TAG,
+                        "Acoustic lag jumped immediately: $prevApplied ms -> $measuredMs ms " +
+                            "(raw=${estimate.lagMs}ms corr=${"%.2f".format(estimate.peakCorrelation)} psr=${"%.1f".format(estimate.psr)})",
+                    )
+                    updateUi(
+                        measuring = false,
+                        autoOffsetMs = measuredMs,
+                        lastConfidence = estimate.peakCorrelation,
+                        statusText = lockedStatusText(measuredMs, estimate.peakCorrelation),
+                    )
+                    return@withLock MeasureOutcome.LOCKED
+                } else {
+                    // Moderate-confidence mid-song jump: confirm in 3 seconds so road noise never causes false jumps
+                    pendingJumpMs = measuredMs
+                    Log.d(
+                        TAG,
+                        "Moderate jump candidate $prevApplied ms -> $measuredMs ms " +
+                            "(corr=${"%.2f".format(estimate.peakCorrelation)} psr=${"%.1f".format(estimate.psr)}); confirming in 3s",
+                    )
+                    updateUi(
+                        measuring = false,
+                        lastConfidence = estimate.peakCorrelation,
+                        statusText = "ラグ変化を検知 (${formatSigned(measuredMs)}) · 確認測定中...",
+                    )
+                    return@withLock MeasureOutcome.NEED_JUMP_CONFIRM
+                }
+            }
+
+            // Small steady-state refinement (< 200 ms): use tight 3-sample median + 25 ms deadband
+            pendingJumpMs = null
             if (recentSamples.size >= MAX_RECENT_SAMPLES) recentSamples.removeFirst()
             recentSamples.addLast(measuredMs)
-
-            // Robust median filter suppresses single-shot road/cabin noise outliers
             val sorted = recentSamples.sorted()
             val smoothedMs = sorted[sorted.size / 2]
-            val prevApplied = AppSettings.autoAcousticLyricsOffsetMs.value
-            val appliedMs = if (prevApplied > 0 && abs(smoothedMs - prevApplied) < 25) {
-                prevApplied // Deadband prevents subtle micro-jitter when already locked
+            val appliedMs = if (trackLocked && abs(smoothedMs - prevApplied) < 25) {
+                prevApplied
             } else {
                 smoothedMs
             }
 
+            trackLocked = true
             AppSettings.setAutoAcousticLyricsOffsetMs(appliedMs)
-            activeDeviceKey?.let { devKey ->
-                AppSettings.saveBluetoothLyricsOffset(devKey, appliedMs)
-            }
-
             Log.i(
                 TAG,
-                "Acoustic lag locked: raw=${estimate.lagMs}ms smoothed=${appliedMs}ms " +
-                    "(corr=${"%.2f".format(estimate.peakCorrelation)} psr=${"%.1f".format(estimate.psr)} dev=$activeDeviceKey)",
+                "Acoustic lag locked: raw=${estimate.lagMs}ms applied=${appliedMs}ms " +
+                    "(corr=${"%.2f".format(estimate.peakCorrelation)} psr=${"%.1f".format(estimate.psr)})",
             )
             updateUi(
                 measuring = false,
                 autoOffsetMs = appliedMs,
                 lastConfidence = estimate.peakCorrelation,
-                statusText = "補正ロック完了 (${formatSigned(appliedMs)} · 信頼度 ${(estimate.peakCorrelation * 100).toInt()}%)",
+                statusText = lockedStatusText(appliedMs, estimate.peakCorrelation),
             )
+            return@withLock MeasureOutcome.LOCKED
         } catch (t: Throwable) {
             Log.w(TAG, "Mic calibration error: ${t.message}")
             updateUi(measuring = false, statusText = "測定中にエラーが発生しました")
+            return@withLock MeasureOutcome.NO_LOCK
         } finally {
             manualMeasuring = false
         }
@@ -344,7 +467,7 @@ object MicLyricsLatencyCalibrator {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuf <= 0) return null
-        val bufferBytes = maxOf(minBuf * 2, sampleRate * 2) // >= 1s internal buffer
+        val bufferBytes = maxOf(minBuf * 2, sampleRate * 2)
 
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -415,6 +538,11 @@ object MicLyricsLatencyCalibrator {
         )
     }
 
+    private fun lockedStatusText(offsetMs: Int, corr: Float): String {
+        val label = if (offsetMs == 0) "遅延なし (0 ms)" else formatSigned(offsetMs)
+        return "自動追従中 ($label · 信頼度 ${(corr * 100).toInt()}%) · 曲ごと/20秒ごとに監視"
+    }
+
     private fun idleStatusText(): String {
         val ctx = appContext
         val enabled = AppSettings.micLyricsAutoSync.value
@@ -422,10 +550,11 @@ object MicLyricsLatencyCalibrator {
         return when {
             !enabled -> "オフ"
             ctx != null && !hasRecordPermission(ctx) -> "マイク権限の許可が必要です"
-            !bluetoothState.isConnected -> "Bluetooth 接続時に自動動作します（手動測定も可）"
-            offset != 0 -> "自動補正適用中 (${formatSigned(offset)}) · 定期的に微調整します"
-            isLocallyPlaying -> "再生中に遅延を自動測定します"
-            else -> "再生開始後に自動測定します"
+            !bluetoothState.isConnected -> "Bluetooth 接続時に自動動作します（手動測定も可 · 0〜5000ms）"
+            trackLocked && offset == 0 -> "遅延なし (0 ms) · 曲切替/20秒ごとに自動再計測"
+            offset != 0 -> "自動補正適用中 (${formatSigned(offset)}) · 曲切替/20秒ごとに自動追従"
+            isLocallyPlaying -> "再生中に 0〜5000ms の遅延を自動測定します"
+            else -> "再生開始後に自動測定します（接続ごとに再計測）"
         }
     }
 
@@ -451,5 +580,5 @@ object MicLyricsLatencyCalibrator {
         )
     }
 
-    private fun formatSigned(ms: Int): String = if (ms >= 0) "+$ms ms" else "$ms ms"
+    private fun formatSigned(ms: Int): String = if (ms > 0) "+$ms ms" else "$ms ms"
 }

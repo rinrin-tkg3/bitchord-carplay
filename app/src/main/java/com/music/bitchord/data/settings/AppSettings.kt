@@ -1873,23 +1873,7 @@ object AppSettings {
     }
 
     fun setAutoAcousticLyricsOffsetMs(value: Int) {
-        autoAcousticLyricsOffsetMs.value = value.coerceIn(0, 3_000)
-    }
-
-    fun savedBluetoothLyricsOffset(deviceName: String): Int {
-        if (!this::prefs.isInitialized || deviceName.isBlank()) return 0
-        return prefs.getInt(KEY_BT_LYRICS_OFFSET_PREFIX + deviceName.trim(), 0).coerceIn(0, 3_000)
-    }
-
-    fun saveBluetoothLyricsOffset(deviceName: String, offsetMs: Int) {
-        if (!this::prefs.isInitialized || deviceName.isBlank()) return
-        val clamped = offsetMs.coerceIn(0, 3_000)
-        prefs.edit().putInt(KEY_BT_LYRICS_OFFSET_PREFIX + deviceName.trim(), clamped).apply()
-    }
-
-    fun clearBluetoothLyricsOffset(deviceName: String) {
-        if (!this::prefs.isInitialized || deviceName.isBlank()) return
-        prefs.edit().remove(KEY_BT_LYRICS_OFFSET_PREFIX + deviceName.trim()).apply()
+        autoAcousticLyricsOffsetMs.value = value.coerceIn(0, MAX_AUTO_LYRICS_OFFSET_MS)
     }
 
     /** Blank restores "follow the app language"; see [translationLanguage]. */
@@ -2657,7 +2641,7 @@ object AppSettings {
     }
 
     private fun isDeviceLocalKey(key: String): Boolean =
-        key in DEVICE_LOCAL || key.startsWith(KEY_BT_LYRICS_OFFSET_PREFIX)
+        key in DEVICE_LOCAL || key.startsWith("bt_lyrics_offset_")
 
     /**
      * Preferences an export must not carry — credentials, not configuration.
@@ -2701,6 +2685,7 @@ object AppSettings {
 
     const val MIN_LYRICS_OFFSET_MS = -5_000
     const val MAX_LYRICS_OFFSET_MS = 5_000
+    const val MAX_AUTO_LYRICS_OFFSET_MS = 5_000
 
     const val DEFAULT_UPGRADE_LENGTH_SLACK_SECONDS = 5
     const val MIN_UPGRADE_LENGTH_SLACK_SECONDS = 0
@@ -2798,7 +2783,6 @@ object AppSettings {
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
     private const val KEY_MIC_LYRICS_AUTO_SYNC = "mic_lyrics_auto_sync"
-    private const val KEY_BT_LYRICS_OFFSET_PREFIX = "bt_lyrics_offset_"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"

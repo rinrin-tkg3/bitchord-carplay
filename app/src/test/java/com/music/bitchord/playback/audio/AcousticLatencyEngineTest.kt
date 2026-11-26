@@ -12,35 +12,27 @@ import kotlin.random.Random
 
 class AcousticLatencyEngineTest {
 
-    /**
-     * Generates a synthetic musical signal with realistic percussive & melodic onsets
-     * across 300–3500 Hz at 16 kHz, feeds it into [AcousticLatencyEngine.ReferenceRingBuffer]
-     * as 48 kHz stereo [AudioBlock]s, delays it by +480 ms with cabin noise for the mic,
-     * and verifies [AcousticLatencyEngine.estimateLag] locks onto ~480 ms within ±20 ms.
-     */
-    @Test
-    fun estimatesSyntheticBluetoothAcousticLagWithin20Ms() {
+    private fun runSyntheticLagScenario(trueLagMs: Int, totalDurationSec: Double, micStartSec: Double) {
         val refRate = 48_000
         val micRate = AcousticLatencyEngine.SAMPLE_RATE_HZ
-        val trueLagMs = 480
-        val totalDurationSec = 7.0
         val totalRefSamples = (refRate * totalDurationSec).toInt()
 
-        // Generate musical burst events at irregular beat timings so autocorrelation has a single sharp peak
-        val rng = Random(42)
-        val onsetTimesSec = doubleArrayOf(
-            0.35, 0.72, 1.18, 1.55, 2.04, 2.41, 2.79, 3.22,
-            3.68, 4.05, 4.51, 4.92, 5.38, 5.79, 6.24, 6.61,
-        )
-        val onsetFreqs = doubleArrayOf(
-            440.0, 880.0, 620.0, 1320.0, 520.0, 1760.0, 740.0, 2200.0,
-            490.0, 1180.0, 660.0, 2600.0, 580.0, 1540.0, 820.0, 1980.0,
-        )
+        // Irregular musical burst timings across 300–3500 Hz so cross-correlation has a unique peak
+        val rng = Random(42 + trueLagMs)
+        val onsetTimes = mutableListOf<Double>()
+        val onsetFreqs = mutableListOf<Double>()
+        var tCursor = 0.25
+        while (tCursor < totalDurationSec - 0.3) {
+            onsetTimes += tCursor
+            onsetFreqs += (380.0 + rng.nextDouble() * 2_400.0)
+            tCursor += 0.28 + rng.nextDouble() * 0.24
+        }
 
         fun signalAt(tSec: Double): Float {
+            if (tSec < 0.0) return 0f
             var sum = 0.0
-            for (k in onsetTimesSec.indices) {
-                val dt = tSec - onsetTimesSec[k]
+            for (k in onsetTimes.indices) {
+                val dt = tSec - onsetTimes[k]
                 if (dt >= 0.0 && dt < 0.22) {
                     val env = exp(-dt * 18.0) * (1.0 - exp(-dt * 240.0))
                     val f = onsetFreqs[k]
@@ -54,7 +46,7 @@ class AcousticLatencyEngineTest {
             return sum.toFloat().coerceIn(-1f, 1f)
         }
 
-        val ring = AcousticLatencyEngine.ReferenceRingBuffer(capacityFrames = 500)
+        val ring = AcousticLatencyEngine.ReferenceRingBuffer(capacityFrames = 750)
         val blockFrames = 1024
         val block = AudioBlock(channelCount = 2, capacityFrames = blockFrames)
         val startNanos = 10_000_000_000L
@@ -74,8 +66,6 @@ class AcousticLatencyEngineTest {
             ring.pushAudioBlock(block, refRate, blockEndNanos)
         }
 
-        // Mic listens from t = 2.5s .. 6.0s (3.5s window), hearing reference delayed by trueLagMs + cabin noise
-        val micStartSec = 2.5
         val micDurSec = 3.5
         val micCount = (micDurSec * micRate).toInt()
         val micSamples = FloatArray(micCount)
@@ -90,11 +80,11 @@ class AcousticLatencyEngineTest {
 
         val refFrames = ring.snapshot()
         val micFrames = AcousticLatencyEngine.extractFramesFromMono16k(micSamples, micCount, micEndNanos)
-        val estimate = AcousticLatencyEngine.estimateLag(refFrames, micFrames, minLagMs = -100, maxLagMs = 3_000)
+        val estimate = AcousticLatencyEngine.estimateLag(refFrames, micFrames, minLagMs = -150, maxLagMs = 5_000)
 
-        assertNotNull("Expected non-null lag estimate", estimate)
+        assertNotNull("Expected non-null lag estimate for trueLagMs=$trueLagMs", estimate)
         assertTrue(
-            "Expected confident lock but got lag=${estimate!!.lagMs}ms corr=${estimate.peakCorrelation} psr=${estimate.psr}",
+            "Expected confident lock for $trueLagMs ms, got lag=${estimate!!.lagMs}ms corr=${estimate.peakCorrelation} psr=${estimate.psr}",
             estimate.confident,
         )
         assertTrue(
@@ -104,16 +94,31 @@ class AcousticLatencyEngineTest {
     }
 
     @Test
+    fun estimatesZeroLagAccuratelyWhenTrackDoesNotLag() {
+        runSyntheticLagScenario(trueLagMs = 0, totalDurationSec = 10.0, micStartSec = 6.0)
+    }
+
+    @Test
+    fun estimatesModerateBluetoothLagWithin20Ms() {
+        runSyntheticLagScenario(trueLagMs = 480, totalDurationSec = 10.0, micStartSec = 6.0)
+    }
+
+    @Test
+    fun estimatesExtremeCarNavLagUpTo5000MsWithin20Ms() {
+        runSyntheticLagScenario(trueLagMs = 4_620, totalDurationSec = 12.0, micStartSec = 6.5)
+    }
+
+    @Test
     fun rejectsUncorrelatedNoiseWithoutFalsePositiveLock() {
         val refRate = 48_000
         val micRate = AcousticLatencyEngine.SAMPLE_RATE_HZ
         val rng = Random(99)
-        val ring = AcousticLatencyEngine.ReferenceRingBuffer(capacityFrames = 500)
+        val ring = AcousticLatencyEngine.ReferenceRingBuffer(capacityFrames = 750)
         val block = AudioBlock(channelCount = 2, capacityFrames = 1024)
         val startNanos = 20_000_000_000L
 
         var cursor = 0
-        val totalRef = refRate * 6
+        val totalRef = refRate * 10
         while (cursor < totalRef) {
             val n = minOf(1024, totalRef - cursor)
             block.reset(n)
@@ -127,14 +132,15 @@ class AcousticLatencyEngineTest {
             ring.pushAudioBlock(block, refRate, startNanos + (cursor.toLong() * 1_000_000_000L) / refRate)
         }
 
-        // Pure uncorrelated noise in mic
         val micCount = micRate * 3
         val micNoise = FloatArray(micCount) { (rng.nextFloat() * 2f - 1f) * 0.2f }
-        val micEndNanos = startNanos + 5_500_000_000L
+        val micEndNanos = startNanos + 9_500_000_000L
 
         val estimate = AcousticLatencyEngine.estimateLag(
             refFrames = ring.snapshot(),
             micFrames = AcousticLatencyEngine.extractFramesFromMono16k(micNoise, micCount, micEndNanos),
+            minLagMs = -150,
+            maxLagMs = 5_000,
         )
         assertFalse(
             "Uncorrelated cabin noise must NOT produce a confident lag lock (got $estimate)",

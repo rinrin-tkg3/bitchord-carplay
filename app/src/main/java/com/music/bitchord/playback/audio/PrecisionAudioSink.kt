@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.audio
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -135,6 +136,12 @@ class PrecisionAudioSink(
      * between the two is how far ahead of the speaker the chain is running.
      */
     private var processedEndUs: Long = C.TIME_UNSET
+
+    /** Last ExoPlayer playhead position & wall timestamp for exact acoustic lag alignment. */
+    @Volatile
+    private var lastPlayheadPosUs: Long = C.TIME_UNSET
+    @Volatile
+    private var lastPlayheadWallNanos: Long = 0L
 
     // ---- The Automix loop mix (see [LoopMixPort]) -----------------------------------------
 
@@ -411,9 +418,23 @@ class PrecisionAudioSink(
             // Process normalized Float32 samples through custom DSP chain
             dspChain.process(audioBlock)
 
-            // Feed audible reference audio to Bluetooth acoustic latency calibrator (no-op when inactive)
-            if (isAudible() && configuredSampleRate > 0) {
-                MicLyricsLatencyCalibrator.onAudibleAudioBlock(audioBlock, configuredSampleRate)
+            // Feed audible reference audio to Bluetooth acoustic latency calibrator (no-op when inactive).
+            // Stamp each block with the exact wall-clock time when ExoPlayer's playhead (lyrics clock)
+            // reaches this block, removing both AudioTrack buffer lead bias and startup fill bursts.
+            if (isAudible() && configuredSampleRate > 0 && MicLyricsLatencyCalibrator.isReferenceTapNeeded()) {
+                val playheadPosUs = lastPlayheadPosUs
+                val playheadNanos = lastPlayheadWallNanos
+                val blockEndUs = if (loopBlockUs != C.TIME_UNSET) {
+                    loopBlockUs + Util.sampleCountToDurationUs(decodedFrames.toLong(), configuredSampleRate)
+                } else {
+                    C.TIME_UNSET
+                }
+                if (blockEndUs != C.TIME_UNSET && playheadPosUs != C.TIME_UNSET && playheadNanos > 0L) {
+                    val speed = playbackParameters.speed.coerceIn(0.25f, 4.0f)
+                    val leadUs = (blockEndUs - playheadPosUs).coerceIn(-250_000L, 4_000_000L)
+                    val playheadBlockEndNanos = playheadNanos + ((leadUs.toDouble() / speed.toDouble()) * 1_000.0).toLong()
+                    MicLyricsLatencyCalibrator.onAudibleAudioBlock(audioBlock, configuredSampleRate, playheadBlockEndNanos)
+                }
             }
 
             // Encode processed samples to target PCM output buffer (Float32 or PCM16)
@@ -504,6 +525,8 @@ class PrecisionAudioSink(
         // The delegate counts any silence the loop mix inserted, and none of the
         // frames it dropped; the player is told the track's own position.
         val position = delegatePosition - delegateOffsetUs
+        lastPlayheadPosUs = position
+        lastPlayheadWallNanos = SystemClock.elapsedRealtimeNanos()
         val processed = processedEndUs
         if (processed != C.TIME_UNSET) {
             dspChain.transition.leadUs = (processed - position).coerceAtLeast(0L)
@@ -662,6 +685,8 @@ class PrecisionAudioSink(
 
     override fun flush() {
         processedEndUs = C.TIME_UNSET
+        lastPlayheadPosUs = C.TIME_UNSET
+        lastPlayheadWallNanos = 0L
         dspChain.transition.leadUs = 0L
         loopInterrupted()
         streaming = false
@@ -680,6 +705,8 @@ class PrecisionAudioSink(
 
     override fun reset() {
         processedEndUs = C.TIME_UNSET
+        lastPlayheadPosUs = C.TIME_UNSET
+        lastPlayheadWallNanos = 0L
         dspChain.transition.leadUs = 0L
         loopInterrupted()
         streaming = false

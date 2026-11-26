@@ -181,10 +181,11 @@ object AcousticLatencyEngine {
     }
 
     /**
-     * Thread-safe lock-free-friendly ring buffer holding the last [capacityFrames] (default 450 = 9.0s)
-     * of reference spectral flux frames fed from the audible player's Float32 PCM stream.
+     * Thread-safe ring buffer holding the last [capacityFrames] (default 750 = 15.0s)
+     * of reference spectral flux frames fed from the audible player's Float32 PCM stream,
+     * covering the full 0..5,000 ms Bluetooth lag range plus a 3.5s capture window.
      */
-    class ReferenceRingBuffer(private val capacityFrames: Int = 450) {
+    class ReferenceRingBuffer(private val capacityFrames: Int = 750) {
         private val timestamps = LongArray(capacityFrames)
         private val fluxData = FloatArray(capacityFrames * NUM_BANDS)
         private var writeIndex = 0
@@ -269,6 +270,15 @@ object AcousticLatencyEngine {
         }
 
         private fun appendFrameLocked(tsNanos: Long, flux: FloatArray) {
+            if (count > 0) {
+                val prevSlot = (writeIndex - 1 + capacityFrames) % capacityFrames
+                val delta = tsNanos - timestamps[prevSlot]
+                // Drop stale pre-gap frames if playback paused/stalled/jumped so timeline stays smooth
+                if (delta < -50_000_000L || delta > 250_000_000L) {
+                    writeIndex = 0
+                    count = 0
+                }
+            }
             timestamps[writeIndex] = tsNanos
             val base = writeIndex * NUM_BANDS
             System.arraycopy(flux, 0, fluxData, base, NUM_BANDS)
@@ -295,13 +305,13 @@ object AcousticLatencyEngine {
      * Estimates how many milliseconds the microphone audio lags behind the reference playback audio.
      *
      * Positive [LagEstimate.lagMs] means the sound heard by the microphone arrived LATER than
-     * the reference PCM sent to the audio pipeline (normal Bluetooth car-nav lag: +150 ms .. +2500 ms).
+     * the reference playhead timeline (car-nav Bluetooth lag: 0 ms .. +5,000 ms).
      */
     fun estimateLag(
         refFrames: List<Frame>,
         micFrames: List<Frame>,
-        minLagMs: Int = -100,
-        maxLagMs: Int = 3_000,
+        minLagMs: Int = -150,
+        maxLagMs: Int = 5_000,
     ): LagEstimate? {
         if (refFrames.size < 40 || micFrames.size < 40) return null
 
