@@ -194,16 +194,40 @@ interface PlayerHost {
     /** Enable/disable automatic periodic microphone lag calibration over Bluetooth. */
     fun setMicLyricsAutoSync(enabled: Boolean) = Unit
 
+    /** Enable/disable automatic microphone calibration for a specific remembered Bluetooth device. */
+    fun setMicLyricsDeviceEnabled(deviceName: String, enabled: Boolean) = Unit
+
+    /** Remove a remembered Bluetooth device from the per-device calibration list. */
+    fun removeKnownBluetoothDevice(deviceName: String) = Unit
+
     /** Trigger an immediate one-shot acoustic lag calibration measurement via microphone. */
     fun triggerMicLyricsCalibration() = Unit
 
-    /** Clear the active/remembered automatic Bluetooth lag compensation back to 0 ms. */
+    /** Clear the active automatic Bluetooth lag compensation back to 0 ms. */
     fun clearAutoLyricsOffset() = Unit
+
+    /** Called when the user manually moves the unified lyrics offset slider / step buttons. */
+    fun onManualLyricsOffsetChanged(offsetMs: Int) {
+        settings.setLyricsOffsetMs(offsetMs)
+    }
+
+    /** Resets both manual and automatic lyrics timing offsets back to 0 ms. */
+    fun resetLyricsOffset() {
+        settings.setLyricsOffsetMs(0)
+        clearAutoLyricsOffset()
+    }
 
     /** Wraps an action with runtime microphone permission request on platforms that require one. */
     @Composable
     fun rememberMicPermissionRequester(onGranted: () -> Unit): () -> Unit = onGranted
 }
+
+/** A remembered Bluetooth audio output with its per-device auto-calibration toggle. */
+data class KnownBluetoothDeviceUi(
+    val name: String,
+    val autoSyncEnabled: Boolean,
+    val connectedNow: Boolean = false,
+)
 
 /** Live UI snapshot for Bluetooth microphone lyrics delay compensation. */
 data class MicCalibrationUi(
@@ -215,6 +239,8 @@ data class MicCalibrationUi(
     val lastConfidence: Float = 0f,
     val statusText: String = "",
     val hasPermission: Boolean = false,
+    val manualOverride: Boolean = false,
+    val knownDevices: List<KnownBluetoothDeviceUi> = emptyList(),
 )
 
 private val DefaultMicCalibration = MutableStateFlow(MicCalibrationUi())

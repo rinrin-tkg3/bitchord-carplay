@@ -78,6 +78,7 @@ import com.music.bitchord.data.model.playingRowMatcher
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.SearchHistoryEntity
 import com.music.bitchord.data.model.EntityType
+import com.music.bitchord.ui.components.DownloadedBadge
 import com.music.bitchord.ui.components.MessageState
 import com.music.bitchord.ui.components.PAGE_GUTTER
 import com.music.bitchord.ui.components.RowMoreButton
@@ -556,6 +557,7 @@ private fun TopResultCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            DownloadedBadge(song.videoId, MaterialTheme.colorScheme.primary)
             RowMoreButton(
                 onClick = onLongPress,
                 tint = MaterialTheme.colorScheme.onSurface,
@@ -797,6 +799,7 @@ private fun TypeaheadSongRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            DownloadedBadge(song.videoId, MaterialTheme.colorScheme.primary)
         }
     }
 }
@@ -993,6 +996,9 @@ private fun RecentSearchEntityRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (entity.entityType == EntityType.TRACK) {
+                DownloadedBadge(entity.id, MaterialTheme.colorScheme.primary)
             }
             Box(
                 modifier = Modifier

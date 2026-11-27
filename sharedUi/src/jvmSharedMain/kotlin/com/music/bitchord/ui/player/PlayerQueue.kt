@@ -3,6 +3,7 @@ package com.music.bitchord.ui.player
 import com.music.bitchord.ui.components.trackArtSize
 import androidx.compose.ui.layout.ContentScale
 import com.music.bitchord.sharedui.resources.*
+import com.music.bitchord.ui.components.DownloadedBadge
 import com.music.bitchord.ui.components.ExplicitSongTitle
 
 import androidx.compose.animation.AnimatedVisibility
@@ -1241,6 +1242,11 @@ private fun InlineQueueRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        DownloadedBadge(
+            videoId = song.videoId,
+            tint = Color(0xFF7CE8A0),
+        )
+        Spacer(Modifier.width(4.dp))
         when {
             selectionChecked != null -> Spacer(Modifier.width(24.dp))
             !preview -> handle()

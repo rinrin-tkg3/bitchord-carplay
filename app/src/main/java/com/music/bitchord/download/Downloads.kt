@@ -187,13 +187,16 @@ object Downloads {
      */
     fun enqueue(context: Context, song: Song, from: String? = null) {
         val id = song.videoId
-        val isAuto = from == "AutoDownload" || AutoDownloadManager.isQueuedForAutoDownload(id) || AutoDownloadManager.isTargetSong(id) || AutoDownloadManager.isAutoDownloaded(id)
+        val isAuto = from == "AutoDownload"
         if (isAuto) {
             if (!AutoDownloadManager.checkWifiGuard(context).allowed && !servableFromCache(id)) {
                 Log.i(TAG, "Refusing Smart Download enqueue of $id: Wi-Fi guard blocked")
                 return
             }
             AutoDownloadManager.markQueued(id)
+        } else {
+            // An explicit manual download must never inherit a stale failed AutoDownload tag.
+            AutoDownloadManager.onManualDownloadRequested(id)
         }
         // A copy straight out of the song cache spends no data, so the Wi-Fi
         // rule has nothing to say about it.
@@ -272,6 +275,7 @@ object Downloads {
         }
         job?.cancel()
         clear(videoId)
+        AutoDownloadManager.onDownloadFailedOrCancelled(videoId)
         // A download the user called off is not something they need reminding to
         // check on, so it leaves the manager rather than sitting in it as a
         // permanent "cancelled" row.
@@ -769,9 +773,7 @@ object Downloads {
         val album = fetched.albumName?.takeIf { it.isNotBlank() }
             ?: asked.albumName?.takeIf { it.isNotBlank() }
         val isAuto = ids.any { AutoDownloadManager.isQueuedForAutoDownload(it) } ||
-            ids.any { id -> DownloadSession.state.value.items.any { it.videoId == id && it.from == "AutoDownload" } } ||
-            ids.any { AutoDownloadManager.isTargetSong(it) } ||
-            ids.any { AutoDownloadManager.isAutoDownloaded(it) }
+            ids.any { id -> DownloadSession.state.value.items.any { it.videoId == id && it.from == "AutoDownload" } }
         val metaAsked = SavedSongMetadata(
             videoId = asked.videoId,
             title = asked.title,
@@ -802,7 +804,7 @@ object Downloads {
                 it + mapOf(asked.videoId to metaAsked, fetched.videoId to metaFetched)
             },
         )
-        AutoDownloadManager.onDownloadCompleted(ids)
+        AutoDownloadManager.onDownloadCompleted(ids, wasAutoDownload = isAuto)
     }
 
     fun markAutoDownloadedMetadata(videoIds: Collection<String>) {
@@ -1271,6 +1273,80 @@ object Downloads {
                     return@coroutineScope
                 }
 
+                // Android MediaStore.Audio rejects audio/webm on Android 10+.
+                // When exportDownloads is enabled and YouTube only served WebM/Opus,
+                // download to a temp file and transcode locally to 256kbps LC-AAC (.m4a)
+                // using LocalAudioTranscoder so Music/BitChord export succeeds cleanly
+                // (falling back to app-private storage only if transcoding fails).
+                if (route.extension == "webm" && AppSettings.exportDownloads.value) {
+                    val m4aName = DownloadStore.fileNameFor(track, "m4a")
+                    val existingM4a = DownloadStore.existing(context, m4aName)
+                    if (existingM4a != null) {
+                        Log.d(TAG, "$m4aName is already in Music; adopting it")
+                        remember(song, track, existingM4a, "AAC")
+                        DownloadSession.done(id)
+                        clear(id)
+                        return@coroutineScope
+                    }
+                    val tmpDir = File(context.cacheDir, "webm_export_tmp").apply { mkdirs() }
+                    val tmpWebm = File(tmpDir, "${id}_${System.nanoTime()}.webm")
+                    val tmpM4a = File(tmpDir, "${id}_${System.nanoTime()}.m4a")
+                    try {
+                        tmpWebm.outputStream().use { sink ->
+                            route.write(sink) { written, total ->
+                                val fraction = (written.toFloat() / total.coerceAtLeast(1L)).coerceIn(0f, 1f) * 0.85f
+                                _active.update { it + (id to DownloadState.Running(fraction)) }
+                                DownloadSession.running(id, fraction)
+                            }
+                        }
+                        val transcoded = com.music.bitchord.carplay.LocalAudioTranscoder.transcodeFileToM4a(
+                            context = context,
+                            sourceUri = Uri.fromFile(tmpWebm),
+                            destFile = tmpM4a,
+                            label = track.title,
+                        )
+                        val words = lyrics?.await()
+                        val cover = artwork?.await()
+                        val artworkUri = MediaTagger.persistArtwork(context, track.thumbnailUrl, cover)
+                        if (transcoded && tmpM4a.exists() && tmpM4a.length() > 1024L) {
+                            _active.update { it + (id to DownloadState.Running(0.95f)) }
+                            DownloadSession.running(id, 0.95f)
+                            val destination = DownloadStore.begin(context, m4aName, "audio/mp4")
+                            pending = destination
+                            destination.openStream().use { out ->
+                                tmpM4a.inputStream().use { it.copyTo(out) }
+                            }
+                            MediaTagger.embed(context, destination.tagUri, track, "m4a", words, cover)
+                            val savedUri = destination.commit()
+                            pending = null
+                            remember(song, track, savedUri, "256kbps AAC", artworkUri)
+                            DownloadSession.done(id)
+                            clear(id)
+                            Log.d(TAG, "transcoded WebM -> M4A and saved $m4aName")
+                            return@coroutineScope
+                        } else {
+                            // Fallback: keep original WebM in app-private storage instead of failing
+                            Log.w(TAG, "Local WebM->M4A transcode unavailable for $name; saving to private storage")
+                            val destination = DownloadStore.beginPrivate(context, name)
+                            pending = destination
+                            destination.openStream().use { out ->
+                                tmpWebm.inputStream().use { it.copyTo(out) }
+                            }
+                            MediaTagger.embed(context, destination.tagUri, track, "webm", words, cover)
+                            val savedUri = destination.commit()
+                            pending = null
+                            remember(song, track, savedUri, route.downloadFormat, artworkUri)
+                            DownloadSession.done(id)
+                            clear(id)
+                            Log.d(TAG, "saved $name in private storage (MediaStore webm fallback)")
+                            return@coroutineScope
+                        }
+                    } finally {
+                        tmpWebm.delete()
+                        tmpM4a.delete()
+                    }
+                }
+
                 val destination = DownloadStore.begin(context, name, route.mimeType)
                 pending = destination
                 destination.openStream().use { sink ->
@@ -1579,8 +1655,7 @@ object Downloads {
      * downloads are pinned away from WebM for the same MediaStore reason
      * [routeFor] gives.
      */
-    private fun cachedRoute(copy: AudioCache.CompleteCopy): Route? {
-        if (copy.extension == "webm" && AppSettings.exportDownloads.value) return null
+    private fun cachedRoute(copy: AudioCache.CompleteCopy): Route {
         return Route(
             extension = copy.extension,
             mimeType = copy.mimeType,
@@ -1745,6 +1820,7 @@ object Downloads {
     }
 
     private fun fail(videoId: String, reason: String) {
+        AutoDownloadManager.onDownloadFailedOrCancelled(videoId)
         _active.update { it + (videoId to DownloadState.Failed(reason)) }
         DownloadSession.failed(videoId, reason)
     }

@@ -1555,8 +1555,11 @@ fun SettingsScreen(
                 val micSyncTitle = "Bluetooth遅延の自動補正 (マイク)"
                 row(micSyncTitle, "lyrics", "bluetooth", "lag", "delay", "mic", "カーナビ", "歌詞", "ズレ", "補正") {
                     val sub = buildString {
-                        append("接続ごと・曲ごとにマイクで自動再計測し、カーナビ等の遅延（0〜5000ms）に自動追従")
-                        if (micCalState.autoOffsetMs != 0) append("（現在 +${micCalState.autoOffsetMs} ms）")
+                        append("接続ごと・曲ごとにマイクで自動再計測し、カーナビ等の遅延（0〜5000ms）に自動追従（機器別ON/OFF対応）")
+                        if (micCalState.autoOffsetMs != 0) {
+                            val sign = if (micCalState.autoOffsetMs > 0) "+" else ""
+                            append("（現在 $sign${micCalState.autoOffsetMs} ms）")
+                        }
                     }
                     SettingsRow(
                         icon = Icons.Rounded.GraphicEq,

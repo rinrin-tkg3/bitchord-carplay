@@ -49,6 +49,28 @@ import java.util.Locale
 private val queueSnapshotRefreshRevision = mutableLongStateOf(0L)
 private val queueTierOverrides = mutableStateMapOf<Pair<String, String>, QueueTier>()
 
+/**
+ * Lightweight bridge sharing live playback position, duration, and seek dispatch
+ * with the floating mini-player bars without threading extra lambdas through
+ * MainActivity's top-level composition.
+ */
+internal object MiniPlayerPlaybackBridge {
+    var position: PlaybackPosition? by mutableStateOf(null)
+    var durationMs: Long by mutableLongStateOf(0L)
+
+    @Volatile
+    var seekHandler: ((Long) -> Unit)? = null
+
+    fun seekTo(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0L)
+        position?.let { pos ->
+            pos.seeks++
+            pos.report(target, isPlaying = pos.isPlaying)
+        }
+        seekHandler?.invoke(target)
+    }
+}
+
 private class QueueSnapshotRefreshListener : MediaController.Listener {
     var lastQueueRefreshRevision = Long.MIN_VALUE
     var ready = false
@@ -463,11 +485,14 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             // Synced here too, so seeking while paused or buffering still moves
             // the scrubber (the poll loop only runs on play).
             val playing = player.isPlaying
+            val duration = player.duration.coerceAtLeast(0L)
             position.report(player.currentPosition.coerceAtLeast(0L), isPlaying = playing)
+            MiniPlayerPlaybackBridge.position = position
+            MiniPlayerPlaybackBridge.durationMs = duration
             state = state.copy(
                 song = item?.toSong(),
                 isPlaying = playing,
-                durationMs = player.duration.coerceAtLeast(0L),
+                durationMs = duration,
                 error = error,
                 isLoading = player.playbackState == Player.STATE_BUFFERING,
                 repeatMode = player.repeatMode,
@@ -537,9 +562,17 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 sync(error?.let { "Playback failed: ${it.errorCodeName}" })
             }
         }
+        val seekCallback: (Long) -> Unit = { ms -> player.seekTo(ms) }
+        MiniPlayerPlaybackBridge.position = position
+        MiniPlayerPlaybackBridge.seekHandler = seekCallback
         player.addListener(listener)
         sync(rebuildQueue = true)
-        onDispose { player.removeListener(listener) }
+        onDispose {
+            player.removeListener(listener)
+            if (MiniPlayerPlaybackBridge.seekHandler === seekCallback) {
+                MiniPlayerPlaybackBridge.seekHandler = null
+            }
+        }
     }
 
     // Only while the app is on screen. The poll exists to move a scrubber, and
@@ -553,7 +586,10 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
         while (controller != null && state.isPlaying && foreground) {
             position.report(controller.currentPosition.coerceAtLeast(0L), isPlaying = controller.isPlaying)
             val duration = controller.duration.coerceAtLeast(0L)
-            if (duration != state.durationMs) state = state.copy(durationMs = duration)
+            if (duration != state.durationMs) {
+                state = state.copy(durationMs = duration)
+                MiniPlayerPlaybackBridge.durationMs = duration
+            }
             delay(500)
         }
     }

@@ -294,11 +294,29 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         MicLyricsLatencyCalibrator.setAutoSyncEnabled(enabled)
     }
 
+    override fun setMicLyricsDeviceEnabled(deviceName: String, enabled: Boolean) {
+        MicLyricsLatencyCalibrator.setDeviceAutoSyncEnabled(deviceName, enabled)
+    }
+
+    override fun removeKnownBluetoothDevice(deviceName: String) {
+        MicLyricsLatencyCalibrator.removeKnownDevice(deviceName)
+    }
+
     override fun triggerMicLyricsCalibration() {
         MicLyricsLatencyCalibrator.triggerImmediateCalibration()
     }
 
     override fun clearAutoLyricsOffset() {
+        MicLyricsLatencyCalibrator.clearActiveOffset()
+    }
+
+    override fun onManualLyricsOffsetChanged(offsetMs: Int) {
+        AppSettings.setLyricsOffsetMs(offsetMs, persist = true)
+        MicLyricsLatencyCalibrator.onManualOffsetAdjusted(offsetMs)
+    }
+
+    override fun resetLyricsOffset() {
+        AppSettings.setLyricsOffsetMs(0, persist = true)
         MicLyricsLatencyCalibrator.clearActiveOffset()
     }
 

@@ -2,6 +2,7 @@ package com.music.bitchord.ui.components
 
 import com.music.bitchord.R
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,13 +31,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -56,13 +65,15 @@ import com.music.bitchord.data.model.ROW_ART_PX
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.artworkAt
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.playback.MiniPlayerPlaybackBridge
+import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.ui.components.thumbnailBorder
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
-import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.ui.player.PlayerDock
 import com.music.bitchord.ui.player.PlayerSkipGlyph
 import com.music.bitchord.ui.player.PlayerSkipMotion
+import kotlinx.coroutines.delay
 import com.music.bitchord.ui.player.rememberPlayerSkipMotion
 import com.music.bitchord.ui.player.PlayerPlayPauseGlyph
 import com.music.bitchord.ui.player.rememberPlayerPlayPauseMotion
@@ -423,8 +434,10 @@ fun MiniPlayer(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
-                    horizontal = ROW_PADDING_HORIZONTAL,
-                    vertical = ROW_PADDING_VERTICAL,
+                    start = ROW_PADDING_HORIZONTAL,
+                    end = ROW_PADDING_HORIZONTAL,
+                    top = ROW_PADDING_VERTICAL,
+                    bottom = ROW_PADDING_VERTICAL + 5.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -519,6 +532,160 @@ fun MiniPlayer(
                     motion = nextMotion,
                     tint = MaterialTheme.colorScheme.onBackground
                         .copy(alpha = if (controlsLocked) 0.3f else 1f),
+                )
+            }
+        }
+        MiniPlayerSeekBar(
+            isPlaying = isPlaying,
+            active = animationsActive,
+            interactive = true,
+            locked = controlsLocked,
+            onBlocked = onBlockedControl,
+            activeColor = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 26.dp),
+        )
+    }
+}
+
+/**
+ * Sleek bottom-edge progress & seek bar for both [MiniPlayer] and [GlassNavBar].
+ *
+ * Isolates live position ticking inside this small composable so the surrounding
+ * glass surface never recomposes while the track advances. When [interactive] is
+ * true, tapping or dragging along the bar seeks immediately and consumes touch
+ * events so the parent mini-player's swipe-to-skip gesture does not interfere.
+ */
+@Composable
+internal fun MiniPlayerSeekBar(
+    isPlaying: Boolean,
+    active: Boolean,
+    interactive: Boolean,
+    locked: Boolean,
+    onBlocked: () -> Unit,
+    activeColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = rememberHaptics()
+    val position = MiniPlayerPlaybackBridge.position
+    val durationMs = MiniPlayerPlaybackBridge.durationMs
+    val currentLocked by rememberUpdatedState(locked)
+    val currentOnBlocked by rememberUpdatedState(onBlocked)
+    val currentDuration by rememberUpdatedState(durationMs)
+
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var liveNowNanos by remember { mutableLongStateOf(System.nanoTime()) }
+
+    LaunchedEffect(isPlaying, active, durationMs, dragging) {
+        if (!isPlaying || !active || durationMs <= 0L || dragging) return@LaunchedEffect
+        while (true) {
+            liveNowNanos = System.nanoTime()
+            delay(120L)
+        }
+    }
+
+    val livePosMs = if (position != null) {
+        val base = position.positionMs
+        val sampled = position.sampledAtNanos
+        if (isPlaying && active && sampled > 0L && position.advancing) {
+            val elapsedMs = ((liveNowNanos - sampled) / 1_000_000L).coerceAtLeast(0L)
+            (base + elapsedMs).coerceAtMost(durationMs.coerceAtLeast(base))
+        } else {
+            base
+        }
+    } else {
+        0L
+    }
+
+    val progress = when {
+        dragging -> dragFraction.coerceIn(0f, 1f)
+        durationMs > 0L -> (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        else -> 0f
+    }
+
+    val trackHeight by animateDpAsState(
+        targetValue = when {
+            !interactive -> 2.dp
+            dragging -> 5.dp
+            else -> 2.75.dp
+        },
+        label = "miniSeekTrackHeight",
+    )
+
+    val touchModifier = if (interactive) {
+        Modifier
+            .height(16.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val dur = currentDuration
+                    if (dur <= 0L) return@awaitEachGesture
+                    down.consume()
+                    if (currentLocked) {
+                        currentOnBlocked()
+                        return@awaitEachGesture
+                    }
+                    val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                    dragging = true
+                    dragFraction = (down.position.x / widthPx).coerceIn(0f, 1f)
+
+                    var lastFraction = dragFraction
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        change.consume()
+                        lastFraction = (change.position.x / widthPx).coerceIn(0f, 1f)
+                        dragFraction = lastFraction
+                    }
+                    dragging = false
+                    haptics.play(Haptic.Select)
+                    MiniPlayerPlaybackBridge.seekTo((lastFraction * dur).toLong())
+                }
+            }
+    } else {
+        Modifier.height(6.dp)
+    }
+
+    Box(
+        modifier = modifier.then(touchModifier),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = if (interactive) 3.dp else 1.5.dp)
+                .height(if (dragging) 9.dp else trackHeight),
+        ) {
+            val barH = trackHeight.toPx()
+            val topY = (size.height - barH) / 2f
+            val corner = CornerRadius(barH / 2f, barH / 2f)
+            drawRoundRect(
+                color = activeColor.copy(alpha = 0.22f),
+                topLeft = Offset(0f, topY),
+                size = Size(size.width, barH),
+                cornerRadius = corner,
+            )
+            val fillW = (size.width * progress).coerceIn(0f, size.width)
+            if (fillW > 0.5f) {
+                drawRoundRect(
+                    color = activeColor.copy(alpha = if (dragging) 1f else 0.88f),
+                    topLeft = Offset(0f, topY),
+                    size = Size(fillW, barH),
+                    cornerRadius = corner,
+                )
+            }
+            if (dragging) {
+                drawCircle(
+                    color = activeColor,
+                    radius = 4.5.dp.toPx(),
+                    center = Offset(fillW.coerceIn(4.5.dp.toPx(), (size.width - 4.5.dp.toPx()).coerceAtLeast(4.5.dp.toPx())), size.height / 2f),
                 )
             }
         }

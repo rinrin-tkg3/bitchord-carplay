@@ -270,12 +270,7 @@ object DownloadStore {
      */
     fun begin(context: Context, name: String, mimeType: String): Pending {
         if (!AppSettings.exportDownloads.value) {
-            val target = privateFile(context, name)
-            val folder = target.parentFile ?: error("No download folder")
-            if (!folder.exists() && !folder.mkdirs()) error("Could not create ${folder.path}")
-            val part = File(folder, ".$name.part")
-            part.delete()
-            return Pending(context, Uri.fromFile(target), name, part = part, target = target)
+            return beginPrivate(context, name)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -304,6 +299,16 @@ object DownloadStore {
         val folder = target.parentFile ?: error("No Music folder on this device")
         if (!folder.exists() && !folder.mkdirs()) error("Could not create ${folder.path}")
         val part = File(folder, "$name.part")
+        part.delete()
+        return Pending(context, Uri.fromFile(target), name, part = part, target = target)
+    }
+
+    /** Reserve [name] inside app-private storage (accepts any container, including WebM). */
+    fun beginPrivate(context: Context, name: String): Pending {
+        val target = privateFile(context, name)
+        val folder = target.parentFile ?: error("No download folder")
+        if (!folder.exists() && !folder.mkdirs()) error("Could not create ${folder.path}")
+        val part = File(folder, ".$name.part")
         part.delete()
         return Pending(context, Uri.fromFile(target), name, part = part, target = target)
     }

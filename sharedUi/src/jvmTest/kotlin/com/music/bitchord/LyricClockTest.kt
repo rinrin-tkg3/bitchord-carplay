@@ -465,8 +465,8 @@ class LyricClockTest {
         val clock = LyricClock(30_867)
         position.report(30_867, sampledAtNanos = 1_000_000_000L, isPlaying = false)
         clock.observe(playhead.reading(isPlaying = false), 1_000.0)
-        offset.value = 500
-        val adjusted = position.positionMs - offset.value
+        offset.value = -500
+        val adjusted = position.positionMs + offset.value
         assertEquals(adjusted, clock.observe(playhead.reading(isPlaying = false), 2_000.0))
         position.report(30_867, sampledAtNanos = 5_000_000_000L, isPlaying = true)
         clock.restart()

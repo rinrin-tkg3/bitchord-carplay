@@ -393,9 +393,9 @@ private fun GlassNowPlaying(
                     start = 16.dp,
                     end = if (isInline) 8.dp else 12.dp,
                     // Expanded, the 40dp play button and these come to the 48dp
-                    // Apple's accessory is.
+                    // Apple's accessory is, plus breathing room for the bottom seekbar.
                     top = 4.dp,
-                    bottom = 4.dp,
+                    bottom = if (isInline) 5.dp else 8.dp,
                 ),
         ) {
             // A music video plays in the cover's place at its own 16:9, as in
@@ -496,6 +496,18 @@ private fun GlassNowPlaying(
                 }
             }
         }
+        MiniPlayerSeekBar(
+            isPlaying = isPlaying,
+            active = animationsActive,
+            interactive = !isInline,
+            locked = controlsLocked,
+            onBlocked = onBlockedControl,
+            activeColor = contentColor,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = if (isInline) 20.dp else 26.dp),
+        )
     }
 }
 

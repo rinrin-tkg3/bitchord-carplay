@@ -108,17 +108,12 @@ object AutoDownloadManager {
         queuedAutoDownloadIds.addAll(queuedSet)
         lastTargetIds.addAll(targetSet)
 
-        // Incorporate any songs with isAutoDownloaded == true from persisted Downloads metadata
-        val idsToPromote = mutableSetOf<String>()
+        // Incorporate ONLY songs genuinely marked isAutoDownloaded in persisted Downloads metadata
+        // (never hijack manually downloaded songs merely because they appeared in lastTargetIds).
         Downloads.savedMetadata.value.values.forEach { meta ->
-            val isAuto = meta.isAutoDownloaded || lastTargetIds.contains(meta.videoId) || savedSet.contains(meta.videoId)
-            if (isAuto && Downloads.verifiedSavedUri(meta.videoId) != null) {
+            if (meta.isAutoDownloaded && Downloads.verifiedSavedUri(meta.videoId) != null) {
                 savedSet.add(meta.videoId)
-                if (!meta.isAutoDownloaded) idsToPromote.add(meta.videoId)
             }
-        }
-        if (idsToPromote.isNotEmpty()) {
-            Downloads.markAutoDownloadedMetadata(idsToPromote)
         }
 
         val validSet = savedSet.filter { id -> Downloads.verifiedSavedUri(id) != null }.toSet()
@@ -330,26 +325,23 @@ object AutoDownloadManager {
     }
 
     fun isTargetSong(videoId: String): Boolean =
-        videoId.isNotBlank() && (lastTargetIds.contains(videoId) || queuedAutoDownloadIds.contains(videoId) || _autoDownloadedIds.value.contains(videoId))
+        videoId.isNotBlank() && lastTargetIds.contains(videoId)
 
     fun isAutoDownloaded(videoId: String?): Boolean {
         if (videoId.isNullOrBlank()) return false
-        if (_autoDownloadedIds.value.contains(videoId) && Downloads.verifiedSavedUri(videoId) != null) return true
-        if (lastTargetIds.contains(videoId) && Downloads.verifiedSavedUri(videoId) != null) {
-            markAutoDownloaded(videoId)
-            return true
-        }
+        if (Downloads.verifiedSavedUri(videoId) == null) return false
+        if (_autoDownloadedIds.value.contains(videoId)) return true
         val meta = Downloads.savedMetadata.value[videoId]
-        if (meta?.isAutoDownloaded == true && Downloads.verifiedSavedUri(videoId) != null) {
+        if (meta?.isAutoDownloaded == true) {
             markAutoDownloaded(videoId)
             return true
         }
         val uri = Downloads.saved.value[videoId]
         if (uri != null) {
             val isAliasAuto = Downloads.savedMetadata.value.values.any {
-                it.uri == uri && (it.isAutoDownloaded || _autoDownloadedIds.value.contains(it.videoId) || lastTargetIds.contains(it.videoId))
+                it.uri == uri && (it.isAutoDownloaded || _autoDownloadedIds.value.contains(it.videoId))
             }
-            if (isAliasAuto && Downloads.verifiedSavedUri(videoId) != null) {
+            if (isAliasAuto) {
                 markAutoDownloaded(videoId)
                 return true
             }
@@ -358,18 +350,18 @@ object AutoDownloadManager {
     }
 
     fun allAutoDownloadedIds(): Set<String> {
-        val result = _autoDownloadedIds.value.toMutableSet()
+        val result = mutableSetOf<String>()
         val metaMap = Downloads.savedMetadata.value
         val savedMap = Downloads.saved.value
 
-        for ((vid, meta) in metaMap) {
-            if (meta.isAutoDownloaded && Downloads.verifiedSavedUri(vid) != null) {
+        for (vid in _autoDownloadedIds.value) {
+            if (Downloads.verifiedSavedUri(vid) != null) {
                 result.add(vid)
             }
         }
 
-        for (vid in lastTargetIds) {
-            if (Downloads.verifiedSavedUri(vid) != null) {
+        for ((vid, meta) in metaMap) {
+            if (meta.isAutoDownloaded && Downloads.verifiedSavedUri(vid) != null) {
                 result.add(vid)
             }
         }
@@ -409,6 +401,18 @@ object AutoDownloadManager {
         }
     }
 
+    fun onDownloadFailedOrCancelled(videoId: String) {
+        if (videoId.isNotBlank() && queuedAutoDownloadIds.remove(videoId)) {
+            persistQueuedIds()
+        }
+    }
+
+    fun onManualDownloadRequested(videoId: String) {
+        if (videoId.isNotBlank() && queuedAutoDownloadIds.remove(videoId)) {
+            persistQueuedIds()
+        }
+    }
+
     private fun persistQueuedIds() {
         appContext?.let { ctx ->
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -419,10 +423,7 @@ object AutoDownloadManager {
     }
 
     fun isQueuedForAutoDownload(videoId: String): Boolean =
-        queuedAutoDownloadIds.contains(videoId) ||
-            lastTargetIds.contains(videoId) ||
-            _autoDownloadedIds.value.contains(videoId) ||
-            Downloads.savedMetadata.value[videoId]?.isAutoDownloaded == true
+        videoId.isNotBlank() && queuedAutoDownloadIds.contains(videoId)
 
     fun effectiveDownloadQualityFor(videoId: String): DownloadQuality {
         if (queuedAutoDownloadIds.contains(videoId)) {
@@ -436,14 +437,12 @@ object AutoDownloadManager {
         return AppSettings.downloadQuality.value
     }
 
-    fun onDownloadCompleted(ids: Iterable<String>) {
+    fun onDownloadCompleted(ids: Iterable<String>, wasAutoDownload: Boolean = false) {
         var addedAny = false
         var removedQueued = false
         val toPersist = _autoDownloadedIds.value.toMutableSet()
         val isAnyQueued = ids.any { queuedAutoDownloadIds.contains(it) }
-        val isAnyMeta = ids.any { Downloads.savedMetadata.value[it]?.isAutoDownloaded == true }
-        val isAnyTarget = ids.any { lastTargetIds.contains(it) }
-        val shouldMarkAuto = isAnyQueued || isAnyMeta || isAnyTarget
+        val shouldMarkAuto = wasAutoDownload || isAnyQueued
 
         for (id in ids) {
             val wasQueued = queuedAutoDownloadIds.remove(id)
@@ -704,7 +703,7 @@ object AutoDownloadManager {
         for (song in targetList) {
             val id = song.videoId
             if (Downloads.verifiedSavedUri(id) != null) {
-                markAutoDownloaded(id)
+                // Keep manual downloads as manual; never hijack them into AutoDownload!
                 alreadySaved++
             }
         }

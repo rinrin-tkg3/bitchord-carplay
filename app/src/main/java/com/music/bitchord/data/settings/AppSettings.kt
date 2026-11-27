@@ -641,13 +641,13 @@ object AppSettings {
     /** Blurs unfocused lyric lines, keeping the active line sharp. */
     val lyricsBlur = MutableStateFlow(true)
 
-    /** Positive values delay synced lyrics; negative values bring them forward. */
+    /** Negative values delay synced lyrics; positive values bring them forward. */
     val lyricsOffsetMs = MutableStateFlow(0)
 
     /** Periodically measure Bluetooth acoustic delay via Android mic to auto-compensate lyrics. */
     val micLyricsAutoSync = MutableStateFlow(false)
 
-    /** Runtime acoustic latency compensation (ms) applied on top of [lyricsOffsetMs]. */
+    /** Legacy additive acoustic offset (kept at 0 now that auto-calibration syncs directly into [lyricsOffsetMs]). */
     val autoAcousticLyricsOffsetMs = MutableStateFlow(0)
 
     /**
@@ -1263,8 +1263,18 @@ object AppSettings {
         glassPerformance.value = prefs.getBoolean(KEY_GLASS_PERFORMANCE, false)
         progressiveBlur.value = prefs.getBoolean(KEY_PROGRESSIVE_BLUR, false)
         lyricsBlur.value = prefs.getBoolean(KEY_LYRICS_BLUR, true)
-        lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
-            .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        val rawLyricsOffset = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
+        val migratedLyricsOffset = if (!prefs.getBoolean(KEY_LYRICS_OFFSET_SIGN_V2, false)) {
+            val flipped = (-rawLyricsOffset).coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+            prefs.edit()
+                .putInt(KEY_LYRICS_OFFSET_MS, flipped)
+                .putBoolean(KEY_LYRICS_OFFSET_SIGN_V2, true)
+                .apply()
+            flipped
+        } else {
+            rawLyricsOffset.coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        }
+        lyricsOffsetMs.value = migratedLyricsOffset
         micLyricsAutoSync.value = prefs.getBoolean(KEY_MIC_LYRICS_AUTO_SYNC, false)
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
         if (highPerformanceMode.value) {
@@ -1870,11 +1880,15 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_LYRICS_BLUR, value).apply()
     }
 
-    fun setLyricsOffsetMs(value: Int) {
+    fun setLyricsOffsetMs(value: Int, persist: Boolean = true) {
         val normalized = value.coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
-        if (lyricsOffsetMs.value == normalized) return
         lyricsOffsetMs.value = normalized
-        prefs.edit().putInt(KEY_LYRICS_OFFSET_MS, normalized).apply()
+        if (persist) {
+            prefs.edit()
+                .putInt(KEY_LYRICS_OFFSET_MS, normalized)
+                .putBoolean(KEY_LYRICS_OFFSET_SIGN_V2, true)
+                .apply()
+        }
     }
 
     fun setMicLyricsAutoSync(value: Boolean) {
@@ -1884,7 +1898,7 @@ object AppSettings {
     }
 
     fun setAutoAcousticLyricsOffsetMs(value: Int) {
-        autoAcousticLyricsOffsetMs.value = value.coerceIn(0, MAX_AUTO_LYRICS_OFFSET_MS)
+        autoAcousticLyricsOffsetMs.value = value.coerceIn(-MAX_AUTO_LYRICS_OFFSET_MS, MAX_AUTO_LYRICS_OFFSET_MS)
     }
 
     /** Blank restores "follow the app language"; see [translationLanguage]. */
@@ -2797,6 +2811,7 @@ object AppSettings {
     private const val KEY_PROGRESSIVE_BLUR = "progressive_blur"
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
+    private const val KEY_LYRICS_OFFSET_SIGN_V2 = "lyrics_offset_sign_v2"
     private const val KEY_MIC_LYRICS_AUTO_SYNC = "mic_lyrics_auto_sync"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
