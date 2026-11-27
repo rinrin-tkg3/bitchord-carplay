@@ -694,6 +694,18 @@ internal class LyricPlayhead(
 
     val positionMs: Long get() = adjustedLyricsPosition(position.positionMs, totalOffsetMs)
 
+    /**
+     * Unclamped lyric timeline position (`positionMs + totalOffsetMs`) fed to [LyricClock].
+     *
+     * Clamping negative values to `0L` during the opening `|offsetMs|` of a track (for
+     * example `-2500 ms` on a delayed Bluetooth car stereo) made consecutive 500 ms polls
+     * report `0, 0, 0, 0, 0`, which looked like a stalled playhead and poisoned the clock's
+     * learned playback rate to 0.25x for the rest of the song. Keeping the timeline linear
+     * below zero lets the clock tick steadily at 1x through the lead-in and also keeps a
+     * `0:00` opening line from lighting prematurely.
+     */
+    internal val clockPositionMs: Long get() = position.positionMs + totalOffsetMs.toLong()
+
     val sampledAtNanos: Long get() = position.sampledAtNanos
 
     /**
@@ -708,7 +720,7 @@ internal class LyricPlayhead(
     fun reading(isPlaying: Boolean): LyricClockReading {
         val sampledAt = sampledAtNanos
         return LyricClockReading(
-            positionMs = positionMs,
+            positionMs = clockPositionMs,
             sampledAtMs = if (sampledAt > 0L) nanosToMs(sampledAt) else Double.NaN,
             discontinuity = discontinuity,
             isPlaying = (position.isPlaying ?: isPlaying) && position.advancing,
@@ -746,7 +758,7 @@ private fun rememberLyricClock(
     active: Boolean = true,
 ): MutableLongState {
     val clock = remember(trackKey) {
-        mutableLongStateOf(Snapshot.withoutReadObservation { playhead.positionMs })
+        mutableLongStateOf(Snapshot.withoutReadObservation { playhead.clockPositionMs })
     }
     val engine = remember(trackKey) { LyricClock(clock.longValue) }
 

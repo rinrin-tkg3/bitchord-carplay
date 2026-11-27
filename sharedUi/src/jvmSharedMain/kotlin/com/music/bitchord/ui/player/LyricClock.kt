@@ -97,6 +97,7 @@ internal class LyricClock(startMs: Long) {
         lastNowMs = Double.NaN
         jumpPending = false
         glideStartMs = Double.NaN
+        rateSettled = false
         clearSuspect()
     }
 
@@ -212,6 +213,7 @@ internal class LyricClock(startMs: Long) {
         if (jumpPending) {
             // The reading the jump was announced with: where the song landed.
             jumpPending = false
+            rateSettled = false
             clearSuspect()
             anchor(takenAt, reportedMs)
             jumpTo(nowMs)
@@ -220,7 +222,11 @@ internal class LyricClock(startMs: Long) {
         val elapsed = takenAt - anchorAtMs
         if (abs(reportedMs - (anchorMs + elapsed * rate)) <= tolerance(elapsed)) {
             clearSuspect()
-            anchor(takenAt, reportedMs, continues = true)
+            // A playhead that barely moved over a real interval (e.g. startup/BT buffering
+            // stall while isPlaying is still true) is a stall, not slow-motion playback.
+            // Keep tracking the latest anchor, but do not feed a stalled span into rate learning.
+            val stalled = elapsed >= STALL_CHECK_MS && (reportedMs - anchorMs) / elapsed < MIN_RATE
+            anchor(takenAt, reportedMs, continues = !stalled)
             return
         }
         // Off with nothing announced. One reading like that is a bad reading;
@@ -229,8 +235,20 @@ internal class LyricClock(startMs: Long) {
         // wrong — taken rather than refused forever, which is a clock that has
         // stopped listening.
         val sinceSuspect = takenAt - suspectAtMs
-        val agrees = !suspectAtMs.isNaN() && sinceSuspect >= 0 &&
+        val agreesAtRate = !suspectAtMs.isNaN() && sinceSuspect >= 0 &&
             abs(reportedMs - (suspectMs + sinceSuspect * rate)) <= tolerance(sinceSuspect)
+        val pairRate = if (!suspectAtMs.isNaN() && sinceSuspect >= MIN_PAIR_SPAN_MS) {
+            (reportedMs - suspectMs) / sinceSuspect
+        } else {
+            Double.NaN
+        }
+        // If a prior stall or tempo change left [rate] far from 1x, two consecutive
+        // normal 1x readings would disagree under the stale rate and loop rejections
+        // forever. Let two readings advancing together at 1x break out immediately.
+        val agreesAtNominal = !suspectAtMs.isNaN() && sinceSuspect >= 0 &&
+            abs(rate - 1.0) > RATE_RECOVERY_DIFF &&
+            abs(reportedMs - (suspectMs + sinceSuspect)) <= tolerance(sinceSuspect)
+        val agrees = agreesAtRate || agreesAtNominal
         rejections++
         if (agrees) {
             // The two agree with each other, so between them they are the
@@ -238,11 +256,28 @@ internal class LyricClock(startMs: Long) {
             val firstAt = suspectAtMs
             val first = suspectMs
             clearSuspect()
+            if (!agreesAtRate) {
+                rate = 1.0
+                rateSettled = false
+            }
             anchor(firstAt, first)
             anchor(takenAt, reportedMs, continues = true)
         } else if (rejections > MAX_REJECTIONS) {
+            val firstAt = suspectAtMs
+            val first = suspectMs
             clearSuspect()
-            anchor(takenAt, reportedMs)
+            // Three rejected readings in a row mean the anchor and/or settled rate is
+            // wrong (for example after a live speed change such as 1x -> 2x). Un-settle
+            // the rate so the clock re-learns instead of rejecting every future poll.
+            rateSettled = false
+            if (!firstAt.isNaN() && pairRate in MIN_RATE..MAX_RATE) {
+                rate = pairRate
+                anchor(firstAt, first)
+                anchor(takenAt, reportedMs, continues = true)
+            } else {
+                rate = 1.0
+                anchor(takenAt, reportedMs)
+            }
             // From here [advance] closes the gap: ahead of the words it glides
             // forward; behind them it slows down — still never backwards.
         } else {
@@ -294,17 +329,21 @@ internal class LyricClock(startMs: Long) {
         while (oldest < newest && historyAt[newest] - historyAt[oldest] > RATE_WINDOW_MS) oldest++
         val span = historyAt[newest] - historyAt[oldest]
         if (span >= MIN_RATE_SPAN_MS) {
-            rate = ((historyMs[newest] - historyMs[oldest]) / span).coerceIn(MIN_RATE, MAX_RATE)
-            rateSettled = true
+            val raw = (historyMs[newest] - historyMs[oldest]) / span
+            if (raw in MIN_RATE..MAX_RATE) {
+                rate = raw
+                rateSettled = true
+            }
             return
         }
         // Not enough of a stretch yet: a rough step from the last two, so the
         // first second of a song at 1.5x is not spent believing it is at 1x.
         val pairSpan = historyAt[newest] - historyAt[newest - 1]
         if (!rateSettled && pairSpan >= MIN_PAIR_SPAN_MS) {
-            val measured = ((historyMs[newest] - historyMs[newest - 1]) / pairSpan)
-                .coerceIn(MIN_RATE, MAX_RATE)
-            rate += (measured - rate) * PAIR_LEARNING
+            val raw = (historyMs[newest] - historyMs[newest - 1]) / pairSpan
+            if (raw in MIN_RATE..MAX_RATE) {
+                rate += (raw - rate) * PAIR_LEARNING
+            }
         }
     }
 
@@ -409,6 +448,12 @@ private const val PAIR_LEARNING = 0.5
 /** Playback rates the clock is allowed to conclude; a measurement outside these is noise. */
 private const val MIN_RATE = 0.25
 private const val MAX_RATE = 4.0
+
+/** Minimum span before a sub-[MIN_RATE] progress delta is treated as a playback stall. */
+private const val STALL_CHECK_MS = 150.0
+
+/** Distance from 1x past which consecutive 1x readings can recover a skewed [LyricClock.rate]. */
+private const val RATE_RECOVERY_DIFF = 0.15
 
 /**
  * The gap closes with a time constant of [CORRECTION_MS] — 60 ms behind runs

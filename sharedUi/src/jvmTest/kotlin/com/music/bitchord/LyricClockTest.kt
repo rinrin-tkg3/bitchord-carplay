@@ -538,4 +538,162 @@ class LyricClockTest {
         )
         assertTrue(abs(last - (15_000 - 1_500)) < 40)
     }
+
+    /**
+     * Regression for the Bluetooth negative-offset stutter bug:
+     * Starting a track at 0:00 with a negative delay offset (e.g. -2500 ms for a car stereo)
+     * previously clamped readings to 0 ms for the first 2.5 s, poisoning LyricClock.rate to
+     * 0.25x and locking the lyrics into a 1.5 s freeze-then-jump loop for the entire song.
+     */
+    @Test fun negativeOffsetAtTrackStartNeverPoisonsRateOrStutters() {
+        val position = PlaybackPosition()
+        val offset = mutableStateOf(-2_500)
+        val playhead = LyricPlayhead(position, offset)
+        position.report(0L, sampledAtNanos = 0L, isPlaying = true)
+        val clock = LyricClock(playhead.clockPositionMs)
+
+        var now = 0.0
+        var nextPoll = 0.0
+        var previous = Long.MIN_VALUE
+        val history = ArrayList<Pair<Double, Long>>()
+        while (now <= 20_000.0) {
+            if (now >= nextPoll) {
+                val playerPos = nextPoll.toLong()
+                position.report(playerPos, sampledAtNanos = (nextPoll * 1_000_000).toLong(), isPlaying = true)
+                nextPoll += 500.0
+            }
+            // Simulate a small mid-song Bluetooth mic recalibration (-2500 -> -2440 ms) at 12 s
+            if (now >= 12_000.0 && offset.value != -2_440) {
+                offset.value = -2_440
+            }
+            val shown = clock.frame(now, playhead.reading(isPlaying = true))
+            assertTrue("went back at $now: $shown < $previous", shown >= previous)
+            history += now to shown
+            if (now >= 3_000.0 && abs(now - 12_000.0) > 400.0) {
+                val expected = now + offset.value
+                assertTrue(
+                    "drifted at $now: shown=$shown expected=$expected",
+                    abs(shown - expected) < 40.0,
+                )
+            }
+            previous = shown
+            now += frameMs
+        }
+        // Verify continuous smooth motion (no 0.25x stalls followed by catch-up jumps)
+        val window = 15 // ~250 ms
+        for (i in window until history.size) {
+            val (t0, s0) = history[i - window]
+            val (t1, s1) = history[i]
+            if (t0 < 3_000.0 || (t0 <= 12_400.0 && t1 >= 11_900.0)) continue
+            val moved = s1 - s0
+            val elapsed = t1 - t0
+            assertTrue(
+                "stuttered near $t1: moved $moved ms in $elapsed ms",
+                moved >= elapsed * 0.7 && moved <= elapsed * 1.35,
+            )
+        }
+    }
+
+    /**
+     * Regression for a playback stall (e.g. startup or BT A2DP priming) where the player
+     * reports the same position for > 1 s while isPlaying is true: rate must not lock at 0.25x.
+     */
+    @Test fun startupStallAtZeroDoesNotPoisonRate() {
+        val history = ArrayList<Pair<Double, Long>>()
+        var previous = Long.MIN_VALUE
+        steady(
+            until = 15_000.0,
+            clock = LyricClock(0L),
+            readingAt = { taken ->
+                if (taken < 2_000.0) 0L else (taken - 2_000.0).toLong()
+            },
+        ) { now, shown ->
+            assertTrue("went back at $now", shown >= previous)
+            history += now to shown
+            if (now >= 6_000.0) {
+                val expected = now - 2_000.0
+                assertTrue(
+                    "stalled/drifted after startup stall at $now: shown=$shown expected=$expected",
+                    abs(shown - expected) < 40.0,
+                )
+            }
+            previous = shown
+        }
+        val window = 15
+        for (i in window until history.size) {
+            val (t0, s0) = history[i - window]
+            val (t1, s1) = history[i]
+            if (t0 < 6_000.0) continue
+            val moved = s1 - s0
+            val elapsed = t1 - t0
+            assertTrue("stuttered near $t1: moved $moved ms in $elapsed ms", moved >= elapsed * 0.7)
+        }
+    }
+
+    /**
+     * Regression for a mid-song buffering/A2DP stall after rate is already settled:
+     * once audio resumes at 1x, the clock must smoothly converge and never get trapped.
+     */
+    @Test fun midSongStallRecoversSmoothlyWithoutQuarterSpeedLoop() {
+        val history = ArrayList<Pair<Double, Long>>()
+        var previous = Long.MIN_VALUE
+        steady(
+            until = 20_000.0,
+            readingAt = { taken ->
+                when {
+                    taken < 4_000.0 -> 10_000L + taken.toLong()
+                    taken < 6_500.0 -> 14_000L // 2.5 s stall mid-song
+                    else -> 14_000L + (taken - 6_500.0).toLong()
+                }
+            },
+        ) { now, shown ->
+            assertTrue("went back at $now", shown >= previous)
+            history += now to shown
+            if (now >= 12_000.0) {
+                val expected = 14_000.0 + (now - 6_500.0)
+                assertTrue(
+                    "failed to recover after mid-song stall at $now: shown=$shown expected=$expected",
+                    abs(shown - expected) < 40.0,
+                )
+            }
+            previous = shown
+        }
+        val window = 15
+        for (i in window until history.size) {
+            val (t0, s0) = history[i - window]
+            val (t1, s1) = history[i]
+            if (t0 < 12_000.0) continue
+            val moved = s1 - s0
+            val elapsed = t1 - t0
+            assertTrue("stuttered near $t1: moved $moved ms in $elapsed ms", moved >= elapsed * 0.7)
+        }
+    }
+
+    /**
+     * Regression for switching playback speed (e.g. 1.0x -> 2.0x) after rate has settled:
+     * previously 2.0x polls exceeded tolerance(500) = 350 ms and looped rejections forever.
+     */
+    @Test fun liveSpeedChangeToTwoXConvergesInsteadOfLoopingRejections() {
+        var previous = Long.MIN_VALUE
+        steady(
+            until = 15_000.0,
+            readingAt = { taken ->
+                if (taken < 4_000.0) {
+                    10_000L + taken.toLong()
+                } else {
+                    14_000L + ((taken - 4_000.0) * 2.0).toLong()
+                }
+            },
+        ) { now, shown ->
+            assertTrue("went back at $now", shown >= previous)
+            if (now >= 8_000.0) {
+                val expected = 14_000.0 + (now - 4_000.0) * 2.0
+                assertTrue(
+                    "failed to lock onto 2.0x at $now: shown=$shown expected=$expected",
+                    abs(shown - expected) < 50.0,
+                )
+            }
+            previous = shown
+        }
+    }
 }
