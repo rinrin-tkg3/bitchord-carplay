@@ -43,6 +43,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.SingletonImageLoader
 import coil3.PlatformContext
 import coil3.request.ImageRequest
+import com.music.bitchord.data.model.ROW_ART_PX
+import com.music.bitchord.data.model.artworkAt
 import coil3.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -389,8 +391,11 @@ internal suspend fun prefetchArtworkPalette(context: PlatformContext, imageUrl: 
 }
 
 private suspend fun loadArtworkPaletteBitmap(context: PlatformContext, imageUrl: String): ImageBitmap? {
+    // Reuse the row-sized cover already cached by Home / Search / Queue / MiniPlayer
+    // instead of fetching an extra unresized variant just to quantise 128px colors.
+    val cachedVariant = imageUrl.artworkAt(ROW_ART_PX) ?: imageUrl
     val request = ImageRequest.Builder(context)
-        .data(imageUrl)
+        .data(cachedVariant)
         .size(128) // palette quality is fine at thumbnail size, and it's fast
         .forPixelAccess()
         .build()

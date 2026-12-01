@@ -941,7 +941,8 @@ fun TopBarThemeSelector(
 }
 
 /**
- * Compact Liquid Glass FPS counter pill displayed at the top-right of the Home screen.
+ * Compact Liquid Glass FPS & live network traffic counter pill displayed at the
+ * top-right of the Home screen. Tapping resets the cumulative session byte count.
  */
 @OptIn(ExperimentalHazeMaterialsApi::class)
 @Composable
@@ -950,6 +951,8 @@ fun TopBarFpsCounter(
     modifier: Modifier = Modifier,
 ) {
     var fps by remember { mutableIntStateOf(60) }
+    val traffic by com.music.bitchord.data.NetworkTrafficMeter.snapshot.collectAsStateWithLifecycle()
+
     DisposableEffect(Unit) {
         val choreographer = Choreographer.getInstance()
         var frameCount = 0
@@ -979,29 +982,59 @@ fun TopBarFpsCounter(
         }
     }
 
+    LaunchedEffect(Unit) {
+        com.music.bitchord.data.NetworkTrafficMeter.sample()
+        while (true) {
+            kotlinx.coroutines.delay(1_000L)
+            com.music.bitchord.data.NetworkTrafficMeter.sample()
+        }
+    }
+
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val useLiquidGlass = LocalLiquidGlassEnabled.current && isGlassSupported()
     val useGlass = useLiquidGlass && !reduceDynamicBlur
-    val pillShape = remember { RoundedCornerShape(percent = 50) }
+    val pillShape = remember { RoundedCornerShape(14.dp) }
     val contentColor = if (useGlass) glassContentColor() else MaterialTheme.colorScheme.onSurface
+    val trafficLabel = if (traffic.supported) {
+        "${com.music.bitchord.data.NetworkTrafficMeter.formatSpeed(traffic.bytesPerSec)} · ${com.music.bitchord.data.NetworkTrafficMeter.formatBytes(traffic.sessionBytes)}"
+    } else {
+        "--"
+    }
 
     Box(
         modifier = modifier
-            .height(28.dp)
             .then(artworkPageSurface(shape = pillShape, hazeState = hazeState))
-            .padding(horizontal = 9.dp),
+            .clickable { com.music.bitchord.data.NetworkTrafficMeter.resetSession() }
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = "$fps FPS",
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFeatureSettings = "tnum",
-            ),
-            color = contentColor.copy(alpha = 0.88f),
-            maxLines = 1,
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Text(
+                text = "$fps FPS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.5.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = contentColor.copy(alpha = 0.90f),
+                maxLines = 1,
+            )
+            Text(
+                text = trafficLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 9.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = contentColor.copy(alpha = 0.74f),
+                maxLines = 1,
+            )
+        }
     }
 }
 

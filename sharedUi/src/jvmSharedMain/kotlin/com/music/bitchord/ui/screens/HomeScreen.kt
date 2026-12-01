@@ -255,9 +255,17 @@ fun HomeScreen(
         LaunchedEffect(listState, loadingMore) {
             snapshotFlow {
                 val layout = listState.layoutInfo
-                (layout.visibleItemsInfo.lastOrNull()?.index ?: -1) to layout.totalItemsCount
-            }.collect { (lastVisible, total) ->
-                if (!loadingMore && total > 0 && lastVisible >= total - 3) loadMore()
+                Triple(
+                    layout.visibleItemsInfo.lastOrNull()?.index ?: -1,
+                    layout.totalItemsCount,
+                    listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0,
+                )
+            }.collect { (lastVisible, total, hasScrolled) ->
+                // Avoid firing an eager continuation request before the user has
+                // scrolled when the initial page already fills the viewport.
+                if (!loadingMore && total > 0 && (hasScrolled || total <= 2) && lastVisible >= total - 2) {
+                    loadMore()
+                }
             }
         }
     }

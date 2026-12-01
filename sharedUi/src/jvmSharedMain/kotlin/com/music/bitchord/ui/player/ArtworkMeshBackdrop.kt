@@ -182,16 +182,21 @@ suspend fun prefetchAutoMixArtwork(
     }
 
     if (!wantsCover()) return@coroutineScope
+    val targetArtPx = if (PlayerPlatform.host.settings.meteredConnection.value == true) {
+        com.music.bitchord.data.model.NOTIFICATION_ART_PX
+    } else {
+        ART_PX
+    }
     val ambient = PreparedAutoMixAmbient(generation, imageUrl)
     preparedAutoMixAmbient = ambient
     if (meshCache[imageUrl] == null) {
-        val request = artworkPixelsRequest(context, imageUrl, ART_PX, MESH_PX)
+        val request = artworkPixelsRequest(context, imageUrl, targetArtPx, MESH_PX)
         val result = loader.execute(request)
         (result as? SuccessResult)?.image?.toImageBitmap()?.let { cacheStillMesh(imageUrl, it) }
     }
     if (!wantsCover()) return@coroutineScope
     ambient.mesh = meshCache[imageUrl]
-    if (fullBlurCache[imageUrl] == null) loadFullArtworkBlur(context, imageUrl, ART_PX)
+    if (fullBlurCache[imageUrl] == null) loadFullArtworkBlur(context, imageUrl, targetArtPx)
     if (!wantsCover()) return@coroutineScope
     ambient.blur = fullBlurCache[imageUrl]
     val palette = prefetchArtworkPalette(context, imageUrl)
@@ -202,7 +207,7 @@ suspend fun prefetchAutoMixArtwork(
     miniJob.join()
     if (!wantsCover()) return@coroutineScope
     val cover = loader.execute(
-        playerCoverRequest(context, imageUrl.artworkAt(ART_PX))
+        playerCoverRequest(context, imageUrl.artworkAt(targetArtPx), targetArtPx)
             .scale(Scale.FILL)
             .precision(Precision.INEXACT)
             .build(),

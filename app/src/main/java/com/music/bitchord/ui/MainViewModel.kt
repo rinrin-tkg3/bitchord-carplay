@@ -1572,13 +1572,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * showing it a moment out of date.
      */
     private var libraryStale = false
+    private var libraryRequested = false
+    private var libraryRequestedFor: String? = null
 
     /** Call when the library tab becomes visible. */
     fun onLibraryShown() {
-        loadPlaylists()
-        if (!libraryStale) return
-        libraryStale = false
-        if (_library.value is UiState.Success) refresh(Feed.LIBRARY)
+        if (!_signedIn.value) return
+        val identity = listenerKey()
+        if (!libraryRequested || libraryRequestedFor != identity) {
+            loadLibrary()
+            return
+        }
+        if (libraryStale) {
+            libraryStale = false
+            if (_library.value is UiState.Success) refresh(Feed.LIBRARY)
+            return
+        }
+        if (_playlists.value.isEmpty()) {
+            loadPlaylists()
+        }
     }
 
     init {
@@ -1588,15 +1600,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         loadHome()
         // Prioritize Home first: wait until the initial FEmusic_home response
         // lands (capped at 4.5s) and give visible Home thumbnails a short head
-        // start before launching multi-page Library / Playlists / Account /
-        // update requests against the same host.
+        // start before launching lightweight account/update checks. Heavy
+        // Library & Playlists feeds wait until the user opens the Library tab
+        // (same lazy policy as Explore & Mixes) so launching the app doesn't
+        // download dozens of unused Library JSON pages.
         viewModelScope.launch {
             com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_500L)
             delay(350L)
             if (_signedIn.value) {
                 loadAccount()
-                loadPlaylists()
-                loadLibrary()
             }
             // A leftover APK only means "Install Now" for the session that
             // downloaded it — see AppUpdateChecker.clearCache.
@@ -2119,6 +2131,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadLibrary() {
         if (!_signedIn.value) return
         val identity = listenerKey()
+        libraryRequested = true
+        libraryRequestedFor = identity
         _library.value = UiState.Loading
         viewModelScope.launch { fetchLibrary(identity) }
     }
@@ -2126,6 +2140,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun fetchLibrary(identity: String?) {
         val next = YtMusicRepository.library().fold(
             onSuccess = { page ->
+                // Reuse the Playlists shelf already fetched inside library() so
+                // the picker gets its list without a duplicate FEmusic_liked_playlists crawl.
+                if (identity == listenerKey()) {
+                    page.shelves.firstOrNull { it.title == YtMusicRepository.PLAYLISTS_SHELF }
+                        ?.let { shelf ->
+                            val parsed = com.music.bitchord.data.innertube.InnertubeParser.parseUserPlaylists(shelf.items)
+                            if (parsed.isNotEmpty() || _playlists.value.isEmpty()) {
+                                _playlists.value = parsed
+                            }
+                        }
+                }
                 // Liked Music is published with just its first page on the tab;
                 // the rest of the collection is synced into LikeState here, in
                 // this ViewModel's scope, so it is cancelled with the screen and
@@ -2627,37 +2652,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
     }
 
+    private val typeaheadCache = android.util.LruCache<String, List<SearchResult>>(32)
+
     /**
      * Parallel pipeline that fetches live media results (tracks, artists,
      * albums) for the current query text. Runs alongside [startSuggestPipeline]
-     * with its own debounce so a fast typist doesn't saturate the network.
+     * with its own debounce and LRU cache so typing/backspacing doesn't burn data.
      */
     @OptIn(FlowPreview::class)
     private fun startTypeaheadMediaPipeline() = viewModelScope.launch {
         suggestRequests
             .debounce(TYPEAHEAD_MEDIA_DEBOUNCE_MS)
             .collectLatest { input ->
-                if (input.isBlank()) {
+                val trimmed = input.trim()
+                if (trimmed.isEmpty()) {
                     _typeaheadResults.value = emptyList()
                     return@collectLatest
                 }
-                // Only show media results while the user is still typing — not
-                // reading committed search results. The query-text check on its
-                // own isn't enough: a late suggestion callback can repopulate
-                // _suggestions after submission, and we must not re-open the
-                // typeahead dropdown under an already-committed search.
                 if (searchSubmitted) {
                     _typeaheadResults.value = emptyList()
                     return@collectLatest
                 }
+                val isMetered = AppSettings.meteredConnection.value == true
+                val minChars = if (isMetered) 3 else 2
+                if (trimmed.length < minChars) {
+                    _typeaheadResults.value = emptyList()
+                    return@collectLatest
+                }
+                val cacheKey = trimmed.lowercase(Locale.ROOT)
+                typeaheadCache.get(cacheKey)?.let { cached ->
+                    if (_query.value == input && !searchSubmitted) {
+                        _typeaheadResults.value = cached
+                    }
+                    return@collectLatest
+                }
+                if (isMetered) {
+                    delay(250L)
+                    if (_query.value != input || searchSubmitted) return@collectLatest
+                }
                 val result = YtMusicRepository.searchTypeahead(input).getOrNull()
-                // If the field moved on, drop the result silently.
                 if (_query.value != input) {
                     _typeaheadResults.value = emptyList()
                     return@collectLatest
                 }
-                // Cap results so the dropdown doesn't grow unbounded.
-                _typeaheadResults.value = result?.rows.orEmpty().take(TYPEAHEAD_MAX_RESULTS)
+                val capped = result?.rows.orEmpty().take(TYPEAHEAD_MAX_RESULTS)
+                if (capped.isNotEmpty()) typeaheadCache.put(cacheKey, capped)
+                _typeaheadResults.value = capped
             }
     }
 
@@ -2813,7 +2853,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
          * full search is heavier than a suggestion request, and the UI only
          * needs a few results to fill the dropdown.
          */
-        const val TYPEAHEAD_MEDIA_DEBOUNCE_MS = 350L
+        const val TYPEAHEAD_MEDIA_DEBOUNCE_MS = 500L
 
         /**
          * Maximum number of live media results shown in the typeahead dropdown.
@@ -3875,11 +3915,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _playlistOwned.value = emptyMap()
         ownershipInFlight.clear()
         _songMenu.value = null
+        libraryRequested = false
+        libraryRequestedFor = null
         _library.value = UiState.Loading
         _history.value = UiState.Loading
         if (restoreCached) listenerCache[listenerKey()]?.let { cached ->
             _account.value = cached.account
             _library.value = cached.library
+            if (cached.library is UiState.Success) {
+                libraryRequested = true
+                libraryRequestedFor = listenerKey()
+            }
             _history.value = cached.history
             _playlists.value = cached.playlists
             _playlistOwned.value = cached.owned
@@ -3899,9 +3945,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             Innertube.ensureSessionScope()
             loadHome()
-            loadLibrary()
             loadAccount()
-            loadPlaylists()
         }
     }
 

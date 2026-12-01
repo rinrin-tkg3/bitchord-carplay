@@ -1485,8 +1485,10 @@ object AudioCache {
                     launch(TrackLog.about(next)) {
                         com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
                         delay(PREFETCH_DELAY_MS)
+                        // Warm the opening 1 MB for instant gapless playback without eagerly
+                        // downloading the entire 5-40 MB next track when it may be skipped.
+                        // ExoPlayer's CacheDataSource caches the rest as the track actually plays.
                         fetch(next, 0, PRELOAD_BYTES)
-                        fetchWhole(next)
                     }
                 }
                 if (!isMetered) {

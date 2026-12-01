@@ -72,6 +72,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.music.bitchord.data.NetworkTrafficMeter.init()
         // The player is drawn by the shared UI module; this is what it reads
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()

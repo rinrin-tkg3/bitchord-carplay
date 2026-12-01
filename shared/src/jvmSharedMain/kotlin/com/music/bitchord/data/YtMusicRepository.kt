@@ -376,9 +376,39 @@ object YtMusicRepository {
      * field's typeahead. Unfiltered on purpose: a suggestion is a query, and
      * which tab it is then run against is the user's to pick afterwards.
      */
+    private class SuggestionMemoEntry(val cookie: String?, val atMs: Long, val payload: JsonObject)
+
+    private val suggestionMemoLock = Any()
+    private val suggestionMemo = object : LinkedHashMap<String, SuggestionMemoEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SuggestionMemoEntry>) = size > 16
+    }
+
+    private const val SUGGESTION_MEMO_TTL_MS = 30_000L
+
+    /**
+     * Shares one raw `music/get_search_suggestions` response between
+     * [searchSuggestions] and [searchTypeahead] for the same query, cutting
+     * search-typing requests in half.
+     */
+    private suspend fun fetchSearchSuggestionsCached(input: String): JsonObject {
+        val key = input.trim().lowercase(Locale.ROOT)
+        val cookie = Innertube.cookie
+        val now = System.currentTimeMillis()
+        synchronized(suggestionMemoLock) {
+            suggestionMemo[key]?.takeIf {
+                it.cookie == cookie && now - it.atMs < SUGGESTION_MEMO_TTL_MS
+            }?.let { return it.payload }
+        }
+        val fresh = Innertube.searchSuggestions(input)
+        synchronized(suggestionMemoLock) {
+            suggestionMemo[key] = SuggestionMemoEntry(cookie, System.currentTimeMillis(), fresh)
+        }
+        return fresh
+    }
+
     suspend fun searchSuggestions(input: String): Result<List<String>> =
         call("suggest") {
-            InnertubeParser.parseSearchSuggestions(Innertube.searchSuggestions(input))
+            InnertubeParser.parseSearchSuggestions(fetchSearchSuggestionsCached(input))
         }
 
     /**
@@ -399,7 +429,7 @@ object YtMusicRepository {
      */
     suspend fun searchTypeahead(input: String): Result<SearchPage> =
         call("typeahead:$input") {
-            val cards = InnertubeParser.parseSearchSuggestionEntities(Innertube.searchSuggestions(input))
+            val cards = InnertubeParser.parseSearchSuggestionEntities(fetchSearchSuggestionsCached(input))
                 .distinctBy { it.identityKey() }
             if (cards.isNotEmpty()) return@call SearchPage(cards, continuation = null)
             InnertubeParser.parseSearchPage(

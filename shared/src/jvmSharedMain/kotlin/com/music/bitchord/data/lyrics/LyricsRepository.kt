@@ -2,6 +2,7 @@ package com.music.bitchord.data.lyrics
 
 import com.music.bitchord.data.ai.SmartMatchVerifier
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -16,75 +17,70 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * Sources tried in [order] — the user's own priority list in Settings,
  * defaulting to [LyricsSource.offered]; a [hidden][LyricsSource.hidden] one is
- * never asked, whatever the saved settings say:
+ * never asked, whatever the saved settings say.
  *
- *  - [LrcRed] — Apple Music TTML filed by ISRC, and the catalogue
- *    [BiniLyrics] itself answers from.
- *  - [BetterLyrics], [PaxSenix] and [BiniLyrics] — Apple Music TTML,
- *    per-syllable, from three independent hosts so one having a bad day
- *    doesn't cost the timing.
- *  - [LyricsPlus] — the YouLy+ backend; finest timing of the lot, flakiest hosting.
- *  - [SimpMusicLyrics] — keyed on the video id, so it can't fetch the wrong edit.
- *  - [Unison] — contributed rather than licensed; thin, and occasionally the
- *    only place a track exists.
- *  - [LrcLib], [Musixmatch], [KuGou] — line-synced only, but between them
- *    almost always up, and [KuGou] carries a lot that the others don't.
- *
- * Every enabled source is asked *at the same time*, but their answers are
- * taken in [order]: the loop awaits them one at a time in that sequence, so a
- * lower-priority source finishing first never preempts one still pending
- * ahead of it. Asked one after another instead, a miss on each source would
- * cost its own round trip before the next was even tried, and a track with no
- * lyrics anywhere would spend the best part of a minute finding that out with
- * eight of them. Run together, a miss costs whatever the slowest one needed
- * to still be waited on took.
- *
- * A word-timed answer wins outright. Failing that, a line-timed one is taken
- * from the highest-priority source that had it — better a whole line lighting
- * up in sync than the right animation on lyrics that don't exist.
- *
- * ### Matching on the recording
- *
- * Everything above matches a *name*, and a name is ambiguous in a way that
- * matters: a single and its album cut share a title, an artist and very nearly
- * a length, and routinely differ in the words. An ISRC names one recording and
- * settles it. Two sources accept one — [BiniLyrics] and [LyricsPlus] — and
- * [BiniLyrics] is also the one that hands them out, reporting the ISRC of
- * whatever its own search matched.
- *
- * So the recording is settled *before* anybody is asked for words: one small
- * search against [BiniLyrics], whose answer is a name every other source can
- * use. It costs a round trip at the head of the lookup, which is why it is
- * capped at [IDENTIFY_TIMEOUT_MS] and why its result is kept against the video
- * id — a track asked about twice pays for this once. A downloaded or local file
- * can skip it entirely: its own tags name the recording, which is what the
- * [isrc] parameter is for.
- *
- * Only run when the user has [LyricsSource.BINI_LYRICS] enabled. It is a
- * request to a third party like any other, and a source somebody has turned off
- * is a source this app does not contact — not even for something it would only
- * use to help the sources they left on.
+ * To avoid wasting mobile/Wi-Fi data and hammering 17 endpoints on every track:
+ *  - Completed track lookups and per-provider hits are cached in memory (LRU),
+ *    so replays and UI/service re-queries cost 0 network bytes.
+ *  - Concurrent lookups for the same track/settings (e.g. `MainViewModel` and
+ *    `PlaybackService` asking simultaneously) coalesce onto one in-flight call.
+ *  - Providers run in small prioritized batches ([BATCH_SIZE]) rather than
+ *    launching all 17 providers at once: as soon as a high-priority batch yields
+ *    a winning synced result, lower-priority providers are never contacted.
  */
 object LyricsRepository {
 
     /** Lyrics, and which source they turned out to come from. */
     data class Result(val source: LyricsSource, val lines: List<LyricLine>)
 
-    /**
-     * [sources] is the user's pick from Settings; anything not in it is not
-     * contacted at all. An empty set means no lyrics, which is the same answer
-     * as switching the feature off. [order] is tried first-to-last; a source
-     * missing from it (an upgrade that added one after the order was last
-     * saved) falls in after everything named, in [LyricsSource]'s own order.
-     *
-     * [prioritizeSyllableSync] decides what happens once *something* has come
-     * back: off, the highest-priority source's own answer is taken as-is,
-     * word-synced or not — priority is priority, and second-guessing it with
-     * more network calls after it has already answered is not what "first"
-     * was supposed to mean. On, a merely line-synced answer is kept only as a
-     * fallback, and the search keeps going through the rest of [order] for a
-     * word-synced one, taking the top-priority source that has one.
-     */
+    /** Number of providers raced concurrently per priority stage. */
+    internal const val BATCH_SIZE = 3
+
+    private val ISRC_CONSUMERS = setOf(
+        LyricsSource.LRC_RED,
+        LyricsSource.LYRICS_PLUS,
+        LyricsSource.BINI_LYRICS,
+    )
+
+    private data class LookupKey(
+        val videoId: String,
+        val sequence: List<LyricsSource>,
+        val prioritizeSyllableSync: Boolean,
+    )
+
+    private data class ProviderKey(
+        val videoId: String,
+        val source: LyricsSource,
+    )
+
+    private class CachedLookup(val result: Result?)
+
+    private const val LOOKUP_CACHE_ENTRIES = 64
+    private const val PROVIDER_CACHE_ENTRIES = 128
+
+    private val lookupCache: MutableMap<LookupKey, CachedLookup> = Collections.synchronizedMap(
+        object : LinkedHashMap<LookupKey, CachedLookup>(LOOKUP_CACHE_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<LookupKey, CachedLookup>) =
+                size > LOOKUP_CACHE_ENTRIES
+        },
+    )
+
+    private val providerCache: MutableMap<ProviderKey, CachedLookup> = Collections.synchronizedMap(
+        object : LinkedHashMap<ProviderKey, CachedLookup>(PROVIDER_CACHE_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProviderKey, CachedLookup>) =
+                size > PROVIDER_CACHE_ENTRIES
+        },
+    )
+
+    private val inFlightLookups = ConcurrentHashMap<LookupKey, CompletableDeferred<Result?>>()
+
+    internal fun clearCacheForTest() {
+        lookupCache.clear()
+        providerCache.clear()
+        inFlightLookups.clear()
+        isrcs.clear()
+    }
+
     suspend fun lyrics(
         videoId: String,
         title: String,
@@ -104,73 +100,227 @@ object LyricsRepository {
         onSourceResult: ((LyricsSource, Result?) -> Unit)? = null,
         /** Lets callers turn a cancelled race loser back into "not fetched". */
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
-    ): Result? = coroutineScope {
+    ): Result? {
         val sequence = (order + LyricsSource.offered)
             .distinct()
             .filter { it in sources && !it.hidden }
+        if (sequence.isEmpty()) return null
 
-        // Every source but [SimpMusicLyrics] is asked for a name, and
-        // YouTube's is not the name anyone catalogued. Cleaned once, here,
-        // rather than by whichever source thought to do it for itself.
-        val searchTitle = title.forLyricsSearch()
-        val searchArtist = artist.artistForLyricsSearch()
+        val lookupKey = LookupKey(videoId, sequence, prioritizeSyllableSync)
 
-        // Settled before anyone is asked for words, so every source that can
-        // name the recording does. What the caller knows beats what we worked
-        // out last time, and both beat asking again.
-        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
-        val hit = if (known == null) {
-            identify(videoId, searchTitle, searchArtist, durationMs, album, sequence)
-        } else {
-            null
-        }
-        val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
-        val documents = SharedDocuments(this)
-
-        // Genius is a plain text web scraper. To preserve bandwidth and avoid rate-limiting,
-        // it starts lazily and is only contacted if all higher-priority synced sources miss.
-        val racing: List<Pair<LyricsSource, Deferred<Result?>>> = sequence.map { source ->
-            val startMode = if (source == LyricsSource.GENIUS) kotlinx.coroutines.CoroutineStart.LAZY else kotlinx.coroutines.CoroutineStart.DEFAULT
-            source to async(Dispatchers.IO, start = startMode) {
-                onSourceStarted?.invoke(source)
-                try {
-                    val found = fetch(
-                        source,
-                        videoId,
-                        rawTitle = title,
-                        rawArtist = artist,
-                        title = searchTitle,
-                        artist = searchArtist,
-                        durationMs = durationMs,
-                        album = album,
-                        isrc = recording,
-                        hit = hit,
-                        get = documents::get,
-                    )?.let { result(source, it) }
-                    onSourceResult?.invoke(source, found)
-                    found
-                } catch (cancelled: CancellationException) {
-                    onSourceCancelled?.invoke(source)
-                    throw cancelled
-                } catch (_: Exception) {
-                    onSourceResult?.invoke(source, null)
-                    null
+        // Single-provider manual fetch path (from the provider switcher sheet).
+        if (sequence.size == 1 && videoId.isNotBlank()) {
+            val single = sequence.first()
+            providerCache[ProviderKey(videoId, single)]?.let { cached ->
+                onSourceResult?.invoke(single, cached.result)
+                return cached.result
+            }
+        } else if (videoId.isNotBlank()) {
+            lookupCache[lookupKey]?.let { cached ->
+                cached.result?.let { onSourceResult?.invoke(it.source, it) }
+                return cached.result
+            }
+            // Coalesce duplicate concurrent calls (e.g. MainViewModel + PlaybackService).
+            val existing = inFlightLookups[lookupKey]
+            if (existing != null) {
+                val awaited = runCatching { existing.await() }
+                if (awaited.isSuccess) {
+                    val shared = awaited.getOrNull()
+                    shared?.let { onSourceResult?.invoke(it.source, it) }
+                    return shared
                 }
+                // Original owner was cancelled (e.g. caller scope cancelled); fall through if still active.
             }
         }
 
-        try {
-            pick(
-                racing = racing.map { (source, job) -> source to suspend { job.await() } },
+        val ownDeferred = if (videoId.isNotBlank() && sequence.size > 1) {
+            CompletableDeferred<Result?>().also { created ->
+                val raced = inFlightLookups.putIfAbsent(lookupKey, created)
+                if (raced != null) {
+                    val awaited = runCatching { raced.await() }
+                    if (awaited.isSuccess) {
+                        val shared = awaited.getOrNull()
+                        shared?.let { onSourceResult?.invoke(it.source, it) }
+                        return shared
+                    }
+                    inFlightLookups[lookupKey] = created
+                }
+            }
+        } else {
+            null
+        }
+
+        return try {
+            val winner = runStagedLookup(
+                videoId = videoId,
+                title = title,
+                artist = artist,
+                durationMs = durationMs,
+                album = album,
+                sequence = sequence,
                 prioritizeSyllableSync = prioritizeSyllableSync,
+                isrc = isrc,
+                onSourceStarted = onSourceStarted,
+                onSourceResult = onSourceResult,
+                onSourceCancelled = onSourceCancelled,
+            )
+            if (videoId.isNotBlank() && sequence.size > 1) {
+                lookupCache[lookupKey] = CachedLookup(winner)
+            }
+            ownDeferred?.complete(winner)
+            winner
+        } catch (cancelled: CancellationException) {
+            ownDeferred?.cancel(cancelled)
+            throw cancelled
+        } catch (err: Throwable) {
+            ownDeferred?.completeExceptionally(err)
+            throw err
+        } finally {
+            if (ownDeferred != null) {
+                inFlightLookups.remove(lookupKey, ownDeferred)
+            }
+        }
+    }
+
+    private suspend fun runStagedLookup(
+        videoId: String,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String?,
+        sequence: List<LyricsSource>,
+        prioritizeSyllableSync: Boolean,
+        isrc: String?,
+        onSourceStarted: ((LyricsSource) -> Unit)?,
+        onSourceResult: ((LyricsSource, Result?) -> Unit)?,
+        onSourceCancelled: ((LyricsSource) -> Unit)?,
+    ): Result? = coroutineScope {
+        val searchTitle = title.forLyricsSearch()
+        val searchArtist = artist.artistForLyricsSearch()
+
+        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
+        var recording: String? = known
+        var hit: BiniLyrics.Hit? = null
+        var identified = false
+
+        val documents = SharedDocuments(this)
+        val nonGenius = sequence.filter { it != LyricsSource.GENIUS }
+        val includeGenius = LyricsSource.GENIUS in sequence
+        val batches: List<List<LyricsSource>> = buildList {
+            addAll(nonGenius.chunked(BATCH_SIZE))
+            if (includeGenius) add(listOf(LyricsSource.GENIUS))
+        }
+
+        try {
+            pickBatched(
+                batches = batches,
+                prioritizeSyllableSync = prioritizeSyllableSync,
+                beforeBatch = { batch ->
+                    if (!identified &&
+                        recording == null &&
+                        LyricsSource.BINI_LYRICS in sequence &&
+                        batch.any { it in ISRC_CONSUMERS }
+                    ) {
+                        identified = true
+                        hit = identify(videoId, searchTitle, searchArtist, durationMs, album, sequence)
+                        recording = hit?.isrc?.takeIf { it.isNotBlank() }
+                    }
+                },
+                launchSource = { source ->
+                    async(Dispatchers.IO) {
+                        if (videoId.isNotBlank()) {
+                            providerCache[ProviderKey(videoId, source)]?.let { cached ->
+                                onSourceResult?.invoke(source, cached.result)
+                                return@async cached.result
+                            }
+                        }
+                        onSourceStarted?.invoke(source)
+                        try {
+                            val found = fetch(
+                                source,
+                                videoId,
+                                rawTitle = title,
+                                rawArtist = artist,
+                                title = searchTitle,
+                                artist = searchArtist,
+                                durationMs = durationMs,
+                                album = album,
+                                isrc = recording,
+                                hit = hit,
+                                get = documents::get,
+                            )?.let { result(source, it) }
+                            if (videoId.isNotBlank()) {
+                                providerCache[ProviderKey(videoId, source)] = CachedLookup(found)
+                            }
+                            onSourceResult?.invoke(source, found)
+                            found
+                        } catch (cancelled: CancellationException) {
+                            onSourceCancelled?.invoke(source)
+                            throw cancelled
+                        } catch (_: Exception) {
+                            onSourceResult?.invoke(source, null)
+                            null
+                        }
+                    }
+                },
                 verify = { candidate -> verifySelectedLyrics(candidate, title, artist, album, durationMs) },
             )
         } finally {
-            // Whoever lost the race is no longer worth waiting on, and
-            // coroutineScope will not return while they are still running.
-            racing.forEach { it.second.cancel() }
             documents.cancel()
         }
+    }
+
+    /**
+     * Runs provider [batches] sequentially, racing only the providers inside the
+     * current batch in parallel and cancelling losers as soon as a winning
+     * result is accepted. Later batches are never started once a winner lands,
+     * dramatically reducing unnecessary network requests.
+     */
+    internal suspend fun pickBatched(
+        batches: List<List<LyricsSource>>,
+        prioritizeSyllableSync: Boolean,
+        beforeBatch: suspend (List<LyricsSource>) -> Unit = {},
+        launchSource: CoroutineScope.(LyricsSource) -> Deferred<Result?>,
+        verify: suspend (Result) -> Boolean = { true },
+    ): Result? {
+        var lineSynced: Result? = null
+        var plain: Result? = null
+
+        for (batch in batches) {
+            // Skip Genius completely if any higher-priority source already answered.
+            if (batch.size == 1 && batch.first() == LyricsSource.GENIUS && (lineSynced ?: plain) != null) {
+                continue
+            }
+            beforeBatch(batch)
+
+            val winner: Result? = coroutineScope {
+                val racing = batch.map { source -> source to launchSource(source) }
+                try {
+                    for ((source, job) in racing) {
+                        if ((lineSynced ?: plain) != null && source == LyricsSource.GENIUS) continue
+                        val found = runCatching { job.await() }.getOrNull() ?: continue
+                        if (found.lines.any { it.isWordSynced }) {
+                            if (verify(found)) return@coroutineScope found
+                            continue
+                        }
+                        if (found.lines.any { it.timeMs > 0 }) {
+                            if (!prioritizeSyllableSync) {
+                                if (verify(found)) return@coroutineScope found
+                                continue
+                            }
+                            if (lineSynced == null && verify(found)) lineSynced = found
+                        } else if (plain == null && verify(found)) {
+                            plain = found
+                        }
+                    }
+                    null
+                } finally {
+                    racing.forEach { it.second.cancel() }
+                }
+            }
+            if (winner != null) return winner
+        }
+        return lineSynced ?: plain
     }
 
     /**
@@ -295,22 +445,9 @@ object LyricsRepository {
 
     /**
      * Longest the lookup will wait to find out which recording this is.
-     *
-     * Short on purpose. Knowing the recording makes every match better, but not
-     * knowing it only puts things back where they were a release ago, and a
-     * lyrics panel sitting empty because one host is having a slow morning is a
-     * worse failure than a fuzzy match.
      */
     private const val IDENTIFY_TIMEOUT_MS = 2_500L
 
-    /**
-     * The one request made before the race: which recording is this?
-     *
-     * Skipped entirely when the source that answers it is switched off, and
-     * given up on rather than waited out — see [IDENTIFY_TIMEOUT_MS]. What it
-     * finds is remembered, so a track pays for this once rather than once per
-     * lookup, and the hit is handed back so [BiniLyrics] need not search twice.
-     */
     private suspend fun identify(
         videoId: String,
         title: String,
@@ -331,14 +468,6 @@ object LyricsRepository {
     /** How many recordings to keep in hand; see [isrcs]. */
     private const val REMEMBERED = 100
 
-    /**
-     * The recording behind a video id, once something has worked it out.
-     *
-     * Bounded, least-recently-used, and in memory only. This is a shortcut,
-     * not a store: losing it costs one fuzzy match, which is what every lookup
-     * did before any of this, and keeping it on disk would mean keeping a
-     * wrong answer on disk too.
-     */
     private val isrcs: MutableMap<String, String> = Collections.synchronizedMap(
         object : LinkedHashMap<String, String>(REMEMBERED, 0.75f, true) {
             override fun removeEldestEntry(eldest: Map.Entry<String, String>) = size > REMEMBERED
@@ -350,16 +479,6 @@ object LyricsRepository {
         isrcs.put(videoId, isrc)
     }
 
-    /**
-     * Documents fetched during one lookup, by URL, so two sources after the
-     * same file make one request between them. That is the ordinary case, not
-     * an edge: [BiniLyrics]' search answers with an [LrcRed] URL, and [LrcRed],
-     * handed the ISRC that search found, asks for exactly that URL too.
-     *
-     * Each download runs in the lookup's own scope rather than the asking
-     * source's, so the source that started it losing the race doesn't take
-     * the other one's copy down with it; [cancel] ends whatever is left.
-     */
     private class SharedDocuments(private val scope: CoroutineScope) {
         private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
 

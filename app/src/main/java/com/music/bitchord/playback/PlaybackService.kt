@@ -138,6 +138,7 @@ import com.music.bitchord.data.innertube.PlayerClient
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.model.durationMillis
 import com.music.bitchord.data.model.isUnresolvedSpotify
 import com.music.bitchord.data.remote.RemoteArtworkStore
 import com.music.bitchord.data.scrobbling.LastFM
@@ -8843,7 +8844,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun loadLyricsForCurrentTrack() {
-        val currentSong = player?.currentMediaItem?.toSong() ?: run {
+        val currentPlayer = player
+        val currentSong = currentPlayer?.currentMediaItem?.toSong() ?: run {
             serviceLyrics = null
             stopLyricsTicker()
             return
@@ -8855,7 +8857,12 @@ class PlaybackService : MediaLibraryService() {
             return
         }
 
-        val trackDurationMs = (player?.duration ?: 0L).takeIf { it > 0 } ?: 0L
+        // Lock-screen lyric subtitles are only shown while playing; avoid extra
+        // lyrics fetches for paused/restored tracks.
+        if (!currentPlayer.isPlaying) return
+
+        val trackDurationMs = currentPlayer.duration.takeIf { it > 0 } ?: currentSong.durationMillis()
+        if (currentSong.localUri == null && trackDurationMs <= 0L) return
 
         serviceLyricsJob?.cancel()
         serviceLyricsJob = scope.launch(Dispatchers.IO) {
