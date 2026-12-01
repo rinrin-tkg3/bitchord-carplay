@@ -12,7 +12,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
@@ -21,15 +23,13 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * BitChord ships as a sideloaded APK off GitHub Releases rather than through
- * a store, so there's nothing to push an update notice on its own — this
- * polls the repo's "latest release" once per launch and compares its tag
+ * BitChord (rinrin.ver) ships as a sideloaded APK off GitHub Releases rather
+ * than through a store, so this checks `rinrin-tkg3/bitchord-carplay` Releases
+ * once per launch (and on demand from Settings) and compares release tags
  * against the running build.
  *
- * The update itself is also handled here: the release's `.apk` asset is
- * downloaded into the app's cache and handed to the system package installer,
- * so the whole round trip stays inside the app instead of bouncing out to a
- * browser.
+ * Updates are always user-confirmed via `UpdateAvailableDialog` before any APK
+ * is downloaded or handed to the Android system package installer.
  */
 object AppUpdateChecker {
 
@@ -51,15 +51,39 @@ object AppUpdateChecker {
         val size: Long?,
     )
 
+    /** Outcome of the latest update check, surfaced by Settings' manual check row. */
+    sealed interface CheckState {
+        data object Idle : CheckState
+        data object Checking : CheckState
+        data object UpToDate : CheckState
+        data class Available(val info: UpdateInfo) : CheckState
+        data class Failed(val message: String) : CheckState
+    }
+
     private const val CACHE_SUBDIR = "updates"
 
-    private const val LATEST_RELEASE_URL =
-        "https://api.github.com/repos/kushagrasinghx/BitChord/releases/latest"
+    internal const val REPO_SLUG = "rinrin-tkg3/bitchord-carplay"
+    internal const val RELEASES_PAGE_URL = "https://github.com/$REPO_SLUG/releases"
+
+    /**
+     * Queries the recent GitHub Releases list rather than `/releases/latest`
+     * because this repository also publishes the iOS CarPlay `.ipa` under the
+     * rolling `latest` tag. Filtering releases lets Android updates coexist
+     * cleanly with the iOS CarPlay release.
+     */
+    private const val RELEASES_API_URL =
+        "https://api.github.com/repos/$REPO_SLUG/releases?per_page=15"
 
     private val json = Json { ignoreUnknownKeys = true }
 
     private val _available = MutableStateFlow<UpdateInfo?>(null)
     val available = _available.asStateFlow()
+
+    private val _checkState = MutableStateFlow<CheckState>(CheckState.Idle)
+    val checkState = _checkState.asStateFlow()
+
+    private val _showDialogRequest = MutableStateFlow(0)
+    val showDialogRequest = _showDialogRequest.asStateFlow()
 
     /** Where this update's APK download currently stands, for the dialog's progress row. */
     sealed interface DownloadState {
@@ -76,29 +100,106 @@ object AppUpdateChecker {
     @Volatile
     private var downloadCancelled = false
 
-    suspend fun check() = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder().url(LATEST_RELEASE_URL).build()
-            val body = Http.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
-            } ?: return@runCatching
-            val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
-            val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val asset = selectUpdateApk(release, Build.SUPPORTED_ABIS.toList(), BuildConfig.UPDATE_APK_PREFIX)
-            val notes = release["body"]?.jsonPrimitive?.contentOrNull
-            val latest = tag.removePrefix("v")
-            if (isNewer(latest, BuildConfig.VERSION_NAME)) {
-                _available.value = UpdateInfo(
-                    version = latest,
+    /** Asks the main UI to open the confirmation [UpdateAvailableDialog] now. */
+    fun requestShowDialog() {
+        if (_available.value != null) {
+            _showDialogRequest.value += 1
+        }
+    }
+
+    suspend fun check(manual: Boolean = false): CheckState = withContext(Dispatchers.IO) {
+        _checkState.value = CheckState.Checking
+        val result = runCatching {
+            val request = Request.Builder()
+                .url(RELEASES_API_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "BitChord-rinrin/${BuildConfig.VERSION_NAME}")
+                .build()
+            val body = Http.transportClient.newCall(request).execute().use { response ->
+                check(response.isSuccessful) { "HTTP ${response.code}" }
+                response.body?.string() ?: error("Empty response")
+            }
+            val parsed = json.parseToJsonElement(body)
+            val releases = when (parsed) {
+                is JsonArray -> parsed
+                is JsonObject -> JsonArray(listOf(parsed))
+                else -> JsonArray(emptyList())
+            }
+            val best = selectLatestRelease(
+                releases = releases,
+                currentVersion = BuildConfig.VERSION_NAME,
+                supportedAbis = Build.SUPPORTED_ABIS.toList(),
+                prefix = BuildConfig.UPDATE_APK_PREFIX,
+            )
+            if (best != null) {
+                _available.value = best
+                CheckState.Available(best)
+            } else {
+                _available.value = null
+                CheckState.UpToDate
+            }
+        }.getOrElse { error ->
+            CheckState.Failed(error.message ?: "Update check failed")
+        }
+        _checkState.value = result
+        if (manual && result is CheckState.Available) {
+            requestShowDialog()
+        }
+        result
+    }
+
+    /**
+     * Scans GitHub releases for the newest non-draft Android release targeting
+     * this app, ignoring iOS-only releases (such as the `latest` `.ipa` tag).
+     */
+    internal fun selectLatestRelease(
+        releases: JsonArray,
+        currentVersion: String,
+        supportedAbis: List<String>,
+        prefix: String,
+    ): UpdateInfo? {
+        var best: UpdateInfo? = null
+        for (element in releases) {
+            val release = element as? JsonObject ?: continue
+            if (release["draft"]?.jsonPrimitive?.booleanOrNull == true) continue
+            val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: continue
+            val version = normalizeTagVersion(tag) ?: continue
+            val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: RELEASES_PAGE_URL
+            val asset = selectUpdateApk(release, supportedAbis, prefix)
+            val isExplicitRinrinAndroidTag = tag.contains("rinrin", ignoreCase = true) ||
+                tag.startsWith("android-v", ignoreCase = true)
+            // Ignore non-Android releases (e.g. iOS-only `.ipa` releases) that
+            // have neither a matching Android APK asset nor an Android tag.
+            if (asset == null && !isExplicitRinrinAndroidTag) continue
+            if (!isNewer(version, currentVersion)) continue
+            if (best == null || isNewer(version, best.version)) {
+                best = UpdateInfo(
+                    version = version,
                     releaseUrl = url,
                     apkUrl = asset?.url,
                     apkSha256 = asset?.sha256,
                     apkSize = asset?.size,
-                    notes = notes,
+                    notes = release["body"]?.jsonPrimitive?.contentOrNull,
                 )
             }
         }
+        return best
+    }
+
+    /**
+     * Normalizes tags such as `v1.10.1-rinrin.2`, `rinrin-v1.10.1-rinrin.2`, or
+     * `android-v1.10.1-rinrin.2` to `1.10.1-rinrin.2`. Returns null for rolling
+     * non-version tags like `latest`.
+     */
+    internal fun normalizeTagVersion(tag: String): String? {
+        val trimmed = tag.trim()
+        val stripped = when {
+            trimmed.startsWith("rinrin-v", ignoreCase = true) -> trimmed.drop("rinrin-v".length)
+            trimmed.startsWith("android-v", ignoreCase = true) -> trimmed.drop("android-v".length)
+            trimmed.startsWith("v", ignoreCase = true) -> trimmed.drop(1)
+            else -> trimmed
+        }
+        return stripped.takeIf { it.isNotEmpty() && it.first().isDigit() }
     }
 
     /**
@@ -111,21 +212,6 @@ object AppUpdateChecker {
         File(context.cacheDir, CACHE_SUBDIR).listFiles()?.forEach { it.delete() }
     }
 
-    /**
-     * One release carries the phone app and the TV app, each as a universal
-     * APK plus per-ABI splits:
-     *
-     *     BitChord-v1.8.apk     BitChord-v1.8_arm64-v8a.apk     ...
-     *     BitChordTV-v1.8.apk   BitChordTV-v1.8_arm64-v8a.apk   ...
-     *
-     * so this app's APKs are the ones named with its own
-     * [BuildConfig.UPDATE_APK_PREFIX] — "BitChord-" never matches a TV file,
-     * since the prefix ends at the hyphen. The universal build (no `_ABI`
-     * suffix) is taken first, as it installs anywhere; failing that, the split
-     * for this device's ABI. A release with neither leaves
-     * [UpdateInfo.apkUrl] null and the UI falls back to opening the releases
-     * page.
-     */
     /**
      * Pick this device's APK: its own ABI split first, then the universal file.
      * Every asset's published digest and size travel with it so the download
@@ -158,7 +244,7 @@ object AppUpdateChecker {
                 ?.let { return it }
         }
         return apks.firstOrNull { asset ->
-            asset.name.substringBeforeLast('.').substringAfter(prefix).none { it == '_' }
+            asset.name.substringBeforeLast('.').drop(prefix.length).none { it == '_' }
         }
     }
 
@@ -178,12 +264,16 @@ object AppUpdateChecker {
             val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
             // Drop anything left over from an earlier attempt.
             dir.listFiles()?.forEach { it.delete() }
-            val target = File(dir, "bitchord-${info.version}.apk")
+            val safeName = info.version.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val target = File(dir, "bitchord-$safeName.apk")
 
-            val request = Request.Builder().url(url).build()
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "BitChord-rinrin/${BuildConfig.VERSION_NAME}")
+                .build()
             val digest = MessageDigest.getInstance("SHA-256")
             var readTotal = 0L
-            Http.client.newCall(request).execute().use { response ->
+            Http.transportClient.newCall(request).execute().use { response ->
                 check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
                 val body = response.body ?: error("Empty download body")
                 val total = body.contentLength().takeIf { it > 0 }
@@ -266,14 +356,6 @@ object AppUpdateChecker {
             }.isSuccess
             if (opened) return
         }
-        // Digest and size are checked before this point; also refuse an APK
-        // that is a different package, which would otherwise hand the user a
-        // silent failed install after a 100 MB download.
-        //
-        // Reported through the download state, never thrown: both the phone
-        // and TV dialogs call this straight from a click handler, so an
-        // exception here would crash the app (e.g. a dev build offered the
-        // release package).
         val archive = runCatching { context.packageManager.getPackageArchiveInfo(file.absolutePath, 0) }.getOrNull()
         if (!isExpectedPackage(archive?.packageName, context.packageName)) {
             file.delete()
@@ -297,24 +379,48 @@ object AppUpdateChecker {
     internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
         archivePackage != null && archivePackage == ownPackage
 
-    /** A version split into its numeric dotted parts and whether it carries a "-suffix" (e.g. "-beta2"). */
-    private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)
+    /**
+     * Parsed version supporting:
+     * - Base numeric parts: `1.10.1`
+     * - Custom `rinrin.ver` revisions: `1.10.1-rinrin.2` > `1.10.1-rinrin.1` > `1.10.1`
+     * - Pre-release tags: `1.10.1` > `1.10.1-beta3` > `1.10.1-beta2`
+     */
+    private data class ParsedVersion(
+        val parts: List<Int>,
+        val rinrinRevision: Int?,
+        val isPreRelease: Boolean,
+        val preReleaseNumbers: List<Int>,
+    )
+
+    private val RINRIN_SUFFIX_REGEX = Regex("""^rinrin(?:\.?(\d+))?$""", RegexOption.IGNORE_CASE)
+    private val DIGITS_REGEX = Regex("""\d+""")
 
     private fun parseVersion(raw: String): ParsedVersion {
-        val dash = raw.indexOf('-')
-        val base = if (dash >= 0) raw.substring(0, dash) else raw
-        return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, dash >= 0)
+        val cleaned = normalizeTagVersion(raw) ?: raw.trim()
+        val dash = cleaned.indexOf('-')
+        val base = if (dash >= 0) cleaned.substring(0, dash) else cleaned
+        val suffix = if (dash >= 0) cleaned.substring(dash + 1) else null
+        val baseParts = base.split(".").map { it.toIntOrNull() ?: 0 }
+
+        if (suffix.isNullOrBlank()) {
+            return ParsedVersion(baseParts, rinrinRevision = null, isPreRelease = false, preReleaseNumbers = emptyList())
+        }
+        val rinrinMatch = RINRIN_SUFFIX_REGEX.matchEntire(suffix)
+        if (rinrinMatch != null) {
+            val rev = rinrinMatch.groupValues[1].toIntOrNull() ?: 0
+            return ParsedVersion(baseParts, rinrinRevision = rev, isPreRelease = false, preReleaseNumbers = emptyList())
+        }
+        val preNums = DIGITS_REGEX.findAll(suffix).mapNotNull { it.value.toIntOrNull() }.toList()
+        return ParsedVersion(baseParts, rinrinRevision = null, isPreRelease = true, preReleaseNumbers = preNums)
     }
 
     /**
-     * Numeric, dot-separated comparison — "1.10" outranks "1.9" — with one
-     * extra rule: a "-betaN" build (see the debug build type's
-     * `versionNameSuffix` in app/build.gradle.kts) is treated as older than a
-     * plain release of the same numbers, since the beta by definition predates
-     * the tag it was testing toward. Without this, a beta and the release it
-     * matches compare equal and testers never get nudged onto the real build.
+     * Returns true when [latest] is strictly newer than [current].
+     *
+     * Ordering for the same base version:
+     * `1.10.1-beta1 < 1.10.1-beta2 < 1.10.1 < 1.10.1-rinrin.1 < 1.10.1-rinrin.2 < 1.10.2-rinrin.1`
      */
-    private fun isNewer(latest: String, current: String): Boolean {
+    internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
         val c = parseVersion(current)
         for (i in 0 until maxOf(l.parts.size, c.parts.size)) {
@@ -322,6 +428,19 @@ object AppUpdateChecker {
             val b = c.parts.getOrElse(i) { 0 }
             if (a != b) return a > b
         }
-        return c.isPreRelease && !l.isPreRelease
+        if (l.isPreRelease != c.isPreRelease) {
+            return c.isPreRelease && !l.isPreRelease
+        }
+        if (l.isPreRelease) {
+            for (i in 0 until maxOf(l.preReleaseNumbers.size, c.preReleaseNumbers.size)) {
+                val a = l.preReleaseNumbers.getOrElse(i) { 0 }
+                val b = c.preReleaseNumbers.getOrElse(i) { 0 }
+                if (a != b) return a > b
+            }
+            return false
+        }
+        val lRev = l.rinrinRevision ?: -1
+        val cRev = c.rinrinRevision ?: -1
+        return lRev > cRev
     }
 }

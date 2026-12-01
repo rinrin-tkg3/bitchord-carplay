@@ -1586,13 +1586,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         startSuggestPipeline()
         startTypeaheadMediaPipeline()
         loadHome()
-        // Explore waits for its tab (see [onExploreShown]): its category list
-        // and the dozen-odd artwork browses after it went out at launch with
-        // Home's own requests, to the same host, for a page not yet opened.
-        if (_signedIn.value) {
-            loadLibrary()
-            loadAccount()
-            loadPlaylists()
+        // Prioritize Home first: wait until the initial FEmusic_home response
+        // lands (capped at 4.5s) and give visible Home thumbnails a short head
+        // start before launching multi-page Library / Playlists / Account /
+        // update requests against the same host.
+        viewModelScope.launch {
+            com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_500L)
+            delay(350L)
+            if (_signedIn.value) {
+                loadAccount()
+                loadPlaylists()
+                loadLibrary()
+            }
+            // A leftover APK only means "Install Now" for the session that
+            // downloaded it — see AppUpdateChecker.clearCache.
+            AppUpdateChecker.clearCache(getApplication())
+            AppUpdateChecker.check()
         }
         // Resume or roll back an account switch that died mid-flight.
         recoverPendingAccountTransition()
@@ -1636,12 +1645,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .drop(1)
                 .debounce(300)
                 .collect { reloadRemoteDetail(com.music.bitchord.data.smb.SmbConfig.BROWSE_ID) }
-        }
-        viewModelScope.launch {
-            // A leftover APK only means "Install Now" for the session that
-            // downloaded it — see AppUpdateChecker.clearCache.
-            AppUpdateChecker.clearCache(getApplication())
-            AppUpdateChecker.check()
         }
     }
 
@@ -1983,6 +1986,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * load has taken over, which has already reset the count for its own fan-out.
      */
     private fun homeShelfRequestSettled(identity: String?, generation: Long) {
+        com.music.bitchord.data.StartupTrafficGate.markHomeReady()
         if (!isCurrentHomeLoad(identity, generation)) return
         _homePendingShelves.value = (_homePendingShelves.value - 1).coerceAtLeast(0)
     }
@@ -2152,6 +2156,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         likedSyncJob?.cancel()
         likedSyncJob = viewModelScope.launch {
             YtMusicRepository.syncLikedMusic(token) { next ->
+                if (identity != listenerKey()) return@syncLikedMusic null
+                // Yield briefly between background continuation pages so a large
+                // Liked Music collection never saturates the shared transport.
+                delay(150L)
                 if (identity != listenerKey()) null else YtMusicRepository.moreSongs(next).getOrNull()
             }
         }

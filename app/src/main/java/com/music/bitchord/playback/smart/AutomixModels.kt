@@ -97,10 +97,19 @@ object AutomixModels {
         }
         if (ALL.all(::isPresent)) _state.value = State.Ready
         scope.launch {
+            var first = true
             AppSettings.smartFadeEnabled.collect { on ->
+                val isStartup = first
+                first = false
                 // Switching Automix on is the user asking for it now, so a
-                // recent failure does not hold this attempt back.
-                if (on) request(force = true)
+                // recent failure does not hold this attempt back. At cold start,
+                // let Home finish loading before pulling the 31 MB ONNX models.
+                if (on) {
+                    if (isStartup) {
+                        com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 5_000L)
+                    }
+                    request(force = true)
+                }
             }
         }
     }

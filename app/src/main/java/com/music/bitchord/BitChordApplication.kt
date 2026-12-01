@@ -15,10 +15,14 @@ import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import com.music.bitchord.auth.AuthStore
 import com.music.bitchord.data.DebugLog
+import com.music.bitchord.data.StartupTrafficGate
 import com.music.bitchord.data.YouTubeThumbnailFallback
+import java.util.concurrent.TimeUnit
 import com.music.bitchord.data.lyrics.LyricsTranslation
 import androidx.appcompat.app.AppCompatDelegate
 import com.music.bitchord.ui.player.AndroidPlayerHost
@@ -144,13 +148,26 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // it: a play registered under the wrong account is indistinguishable, to
         // the listener, from one that was never registered at all. Fire and
         // forget — every caller works without it, just less precisely.
+        Innertube.onSessionScopeUpdated = { cookieHash, snapshot ->
+            saveCachedSessionScope(cookieHash, snapshot)
+        }
         if (restoredSession != null) {
             // After the cookie, never before: setting the cookie clears any
             // channel the last session was acting as, so restoring the choice
             // first would restore it into the value about to be wiped.
             restoredSession.profiles.firstOrNull { it.profileId == restoredSession.activeProfileId }
                 ?.let { Innertube.selectChannel(it.pageId, it.dataSyncId, it.authUser) }
-            CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
+            val restoredCookie = restoredSession.cookie
+            val cachedScope = restoredCookie?.let { loadCachedSessionScope(Innertube.cookieFingerprint(it)) }
+            if (cachedScope != null) {
+                Innertube.restoreSessionScope(cachedScope)
+                CoroutineScope(Dispatchers.IO).launch {
+                    StartupTrafficGate.awaitHomeReady(maxWaitMs = 5_000L)
+                    Innertube.refreshSessionScopeInBackground()
+                }
+            } else {
+                CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
+            }
         }
         AppSettings.init(this, authStore)
         com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.init(this)
@@ -266,17 +283,65 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     private val coilHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(com.music.bitchord.data.Http.client.dns)
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            })
+            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .addInterceptor { chain ->
                 chain.proceed(
                     chain.request().newBuilder()
                         .header(
                             "User-Agent",
-                            "BitChord/${BuildConfig.VERSION_NAME} (Android; +https://github.com/kushagrasinghx/BitChord)",
+                            "BitChord/${BuildConfig.VERSION_NAME} (Android; +https://github.com/rinrin-tkg3/bitchord-carplay)",
                         )
                         .build(),
                 )
             }
             .build()
+    }
+
+    private fun saveCachedSessionScope(cookieHash: String, snapshot: Innertube.SessionScopeSnapshot) {
+        val prefs = getSharedPreferences(SESSION_SCOPE_PREFS, MODE_PRIVATE)
+        val sts = snapshot.signatureTimestamp
+        val prem = snapshot.isPremium
+        prefs.edit()
+            .putString(KEY_SCOPE_COOKIE_HASH, cookieHash)
+            .putLong(KEY_SCOPE_SAVED_AT, System.currentTimeMillis())
+            .putString(KEY_SCOPE_DATA_SYNC_ID, snapshot.dataSyncId)
+            .putString(KEY_SCOPE_PAGE_ID, snapshot.pageId)
+            .putString(KEY_SCOPE_AUTH_USER, snapshot.authUser)
+            .putString(KEY_SCOPE_CLIENT_VERSION, snapshot.clientVersion)
+            .putString(KEY_SCOPE_VISITOR_DATA, snapshot.visitorData)
+            .apply {
+                if (sts != null) putInt(KEY_SCOPE_STS, sts)
+                else remove(KEY_SCOPE_STS)
+                if (prem != null) putInt(KEY_SCOPE_PREMIUM, if (prem) 1 else 0)
+                else remove(KEY_SCOPE_PREMIUM)
+            }
+            .apply()
+    }
+
+    private fun loadCachedSessionScope(cookieHash: String): Innertube.SessionScopeSnapshot? {
+        val prefs = getSharedPreferences(SESSION_SCOPE_PREFS, MODE_PRIVATE)
+        if (prefs.getString(KEY_SCOPE_COOKIE_HASH, null) != cookieHash) return null
+        val savedAt = prefs.getLong(KEY_SCOPE_SAVED_AT, 0L)
+        if (System.currentTimeMillis() - savedAt > SESSION_SCOPE_TTL_MS) return null
+        val sts = if (prefs.contains(KEY_SCOPE_STS)) prefs.getInt(KEY_SCOPE_STS, 0) else null
+        val prem = when (prefs.getInt(KEY_SCOPE_PREMIUM, -1)) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+        return Innertube.SessionScopeSnapshot(
+            dataSyncId = prefs.getString(KEY_SCOPE_DATA_SYNC_ID, null),
+            pageId = prefs.getString(KEY_SCOPE_PAGE_ID, null),
+            authUser = prefs.getString(KEY_SCOPE_AUTH_USER, null) ?: "0",
+            clientVersion = prefs.getString(KEY_SCOPE_CLIENT_VERSION, null),
+            visitorData = prefs.getString(KEY_SCOPE_VISITOR_DATA, null),
+            signatureTimestamp = sts,
+            isPremium = prem,
+        )
     }
 
     /**
@@ -362,6 +427,18 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     }
 
     companion object {
+        private const val SESSION_SCOPE_PREFS = "bitchord_session_scope"
+        private const val SESSION_SCOPE_TTL_MS = 24L * 60 * 60 * 1000
+        private const val KEY_SCOPE_COOKIE_HASH = "cookie_hash"
+        private const val KEY_SCOPE_SAVED_AT = "saved_at"
+        private const val KEY_SCOPE_DATA_SYNC_ID = "data_sync_id"
+        private const val KEY_SCOPE_PAGE_ID = "page_id"
+        private const val KEY_SCOPE_AUTH_USER = "auth_user"
+        private const val KEY_SCOPE_CLIENT_VERSION = "client_version"
+        private const val KEY_SCOPE_VISITOR_DATA = "visitor_data"
+        private const val KEY_SCOPE_STS = "sts"
+        private const val KEY_SCOPE_PREMIUM = "premium"
+
         lateinit var instance: BitChordApplication
             private set
         lateinit var authStore: AuthStore

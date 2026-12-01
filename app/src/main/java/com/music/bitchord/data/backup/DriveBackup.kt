@@ -179,6 +179,7 @@ object DriveBackup {
                 if (System.currentTimeMillis() - prefs.getLong(KEY_LAST_PULL, 0L) < CATCH_UP_MILLIS) return
                 val request = OneTimeWorkRequestBuilder<DriveBackupWorker>()
                     .setConstraints(constraints(s.overCellular))
+                    .setInitialDelay(20, TimeUnit.SECONDS)
                     .setInputData(workDataOf(KEY_PUSH to false))
                     .build()
                 WorkManager.getInstance(app).enqueueUniqueWork(CATCH_UP_WORK, ExistingWorkPolicy.KEEP, request)

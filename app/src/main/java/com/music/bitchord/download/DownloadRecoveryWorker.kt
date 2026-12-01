@@ -31,6 +31,10 @@ class DownloadRecoveryWorker(
 
     override suspend fun doWork(): Result {
         if (!Downloads.hasPersistedJobs()) return Result.success()
+        // Let the Home feed load first on Wi-Fi before 4 parallel download workers
+        // saturate the shared transport and connection pool.
+        com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 5_000L)
+        if (!Downloads.hasPersistedJobs()) return Result.success()
         // This process is already draining (or just asked to): nothing to
         // recover, and no second foreground notification for an ordinary tap.
         if (Downloads.serviceDrainingHere()) return Result.success()

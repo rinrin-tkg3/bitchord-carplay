@@ -2025,7 +2025,12 @@ class PlaybackService : MediaLibraryService() {
                     wasInParty = inParty
                 }
         }
-        loadAutoplayForCurrentTrack()
+        scope.launch {
+            if (!exoPlayer.isPlaying) {
+                com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
+            }
+            loadAutoplayForCurrentTrack()
+        }
 
         // Only the analytics listener reports the format the audio renderer was
         // configured with. Treated as a trigger rather than a source: the
@@ -7051,7 +7056,14 @@ class PlaybackService : MediaLibraryService() {
         boundedEditState = BoundedQueueEdits.invalidateContext(boundedEditState)
         persistedQueueStart = 0
         exoPlayer.setMediaItems(items, projected.currentIndex, projected.positionMs)
-        startBoundedContinuationLoading(contextToken)
+        scope.launch {
+            if (!exoPlayer.isPlaying) {
+                com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
+            }
+            if (boundedContextToken == contextToken) {
+                startBoundedContinuationLoading(contextToken)
+            }
+        }
         return true
     }
 

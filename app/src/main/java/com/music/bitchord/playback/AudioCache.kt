@@ -1483,6 +1483,7 @@ object AudioCache {
                 val cacheBytes = !alreadySaved && !isMetered && (!substitutable || warmed != null) && !pinnedToYouTube
                 if (cacheBytes) {
                     launch(TrackLog.about(next)) {
+                        com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
                         delay(PREFETCH_DELAY_MS)
                         fetch(next, 0, PRELOAD_BYTES)
                         fetchWhole(next)
@@ -1490,6 +1491,7 @@ object AudioCache {
                 }
                 if (!isMetered) {
                     launch {
+                        com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
                         delay(PREFETCH_DELAY_MS)
                         for (id in videoIds.take(QUEUE_LOOKAHEAD + 1).let { if (cacheBytes) it.drop(1) else it }) {
                             // A track already pinned to another source has no use
@@ -1563,6 +1565,7 @@ object AudioCache {
                 }
             }
             if (AppSettings.meteredConnection.value != true) {
+                com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
                 fetch(id, 0, PRELOAD_BYTES)
             }
         }

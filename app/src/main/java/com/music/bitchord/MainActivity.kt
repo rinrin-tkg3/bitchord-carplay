@@ -922,10 +922,16 @@ private fun BitChordApp(
      * them made the top bar look like it had caught something the app hadn't.
      */
     val updateNotice = updateAvailable
+    val updateDialogRequest by AppUpdateChecker.showDialogRequest.collectAsStateWithLifecycle()
 
     LaunchedEffect(updateNotice) {
         if (updateNotice != null && !updateDialogShown) {
             updateDialogShown = true
+            showUpdateDialog = true
+        }
+    }
+    LaunchedEffect(updateDialogRequest) {
+        if (updateDialogRequest > 0 && updateNotice != null) {
             showUpdateDialog = true
         }
     }
@@ -1252,6 +1258,9 @@ private fun BitChordApp(
         player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources,
         lyricsSourceOrder, prioritizeSyllableSync,
     ) {
+        if (!player.isPlaying && !showNowPlaying) {
+            com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 4_000L)
+        }
         player.song?.let {
             viewModel.loadLyrics(
                 it.videoId,

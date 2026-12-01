@@ -147,10 +147,12 @@ object PlaylistSync {
         }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                if (enabled && catchUpDue(app)) checkNow(app)
+                if (enabled && catchUpDue(app)) checkNow(app, initialDelaySeconds = STARTUP_CATCH_UP_DELAY_SECONDS)
             }
         })
     }
+
+    private const val STARTUP_CATCH_UP_DELAY_SECONDS = 15L
 
     /**
      * Queues a check to run as soon as its conditions allow.
@@ -158,11 +160,14 @@ object PlaylistSync {
      * @param approved also fetches the batches over [ASK_ABOVE], and replaces a
      *   check still waiting so that the answer is not lost to one that won't.
      */
-    fun checkNow(context: Context, approved: Boolean = false) {
-        val request = OneTimeWorkRequestBuilder<PlaylistSyncWorker>()
+    fun checkNow(context: Context, approved: Boolean = false, initialDelaySeconds: Long = 0L) {
+        val builder = OneTimeWorkRequestBuilder<PlaylistSyncWorker>()
             .setConstraints(constraints(AppSettings.wifiOnlyDownloads.value))
             .setInputData(workDataOf(KEY_APPROVED to approved))
-            .build()
+        if (initialDelaySeconds > 0L && !approved) {
+            builder.setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
+        }
+        val request = builder.build()
         val policy = if (approved) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
         WorkManager.getInstance(context).enqueueUniqueWork(ONE_OFF_WORK, policy, request)
     }
@@ -230,6 +235,9 @@ object PlaylistSync {
         // repeat that check.
         if (approved || likedOnly) running.lock() else if (!running.tryLock()) return
         try {
+            if (!approved) {
+                com.music.bitchord.data.StartupTrafficGate.awaitHomeReady(maxWaitMs = 5_000L)
+            }
             if (!storageWritable(context)) return
             if (AppSettings.wifiOnlyDownloads.value && !AutoDownloadManager.checkWifiGuard(context).allowed) return
             var whole = true

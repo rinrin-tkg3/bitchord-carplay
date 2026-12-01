@@ -246,6 +246,56 @@ object Innertube {
         val clientVersion: String?,
     )
 
+    /**
+     * Persistable snapshot of the last resolved [SessionScope] so cold launches
+     * can issue `FEmusic_home` immediately without blocking behind a ~1.5 MB
+     * `music.youtube.com` HTML shell download on every startup.
+     */
+    data class SessionScopeSnapshot(
+        val dataSyncId: String?,
+        val pageId: String?,
+        val authUser: String,
+        val clientVersion: String?,
+        val visitorData: String?,
+        val signatureTimestamp: Int?,
+        val isPremium: Boolean?,
+    )
+
+    /** Optional persistence hook invoked whenever a fresh shell scope is resolved. */
+    @Volatile
+    var onSessionScopeUpdated: ((cookieHash: String, snapshot: SessionScopeSnapshot) -> Unit)? = null
+
+    fun cookieFingerprint(rawCookie: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(rawCookie.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Seeds the in-memory scope from a persisted snapshot belonging to the active
+     * [cookie]. [ensureSessionScope] then returns immediately on startup while
+     * [refreshSessionScopeInBackground] updates the values after Home loads.
+     */
+    fun restoreSessionScope(snapshot: SessionScopeSnapshot) {
+        if (cookie == null) return
+        scope = SessionScope(
+            dataSyncId = snapshot.dataSyncId?.takeIf { it.isNotBlank() },
+            pageId = snapshot.pageId?.takeIf { it.isNotBlank() },
+            authUser = snapshot.authUser.takeIf { it.isNotBlank() } ?: "0",
+            clientVersion = snapshot.clientVersion?.takeIf { it.isNotBlank() },
+        )
+        snapshot.visitorData?.takeIf { it.isNotBlank() }?.let {
+            visitorData = it
+            visitorDataIsSessionBound = true
+        }
+        snapshot.signatureTimestamp?.let { shellSignatureTimestamp = it }
+        snapshot.isPremium?.let { detectedPremium = it }
+        Log.d(
+            TAG,
+            "restored cached session scope: authUser=${snapshot.authUser} " +
+                "pageId=${snapshot.pageId ?: "none"} cver=${snapshot.clientVersion ?: WEB_REMIX_VERSION}",
+        )
+    }
+
     @Volatile
     private var scope: SessionScope? = null
 
@@ -427,6 +477,7 @@ object Innertube {
                             Log.w(TAG, "server shell identity differs from selected profile; retaining override")
                         }
                     }
+                    notifyScopeUpdated(session, fresh)
                     Log.d(
                         TAG,
                         "session scope: authUser=${fresh.authUser} " +
@@ -435,6 +486,38 @@ object Innertube {
                             "cver=${fresh.clientVersion ?: WEB_REMIX_VERSION}",
                     )
                 }
+        }
+    }
+
+    /**
+     * Quietly refreshes the shell scope after Home has already loaded, without
+     * clearing the warm cached scope or blocking concurrent Innertube requests.
+     */
+    suspend fun refreshSessionScopeInBackground() {
+        val session = cookie ?: return
+        val fresh = runCatching { fetchSessionScope(session) }
+            .onFailure { Log.d(TAG, "background session scope refresh skipped: ${it.message}") }
+            .getOrNull() ?: return
+        if (cookie != session) return
+        scope = fresh
+        notifyScopeUpdated(session, fresh)
+    }
+
+    private fun notifyScopeUpdated(session: String, fresh: SessionScope) {
+        val listener = onSessionScopeUpdated ?: return
+        runCatching {
+            listener(
+                cookieFingerprint(session),
+                SessionScopeSnapshot(
+                    dataSyncId = fresh.dataSyncId,
+                    pageId = fresh.pageId,
+                    authUser = fresh.authUser,
+                    clientVersion = fresh.clientVersion,
+                    visitorData = visitorData,
+                    signatureTimestamp = shellSignatureTimestamp,
+                    isPremium = detectedPremium,
+                ),
+            )
         }
     }
 

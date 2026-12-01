@@ -2,9 +2,13 @@ package com.music.bitchord
 
 import com.music.bitchord.data.AppUpdateChecker
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdateAssetSelectionTest {
@@ -48,5 +52,95 @@ class UpdateAssetSelectionTest {
         // A dev build offered the release APK.
         assertEquals(false, AppUpdateChecker.isExpectedPackage("com.music.bitchord", "com.dev.bitchord"))
         assertEquals(false, AppUpdateChecker.isExpectedPackage(null, "com.music.bitchord"))
+    }
+
+    @Test
+    fun `rinrin version tags normalize and skip non-version tags like latest`() {
+        assertEquals("1.10.1-rinrin.2", AppUpdateChecker.normalizeTagVersion("v1.10.1-rinrin.2"))
+        assertEquals("1.10.1-rinrin.2", AppUpdateChecker.normalizeTagVersion("rinrin-v1.10.1-rinrin.2"))
+        assertEquals("1.10.2-rinrin.1", AppUpdateChecker.normalizeTagVersion("android-v1.10.2-rinrin.1"))
+        assertNull(AppUpdateChecker.normalizeTagVersion("latest"))
+    }
+
+    @Test
+    fun `rinrin version comparison orders revisions, upstream bumps, and prereleases accurately`() {
+        assertTrue(AppUpdateChecker.isNewer("1.10.1-rinrin.2", "1.10.1-rinrin.1"))
+        assertTrue(AppUpdateChecker.isNewer("1.10.1-rinrin.10", "1.10.1-rinrin.2"))
+        assertTrue(AppUpdateChecker.isNewer("1.10.2-rinrin.1", "1.10.1-rinrin.9"))
+        assertTrue(AppUpdateChecker.isNewer("1.10.1-rinrin.1", "1.10.1"))
+        assertTrue(AppUpdateChecker.isNewer("1.10.1", "1.10.1-beta2"))
+        assertTrue(AppUpdateChecker.isNewer("1.10.1-rinrin.1", "1.10.1-beta2"))
+        assertTrue(AppUpdateChecker.isNewer("1.10.1-beta3", "1.10.1-beta2"))
+
+        assertFalse(AppUpdateChecker.isNewer("1.10.1-rinrin.1", "1.10.1-rinrin.1"))
+        assertFalse(AppUpdateChecker.isNewer("1.10.1-rinrin.1", "1.10.1-rinrin.2"))
+        assertFalse(AppUpdateChecker.isNewer("1.10.1", "1.10.1-rinrin.1"))
+        assertFalse(AppUpdateChecker.isNewer("1.10.1-beta2", "1.10.1-rinrin.1"))
+    }
+
+    @Test
+    fun `selectLatestRelease ignores iOS latest IPA and draft releases and picks newest rinrin APK`() {
+        val releases = Json.parseToJsonElement(
+            """
+            [
+              {
+                "tag_name": "latest",
+                "draft": false,
+                "html_url": "https://github.com/rinrin-tkg3/bitchord-carplay/releases/tag/latest",
+                "body": "iOS CarPlay IPA",
+                "assets": [
+                  {"name": "BitChordCarPlay.ipa", "browser_download_url": "https://x/ios.ipa", "state": "uploaded", "size": 500}
+                ]
+              },
+              {
+                "tag_name": "v1.10.1-rinrin.3",
+                "draft": true,
+                "html_url": "https://github.com/rinrin-tkg3/bitchord-carplay/releases/tag/v1.10.1-rinrin.3",
+                "body": "Draft build",
+                "assets": [
+                  {"name": "BitChord-rinrin-v1.10.1-rinrin.3.apk", "browser_download_url": "https://x/draft.apk", "state": "uploaded", "size": 200}
+                ]
+              },
+              {
+                "tag_name": "v1.10.1-rinrin.2",
+                "draft": false,
+                "html_url": "https://github.com/rinrin-tkg3/bitchord-carplay/releases/tag/v1.10.1-rinrin.2",
+                "body": "## Changes\n- Faster Wi-Fi startup",
+                "assets": [
+                  {"name": "BitChord-rinrin-v1.10.1-rinrin.2.apk", "browser_download_url": "https://x/rinrin2.apk", "state": "uploaded", "digest": "sha256:${"e".repeat(64)}", "size": 12345}
+                ]
+              },
+              {
+                "tag_name": "v1.10.1-rinrin.1",
+                "draft": false,
+                "html_url": "https://github.com/rinrin-tkg3/bitchord-carplay/releases/tag/v1.10.1-rinrin.1",
+                "body": "Initial rinrin build",
+                "assets": [
+                  {"name": "BitChord-rinrin-v1.10.1-rinrin.1.apk", "browser_download_url": "https://x/rinrin1.apk", "state": "uploaded", "size": 12000}
+                ]
+              }
+            ]
+            """.trimIndent(),
+        ).jsonArray
+
+        val chosen = AppUpdateChecker.selectLatestRelease(
+            releases = releases,
+            currentVersion = "1.10.1-rinrin.1",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+        )
+        assertNotNull(chosen)
+        assertEquals("1.10.1-rinrin.2", chosen?.version)
+        assertEquals("https://x/rinrin2.apk", chosen?.apkUrl)
+        assertEquals("e".repeat(64), chosen?.apkSha256)
+        assertEquals(12345L, chosen?.apkSize)
+
+        val upToDate = AppUpdateChecker.selectLatestRelease(
+            releases = releases,
+            currentVersion = "1.10.1-rinrin.2",
+            supportedAbis = listOf("arm64-v8a"),
+            prefix = "BitChord-",
+        )
+        assertNull(upToDate)
     }
 }
