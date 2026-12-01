@@ -201,9 +201,9 @@ class DownloadStoreTest {
             AppSettings.meteredConnection.value = false
             assertTrue(AppSettings.downloadsAllowedNow)
 
-            // Offline: not this setting's business.
+            // Unknown/offline network fails closed while wifi-only is enabled to prevent cellular leaks.
             AppSettings.meteredConnection.value = null
-            assertTrue(AppSettings.downloadsAllowedNow)
+            assertFalse(AppSettings.downloadsAllowedNow)
 
             // Off, and mobile data is fair game again.
             AppSettings.wifiOnlyDownloads.value = false

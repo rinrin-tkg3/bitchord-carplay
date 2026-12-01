@@ -22,9 +22,9 @@ internal const val LYRICS_AGENT = "BitChord (https://github.com/bitchord)"
 val lyricsJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
 private val client by lazy {
-    // Derived from the shared client, so the connection pool and DNS stay
-    // common — only the deadline differs.
-    Http.client.newBuilder()
+    // Derived from the credential-free transport client, so the connection pool and
+    // IPv4-preferred DNS stay common without ever forwarding WebDAV credentials.
+    Http.transportClient.newBuilder()
         .callTimeout(LYRICS_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .connectTimeout(3, TimeUnit.SECONDS)
         .build()
