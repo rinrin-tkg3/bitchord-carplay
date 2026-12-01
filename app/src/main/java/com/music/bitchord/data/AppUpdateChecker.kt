@@ -227,7 +227,9 @@ object AppUpdateChecker {
             ?.mapNotNull { asset ->
                 val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                 val url = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val ours = name.startsWith(prefix, ignoreCase = true) &&
+                val prefixBase = prefix.trimEnd('-')
+                val ours = (name.startsWith(prefix, ignoreCase = true) ||
+                    (prefixBase.isNotEmpty() && name.equals("$prefixBase.apk", ignoreCase = true))) &&
                     name.endsWith(".apk", ignoreCase = true) &&
                     asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
                 if (!ours) return@mapNotNull null
@@ -244,7 +246,9 @@ object AppUpdateChecker {
                 ?.let { return it }
         }
         return apks.firstOrNull { asset ->
-            asset.name.substringBeforeLast('.').drop(prefix.length).none { it == '_' }
+            val stem = asset.name.substringBeforeLast('.')
+            val tail = if (stem.startsWith(prefix, ignoreCase = true)) stem.drop(prefix.length) else stem
+            tail.none { it == '_' }
         }
     }
 
@@ -363,16 +367,17 @@ object AppUpdateChecker {
             return
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        context.startActivity(
-            Intent(Intent.ACTION_INSTALL_PACKAGE)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-                .putExtra(Intent.EXTRA_RETURN_RESULT, true)
-                .addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_ACTIVITY_NEW_TASK,
-                ),
-        )
+        val installIntent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_ACTIVITY_NEW_TASK,
+            )
+        runCatching {
+            context.startActivity(installIntent)
+        }.onFailure { err ->
+            _download.value = DownloadState.Failed(err.message ?: "Could not launch package installer")
+        }
     }
 
     /** Whether a downloaded APK's package is the one installed; an unreadable archive is not. */

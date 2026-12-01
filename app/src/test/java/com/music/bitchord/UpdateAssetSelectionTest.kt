@@ -143,4 +143,19 @@ class UpdateAssetSelectionTest {
         )
         assertNull(upToDate)
     }
+
+    @Test
+    fun `plain BitChord apk asset is accepted as universal fallback while BitChordTV is ignored`() {
+        val plainRelease = Json.parseToJsonElement(
+            """
+            {"assets":[
+              {"name":"BitChordTV.apk","browser_download_url":"https://x/tv","state":"uploaded","size":90},
+              {"name":"BitChord.apk","browser_download_url":"https://x/plain","state":"uploaded","size":120}
+            ]}
+            """.trimIndent(),
+        ).jsonObject
+        val asset = AppUpdateChecker.selectUpdateApk(plainRelease, listOf("arm64-v8a"), "BitChord-")
+        assertEquals("BitChord.apk", asset?.name)
+        assertEquals("https://x/plain", asset?.url)
+    }
 }

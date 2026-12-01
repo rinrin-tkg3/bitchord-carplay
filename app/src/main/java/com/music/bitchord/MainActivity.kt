@@ -922,16 +922,10 @@ private fun BitChordApp(
      * them made the top bar look like it had caught something the app hadn't.
      */
     val updateNotice = updateAvailable
-    val updateDialogRequest by AppUpdateChecker.showDialogRequest.collectAsStateWithLifecycle()
 
     LaunchedEffect(updateNotice) {
         if (updateNotice != null && !updateDialogShown) {
             updateDialogShown = true
-            showUpdateDialog = true
-        }
-    }
-    LaunchedEffect(updateDialogRequest) {
-        if (updateDialogRequest > 0 && updateNotice != null) {
             showUpdateDialog = true
         }
     }
@@ -5981,39 +5975,14 @@ private fun BitChordApp(
         }
 
         // ---- Update available (once per launch; held until the welcome is done) ----
-        if (showUpdateDialog && onboardingComplete) {
-            updateNotice?.let { update ->
-                UpdateAvailableDialog(
-                    version = update.version,
-                    notes = update.notes,
-                    hazeState = hazeState,
-                    // A download in progress keeps running behind the closed
-                    // sheet — only the sheet itself goes away. The top bar's
-                    // update icon reopens it onto whatever state it reached.
-                    onDismiss = { showUpdateDialog = false },
-                    onDownload = {
-                        if (update.apkUrl != null) {
-                            scope.launch { AppUpdateChecker.downloadApk(context) }
-                        } else {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.releaseUrl)))
-                            showUpdateDialog = false
-                        }
-                    },
-                    onCancelDownload = {
-                        AppUpdateChecker.cancelDownload()
-                    },
-                    onInstall = {
-                        val ready = AppUpdateChecker.download.value as? AppUpdateChecker.DownloadState.Ready
-                        ready?.let { AppUpdateChecker.installApk(context, it.file) }
-                    },
-                    onOpenReleasePage = {
-                        AppUpdateChecker.resetDownload()
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.releaseUrl)))
-                        showUpdateDialog = false
-                    },
-                )
-            }
-        }
+        AppUpdateOverlay(
+            showDialog = showUpdateDialog,
+            onboardingComplete = onboardingComplete,
+            updateNotice = updateNotice,
+            hazeState = hazeState,
+            onRequestShow = { showUpdateDialog = true },
+            onDismiss = { showUpdateDialog = false },
+        )
 
         if (showLyricsSources) {
             BackHandler { showLyricsSources = false }
@@ -6893,3 +6862,52 @@ private suspend fun LazyListState.scrollToTopEased() {
 
 /** Safely converts a nullable Float to non-null, defaulting to 0f for null. */
 private fun Float?.orZero(): Float = this ?: 0f
+
+@Composable
+private fun AppUpdateOverlay(
+    showDialog: Boolean,
+    onboardingComplete: Boolean,
+    updateNotice: AppUpdateChecker.UpdateInfo?,
+    hazeState: HazeState,
+    onRequestShow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val updateDialogRequest by AppUpdateChecker.showDialogRequest.collectAsStateWithLifecycle()
+
+    LaunchedEffect(updateDialogRequest, updateNotice) {
+        if (updateDialogRequest > 0 && updateNotice != null) {
+            onRequestShow()
+        }
+    }
+
+    if (showDialog && onboardingComplete) {
+        updateNotice?.let { update ->
+            UpdateAvailableDialog(
+                version = update.version,
+                notes = update.notes,
+                hazeState = hazeState,
+                onDismiss = onDismiss,
+                onDownload = {
+                    if (update.apkUrl != null) {
+                        scope.launch { AppUpdateChecker.downloadApk(context) }
+                    } else {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.releaseUrl)))
+                        onDismiss()
+                    }
+                },
+                onCancelDownload = { AppUpdateChecker.cancelDownload() },
+                onInstall = {
+                    val ready = AppUpdateChecker.download.value as? AppUpdateChecker.DownloadState.Ready
+                    ready?.let { AppUpdateChecker.installApk(context, it.file) }
+                },
+                onOpenReleasePage = {
+                    AppUpdateChecker.resetDownload()
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.releaseUrl)))
+                    onDismiss()
+                },
+            )
+        }
+    }
+}
