@@ -5980,7 +5980,6 @@ private fun BitChordApp(
             onboardingComplete = onboardingComplete,
             updateNotice = updateNotice,
             hazeState = hazeState,
-            onRequestShow = { showUpdateDialog = true },
             onDismiss = { showUpdateDialog = false },
         )
 
@@ -6869,18 +6868,10 @@ private fun AppUpdateOverlay(
     onboardingComplete: Boolean,
     updateNotice: AppUpdateChecker.UpdateInfo?,
     hazeState: HazeState,
-    onRequestShow: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val updateDialogRequest by AppUpdateChecker.showDialogRequest.collectAsStateWithLifecycle()
-
-    LaunchedEffect(updateDialogRequest, updateNotice) {
-        if (updateDialogRequest > 0 && updateNotice != null) {
-            onRequestShow()
-        }
-    }
 
     if (showDialog && onboardingComplete) {
         updateNotice?.let { update ->

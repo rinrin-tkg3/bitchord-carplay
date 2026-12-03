@@ -680,9 +680,6 @@ fun SettingsScreen(
                         },
                     )
                 }
-                SettingsGroup(header = "rinrin.ver アップデート") {
-                    RinrinUpdateSettingsRow(version = version)
-                }
             }
         }
 
@@ -2168,12 +2165,8 @@ fun SettingsScreen(
                         textDecoration = TextDecoration.Underline,
                     ),
                 )
-                withLink(LinkAnnotation.Url("https://github.com/rinrin-tkg3/bitchord-carplay", linkStyles)) {
-                    append("rinrin.ver GitHub")
-                }
-                append("  ")
                 withLink(LinkAnnotation.Url("https://github.com/kushagrasinghx/BitChord", linkStyles)) {
-                    append("Upstream GitHub")
+                    append("GitHub")
                 }
                 append("  ")
                 withLink(LinkAnnotation.Url("https://github.com/kushagrasinghx", linkStyles)) {
@@ -3524,41 +3517,4 @@ private fun SmartAutoDownloadSheetHost(
             onDismiss = { openState.value = false },
         )
     }
-}
-
-@Composable
-private fun RinrinUpdateSettingsRow(version: String) {
-    val available by com.music.bitchord.data.AppUpdateChecker.available.collectAsStateWithLifecycle()
-    val checkState by com.music.bitchord.data.AppUpdateChecker.checkState.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
-    val subtitle = when (val state = checkState) {
-        is com.music.bitchord.data.AppUpdateChecker.CheckState.Checking ->
-            "GitHub (rinrin.ver) の最新版を確認中…"
-        is com.music.bitchord.data.AppUpdateChecker.CheckState.Available ->
-            "v${state.info.version} が利用可能です — タップして内容を確認"
-        is com.music.bitchord.data.AppUpdateChecker.CheckState.UpToDate ->
-            "最新バージョンです (v$version)"
-        is com.music.bitchord.data.AppUpdateChecker.CheckState.Failed ->
-            "確認に失敗しました (${state.message}) — タップして再試行"
-        is com.music.bitchord.data.AppUpdateChecker.CheckState.Idle ->
-            if (available != null) {
-                "v${available!!.version} が利用可能です — タップして内容を確認"
-            } else {
-                "現在: v$version — タップして GitHub の最新版を確認"
-            }
-    }
-    SettingsRow(
-        icon = SfIcons.Download,
-        title = stringResource(R.string.software_update),
-        subtitle = subtitle,
-        badge = stringResource(R.string.wear_os_update_available).takeIf { available != null },
-        enabled = checkState !is com.music.bitchord.data.AppUpdateChecker.CheckState.Checking,
-        onClick = {
-            if (available != null) {
-                com.music.bitchord.data.AppUpdateChecker.requestShowDialog()
-            } else {
-                scope.launch { com.music.bitchord.data.AppUpdateChecker.check(manual = true) }
-            }
-        },
-    )
 }
