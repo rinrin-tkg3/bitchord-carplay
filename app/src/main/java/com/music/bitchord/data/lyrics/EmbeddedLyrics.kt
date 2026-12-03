@@ -59,6 +59,12 @@ object EmbeddedLyrics {
      */
     private const val MAX_TAG_BYTES = 8 * 1024 * 1024
 
+    /** Embedded lyrics together with the provider name recorded in `[by:…]`, when known. */
+    data class Loaded(
+        val lines: List<LyricLine>,
+        val sourceLabel: String?,
+    )
+
     /**
      * The lyrics inside [uriString], or null when it has none worth showing.
      *
@@ -66,6 +72,13 @@ object EmbeddedLyrics {
      * where it is called from.
      */
     suspend fun forUri(context: Context, uriString: String): List<LyricLine>? =
+        forUriWithSource(context, uriString)?.lines
+
+    /**
+     * The lyrics inside [uriString] together with any `[by:…]` provider tag
+     * written when the download was saved, or null when no lyrics are present.
+     */
+    suspend fun forUriWithSource(context: Context, uriString: String): Loaded? =
         withContext(Dispatchers.IO) {
             val raw = runCatching { read(context, Uri.parse(uriString)) }
                 .onFailure { Log.d(TAG, "no embedded lyrics in $uriString: ${it.message}") }
@@ -73,8 +86,23 @@ object EmbeddedLyrics {
                 ?: return@withContext null
             // The same last pass the network sources get, so a downloaded track
             // and a streamed one draw their backing vocals the same way.
-            linesOf(raw)?.withBackgroundVocals()
+            val lines = linesOf(raw)?.withBackgroundVocals() ?: return@withContext null
+            Loaded(lines = lines, sourceLabel = sourceOf(raw))
         }
+
+    /**
+     * Extracts the provider name stored in a standard LRC `[by:<provider>]`
+     * header line, or null when no non-blank source tag is present.
+     */
+    internal fun sourceOf(raw: String): String? {
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            val match = LRC_BY_TAG.matchEntire(trimmed) ?: continue
+            val value = match.groupValues[1].trim()
+            if (value.isNotEmpty()) return value.take(MAX_SOURCE_LABEL_CHARS)
+        }
+        return null
+    }
 
     /**
      * [raw] as lines: LRC where it is stamped, else the words as plain,
@@ -487,6 +515,8 @@ object EmbeddedLyrics {
     private val FLAC_MAGIC = "fLaC".toByteArray(Charsets.US_ASCII)
     private val ID3_MAGIC = "ID3".toByteArray(Charsets.US_ASCII)
     private val LRC_ID_TAG = Regex("""\[[A-Za-z#]+:[^\]]*]""")
+    private val LRC_BY_TAG = Regex("""\[[Bb][Yy]:([^\]]+)]""")
+    private const val MAX_SOURCE_LABEL_CHARS = 64
     private val MATROSKA_MAGIC = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte())
     private val DATA_ATOM = "data".toByteArray(Charsets.ISO_8859_1)
     private val LYR_ATOM = byteArrayOf(0xA9.toByte()) + "lyr".toByteArray(Charsets.ISO_8859_1)

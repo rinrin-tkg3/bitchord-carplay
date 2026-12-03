@@ -2,6 +2,7 @@ package com.music.bitchord.download
 
 import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.lyrics.LyricsRepository
+import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.lyrics.toEnhancedLrc
 import com.music.bitchord.data.lyrics.toLrc
 import com.music.bitchord.data.model.Song
@@ -53,7 +54,11 @@ internal object LyricsTag {
      * [toEnhancedLrc][com.music.bitchord.data.lyrics.toEnhancedLrc] for why
      * they are two fields rather than one.
      */
-    internal class Embeddable(val plain: String, val enhanced: String?)
+    internal class Embeddable(
+        val plain: String,
+        val enhanced: String?,
+        val source: LyricsSource? = null,
+    )
 
     suspend fun forTrack(track: Song): Embeddable? {
         val sources = if (AppSettings.syncedLyrics.value) {
@@ -116,12 +121,28 @@ internal object LyricsTag {
         val enhanced = found.lines.toEnhancedLrc().takeIf {
             it.isNotBlank() && it.length <= MAX_LRC_CHARS * 2
         }
+        val sourceLabel = found.source.label
+        val taggedPlain = withSourceHeader(lrc, sourceLabel, MAX_LRC_CHARS)
+        val taggedEnhanced = enhanced?.let { withSourceHeader(it, sourceLabel, MAX_LRC_CHARS * 2) }
         Log.d(
             TAG,
-            "embedding ${found.source.label} lyrics for ${track.videoId}" +
-                if (enhanced != null) " (word-synced)" else "",
+            "embedding $sourceLabel lyrics for ${track.videoId}" +
+                if (taggedEnhanced != null) " (word-synced)" else "",
         )
-        return Embeddable(plain = lrc, enhanced = enhanced)
+        return Embeddable(plain = taggedPlain, enhanced = taggedEnhanced, source = found.source)
+    }
+
+    /**
+     * Prepends a standard LRC `[by:<source>]` metadata tag so the provider that
+     * supplied the downloaded lyrics travels inside the file itself and can be
+     * read back offline (and even after exporting to Music/).
+     */
+    internal fun withSourceHeader(lrc: String, sourceLabel: String, maxChars: Int): String {
+        val cleanLabel = sourceLabel.replace("[", "").replace("]", "").replace("\r", "").replace("\n", "").trim()
+        if (cleanLabel.isEmpty()) return lrc
+        val header = "[by:$cleanLabel]\n"
+        if (lrc.lineSequence().any { it.trim().startsWith("[by:", ignoreCase = true) }) return lrc
+        return if (header.length + lrc.length <= maxChars) header + lrc else lrc
     }
 
     /**

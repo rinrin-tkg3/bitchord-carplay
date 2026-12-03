@@ -891,6 +891,7 @@ object Downloads {
         uri: Uri,
         downloadFormat: String? = null,
         artworkUri: String? = null,
+        lyricsSource: String? = null,
     ) {
         val ids = setOf(asked.videoId, fetched.videoId)
         // MediaStore supplies this for exported downloads, but app-private and
@@ -921,6 +922,8 @@ object Downloads {
             ?: asked.albumName?.takeIf { it.isNotBlank() }
         val isAuto = ids.any { AutoDownloadManager.isQueuedForAutoDownload(it) } ||
             ids.any { id -> DownloadSession.state.value.items.any { it.videoId == id && it.from == "AutoDownload" } }
+        val resolvedLyricsSource = lyricsSource?.takeIf { it.isNotBlank() }
+            ?: ids.firstNotNullOfOrNull { _savedMetadata.value[it]?.lyricsSource }
         val metaAsked = SavedSongMetadata(
             videoId = asked.videoId,
             title = asked.title,
@@ -932,6 +935,7 @@ object Downloads {
             downloadFormat = downloadFormat,
             dateAddedSeconds = dateAddedSeconds,
             isAutoDownloaded = isAuto,
+            lyricsSource = resolvedLyricsSource,
         )
         val metaFetched = SavedSongMetadata(
             videoId = fetched.videoId,
@@ -944,6 +948,7 @@ object Downloads {
             downloadFormat = downloadFormat,
             dateAddedSeconds = dateAddedSeconds,
             isAutoDownloaded = isAuto,
+            lyricsSource = resolvedLyricsSource,
         )
         record(
             saved = { it + ids.associateWith { id -> uri.toString() } },
@@ -953,6 +958,10 @@ object Downloads {
         )
         AutoDownloadManager.onDownloadCompleted(ids, wasAutoDownload = isAuto)
     }
+
+    /** Lyrics provider label recorded when [videoId] was downloaded, if known. */
+    fun savedLyricsSourceFor(videoId: String): String? =
+        _savedMetadata.value[videoId]?.lyricsSource?.takeIf { it.isNotBlank() }
 
     fun markAutoDownloadedMetadata(videoIds: Collection<String>) {
         if (videoIds.isEmpty()) return
@@ -1484,6 +1493,7 @@ object Downloads {
                         _active.update { it + (id to DownloadState.Running(fraction)) }
                         DownloadSession.running(id, fraction)
                     }
+                    val words = lyrics?.await()
                     val savedUri = if (manifest.dash) {
                         OfflineDash.save(
                             context = context,
@@ -1491,7 +1501,7 @@ object Downloads {
                             url = manifest.url,
                             headers = manifest.headers,
                             onProgress = onSegment,
-                            lyrics = lyrics?.await(),
+                            lyrics = words,
                             artwork = artwork?.await(),
                         )
                     } else {
@@ -1501,11 +1511,11 @@ object Downloads {
                             url = manifest.url,
                             headers = manifest.headers,
                             onProgress = onSegment,
-                            lyrics = lyrics?.await(),
+                            lyrics = words,
                             artwork = artwork?.await(),
                         )
                     }
-                    remember(song, track, savedUri, route.downloadFormat)
+                    remember(song, track, savedUri, route.downloadFormat, lyricsSource = words?.source?.label)
                     DownloadSession.done(id)
                     clear(id)
                     Log.d(TAG, "saved offline ${if (manifest.dash) "DASH" else "HLS"} package for $name")
@@ -1558,7 +1568,7 @@ object Downloads {
                             MediaTagger.embed(context, destination.tagUri, track, "m4a", words, cover)
                             val savedUri = destination.commit()
                             pending = null
-                            remember(song, track, savedUri, "256kbps AAC", artworkUri)
+                            remember(song, track, savedUri, "256kbps AAC", artworkUri, lyricsSource = words?.source?.label)
                             DownloadSession.done(id)
                             clear(id)
                             Log.d(TAG, "transcoded WebM -> M4A and saved $m4aName")
@@ -1574,7 +1584,7 @@ object Downloads {
                             MediaTagger.embed(context, destination.tagUri, track, "webm", words, cover)
                             val savedUri = destination.commit()
                             pending = null
-                            remember(song, track, savedUri, route.downloadFormat, artworkUri)
+                            remember(song, track, savedUri, route.downloadFormat, artworkUri, lyricsSource = words?.source?.label)
                             DownloadSession.done(id)
                             clear(id)
                             Log.d(TAG, "saved $name in private storage (MediaStore webm fallback)")
@@ -1616,7 +1626,7 @@ object Downloads {
                 val artworkUri = MediaTagger.persistArtwork(context, track.thumbnailUrl, cover)
                 val savedUri = destination.commit()
                 pending = null
-                remember(song, track, savedUri, route.downloadFormat, artworkUri)
+                remember(song, track, savedUri, route.downloadFormat, artworkUri, lyricsSource = words?.source?.label)
                 if (route.extension == "webm") {
                     kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                         runCatching {
@@ -2226,6 +2236,8 @@ internal data class SavedSongMetadata(
     /** Stable creation time for downloads that MediaStore does not index. */
     val dateAddedSeconds: Long? = null,
     val isAutoDownloaded: Boolean = false,
+    /** Provider label of the lyrics saved with this download (e.g. "PetitLyrics"), if known. */
+    val lyricsSource: String? = null,
 )
 
 /**

@@ -3140,6 +3140,7 @@ internal fun rememberLyricsTranslation(
     haptics: Haptics,
 ): LyricsTranslationUi {
     val reduceTranslationMotion by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val embeddedLyricsSource by PlayerSettings.embeddedLyricsSource.collectAsStateWithLifecycle()
     val configuredLocale = appLanguageTag()
     val preferredTranslation by PlayerSettings.translationLanguage.collectAsStateWithLifecycle()
     // Settings wins where it has been set; blank means follow the app. Only the
@@ -3332,7 +3333,11 @@ internal fun rememberLyricsTranslation(
         lyricsSource != null -> stringResource(Res.string.lyrics_by, lyricsSource.label)
         lyricsUnavailable -> stringResource(Res.string.no_lyrics_found)
         lyrics.isNullOrEmpty() -> loadingText
-        else -> stringResource(Res.string.lyrics_saved_with_download)
+        else -> {
+            val savedText = stringResource(Res.string.lyrics_saved_with_download)
+            val savedSource = embeddedLyricsSource?.takeIf { it.isNotBlank() }
+            if (savedSource != null) "$savedText ($savedSource)" else savedText
+        }
     }
 
     return LyricsTranslationUi(

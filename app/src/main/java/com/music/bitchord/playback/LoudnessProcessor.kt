@@ -1,68 +1,59 @@
 package com.music.bitchord.playback
 
 import com.music.bitchord.playback.audio.AudioBlock
+import com.music.bitchord.playback.audio.LoudnessMeter
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.pow
 
 /**
  * Loudness normalization, applied inside one player's own DSP chain, plus the
  * peak limiter that keeps the result — and a crossfade built on it — from
  * clipping.
  *
- * ## Why per player, not a session effect
+ * ## Known vs. live-measured tracks
  *
- * This used to be a single platform `LoudnessEnhancer` on the audio session
- * both players share. One effect means one gain, so at every crossfade the
- * outgoing track was re-levelled to the *incoming* track's figure the moment
- * the blend began: a quiet-mastered song leaving was suddenly boosted, a loud
- * one suddenly ducked, for the whole length of the overlap. Here each player
- * carries its own track's gain, so the two sides of a blend are each levelled
- * for the song they are actually playing.
- *
- * ## Which track
- *
- * The gain is read lazily through [gainFor] on the audio thread rather than
- * pushed in as a number. A YouTube figure often resolves a few seconds after
- * the track starts (the substitute lookup wins the race), and a pushed value
- * needed a retry timer to pick it up; a lazy read picks it up on the next
- * block, glided rather than stepped.
- *
- * [mediaId] is the track this chain is processing. At a gapless boundary the
- * sink calls [onStreamBoundary], which promotes [nextMediaId] at the exact
- * sample the new track begins — the service's own track-change callback
- * fires when the track becomes *audible*, which is an AudioTrack buffer too
- * late for a chain that runs ahead of the speaker.
- *
- * ## The limiter
- *
- * Only engages when a positive normalization gain could push a track past
- * full scale, or while [holdLimiter] says an earlier stage — the equaliser,
- * whose make-up only takes back half of a boost — could have. Instant attack,
- * a smooth release, no lookahead — a peak catcher for the odd over, not a
- * mastering limiter, and never asked to do more than that.
- *
- * It is here rather than in the equaliser because this is the last stage:
- * an EQ boost that normalization then turns down was never an over, and
- * limiting it on the way through would have squashed it for nothing.
- *
- * ## Blend trim
- *
- * [setBlendTrim] is what the crossfade drives, and it is a plain gain, not a
- * lower limiter ceiling. Two tracks faded equal-power sum to more than either
- * alone — up to 1.41 at the midpoint — so a little headroom is taken off both
- * while they overlap. It was first done by limiting each side's peaks to
- * `1 / (inGain + outGain)`, which on modern masters (peaking near 0 dBFS
- * almost continuously) meant limiting both songs by 3 dB for the whole blend:
- * audible pumping and grit, heard as the two songs clashing. A smooth trim of
- * `1 / sqrt(inGain + outGain)` costs at most 1.5 dB at the midpoint, keeps
- * the sum's peaks within 1.19 — rare enough to leave to the mixer — and
- * changes no waveform's shape.
+ * - When [knownGainFor] returns a non-null linear gain (normalization disabled
+ *   -> 1.0, or the track already has a YouTube/persisted/scanned loudness figure),
+ *   that exact constant gain is applied from sample 0 with zero metering overhead.
+ * - When [knownGainFor] returns `null` and [liveMeasureEnabled] is true (e.g.,
+ *   a downloaded/cached/local/addon/NewPipe track with no stored figure yet),
+ *   an allocation-free ITU-R BS.1770-4 [LoudnessMeter] measures the pre-gain
+ *   decoded PCM in real time, begins gliding toward -14 LUFS within ~0.7 s,
+ *   refines gently so volume drift is never audible, and reports the measured
+ *   loudness via [onLiveLoudnessUpdated] so [LoudnessStore] persists it for
+ *   future plays.
+ * - When [knownGainFor] is null (unit tests / standalone usage), falls back to
+ *   [gainFor] with no live metering.
  */
 class LoudnessProcessor {
 
     /** Linear gain for a media id: 1 when unknown or normalization is off. Must be thread-safe. */
     @Volatile
     var gainFor: (String) -> Float = { 1f }
+
+    /**
+     * Optional nullable lookup distinguishing "known gain (including 1.0 when disabled)"
+     * from "normalization enabled, track loudness unknown yet -> run live meter".
+     */
+    @Volatile
+    var knownGainFor: ((String) -> Float?)? = null
+
+    /**
+     * Enables real-time BS.1770-4 metering on the audio thread when [knownGainFor]
+     * returns null. Kept false by default so standalone processors stay bit-exact
+     * unless explicitly enabled by [PlaybackService].
+     */
+    @Volatile
+    var liveMeasureEnabled: Boolean = false
+
+    /**
+     * Invoked at most once per meter refresh (~1 s after opening) when live
+     * metering produces or refines a `loudnessDb` (relative to -14 LUFS).
+     * Must be non-blocking and thread-safe.
+     */
+    @Volatile
+    var onLiveLoudnessUpdated: ((mediaId: String, loudnessDb: Double, trusted: Boolean) -> Unit)? = null
 
     /** The track this chain is currently processing. */
     @Volatile
@@ -82,17 +73,35 @@ class LoudnessProcessor {
      */
     var holdLimiter = false
 
+    private val meter = LoudnessMeter()
+    private var measuredMediaId: String? = null
+    private var liveTargetGain = 1f
+    private var liveTrackFrames = 0L
+    private var liveLastPublishedBlocks = 0
+
+    @Volatile
+    private var lastLiveMediaId: String? = null
+
+    @Volatile
+    private var lastLiveLoudnessDb: Double? = null
+
     private var sampleRate = 0
     private var channelCount = 0
     private var currentGain = 1f
     private var currentTrim = 1f
     private var reduction = 1f
     private var glideCoef = 1f
+    private var refineGlideCoef = 1f
     private var releaseCoef = 1f
+    private var openingFrames = 0L
 
     /** Set by anything that breaks continuity, so the next block jumps rather than glides. */
     @Volatile
     private var snap = true
+
+    /** Latest live-measured `loudnessDb` (relative to -14 LUFS) for [id], if any. */
+    fun liveLoudnessDbFor(id: String): Double? =
+        if (lastLiveMediaId == id) lastLiveLoudnessDb else null
 
     /** Points this chain at a track, and the one after it. Called from the app thread. */
     fun track(mediaId: String?, nextMediaId: String?) {
@@ -117,12 +126,18 @@ class LoudnessProcessor {
         this.sampleRate = sampleRate
         this.channelCount = channelCount
         glideCoef = coefficient(GLIDE_SECONDS, sampleRate)
+        refineGlideCoef = coefficient(REFINE_GLIDE_SECONDS, sampleRate)
         releaseCoef = coefficient(RELEASE_SECONDS, sampleRate)
+        openingFrames = (OPENING_SECONDS * sampleRate).toLong()
+        if (sampleRate > 0 && channelCount > 0) {
+            meter.configure(sampleRate, channelCount)
+        }
         snap = true
     }
 
     fun flush() {
         reduction = 1f
+        meter.flushTransient()
         snap = true
     }
 
@@ -130,7 +145,18 @@ class LoudnessProcessor {
         sampleRate = 0
         channelCount = 0
         reduction = 1f
+        resetLiveMeter(null)
         snap = true
+    }
+
+    private fun resetLiveMeter(newMediaId: String?) {
+        measuredMediaId = newMediaId
+        meter.reset()
+        liveTargetGain = 1f
+        liveTrackFrames = 0L
+        liveLastPublishedBlocks = 0
+        lastLiveMediaId = newMediaId
+        lastLiveLoudnessDb = null
     }
 
     fun process(block: AudioBlock) {
@@ -138,7 +164,43 @@ class LoudnessProcessor {
         val channels = channelCount
         if (frames == 0 || channels < 1 || sampleRate <= 0) return
 
-        val targetGain = targetGain()
+        val id = mediaId
+        if (id != measuredMediaId) {
+            resetLiveMeter(id)
+        }
+
+        val knownProvider = knownGainFor
+        var useSlowRefine = false
+        val targetGain: Float = if (knownProvider != null) {
+            val known = id?.let { runCatching { knownProvider(it) }.getOrNull() }
+            if (known != null) {
+                known
+            } else if (liveMeasureEnabled && id != null) {
+                meter.process(block.samples, frames)
+                liveTrackFrames += frames
+                val lufs = meter.integratedLufs
+                if (lufs != null) {
+                    val loudnessDb = LoudnessStore.lufsToLoudnessDb(lufs)
+                    val ceilingDb = if (meter.trusted) MAX_LIVE_GAIN_DB else PROVISIONAL_MAX_GAIN_DB
+                    val gainDb = (-loudnessDb).coerceIn(MIN_LIVE_GAIN_DB, ceilingDb)
+                    liveTargetGain = 10.0.pow(gainDb / 20.0).toFloat()
+                    lastLiveMediaId = id
+                    lastLiveLoudnessDb = loudnessDb
+                    val blocks = meter.measuredBlocks
+                    if (blocks != liveLastPublishedBlocks) {
+                        liveLastPublishedBlocks = blocks
+                        runCatching { onLiveLoudnessUpdated?.invoke(id, loudnessDb, meter.trusted) }
+                    }
+                }
+                useSlowRefine = liveTrackFrames > openingFrames
+                liveTargetGain
+            } else {
+                1f
+            }
+        } else {
+            targetGain()
+        }
+
         val targetTrim = trimTarget
         if (snap) {
             currentGain = targetGain
@@ -148,12 +210,6 @@ class LoudnessProcessor {
         // Parked: nothing to scale and nothing that could clip. Returning before
         // touching a sample keeps the chain bit-exact while normalization is off
         // or the track happens to need no correction.
-        //
-        // The limiter only has to have *mostly* let go, not all the way: a
-        // master that itself peaks a hair past the ceiling would otherwise hold
-        // it a fraction under unity for the rest of the track, and the chain
-        // would never be bit-exact again after the EQ or normalization was
-        // switched off.
         if (!holdLimiter && targetGain == 1f && targetTrim >= 1f &&
             abs(currentGain - 1f) < SETTLED && currentTrim >= 1f - SETTLED && reduction >= PARK_REDUCTION
         ) {
@@ -167,9 +223,10 @@ class LoudnessProcessor {
         var gain = currentGain
         var trim = currentTrim
         var gr = reduction
+        val activeGlide = if (useSlowRefine) refineGlideCoef else glideCoef
         var index = 0
         for (frame in 0 until frames) {
-            gain += (targetGain - gain) * glideCoef
+            gain += (targetGain - gain) * activeGlide
             trim += (targetTrim - trim) * glideCoef
             val scale = gain * trim
             var peak = 0f
@@ -206,6 +263,12 @@ class LoudnessProcessor {
         /** Time constant for gain and trim changes: long enough not to zipper. */
         private const val GLIDE_SECONDS = 0.04
 
+        /** Gentle creep for mid-track live loudness refinements so changes go unnoticed. */
+        private const val REFINE_GLIDE_SECONDS = 1.5
+
+        /** Opening window where the first live loudness estimate glides in swiftly. */
+        private const val OPENING_SECONDS = 1.8
+
         /** How quickly the limiter lets go after a peak. */
         private const val RELEASE_SECONDS = 0.08
 
@@ -213,5 +276,10 @@ class LoudnessProcessor {
 
         /** Little enough reduction left (about 0.25 dB) to drop it outright when parking. */
         private const val PARK_REDUCTION = 0.97f
+
+        /** Live meter gain bounds (dB), matching PlaybackService's normalization range. */
+        private const val MIN_LIVE_GAIN_DB = -15.0
+        private const val MAX_LIVE_GAIN_DB = 9.0
+        private const val PROVISIONAL_MAX_GAIN_DB = 4.0
     }
 }

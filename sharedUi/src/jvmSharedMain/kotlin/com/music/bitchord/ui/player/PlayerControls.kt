@@ -374,13 +374,14 @@ internal fun PlaybackQualityLabel(
         ?: chosenQuality
     val racingLossless by NerdStats.racingLossless.collectAsStateWithLifecycle()
     val isAutoDownloaded = song.videoId in AppUi.host.autoDownloadedIds() || AppUi.host.isAutoDownloaded(song.videoId)
+    val isManuallyDownloaded = !isAutoDownloaded && song.videoId in AppUi.host.downloadedIds()
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier,
     ) {
-        if (isAutoDownloaded) {
+        if (isAutoDownloaded || isManuallyDownloaded) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -389,7 +390,7 @@ internal fun PlaybackQualityLabel(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = "Auto DL",
+                    text = if (isAutoDownloaded) "Auto DL" else "DL",
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
                     color = MaterialTheme.colorScheme.primary,
                 )

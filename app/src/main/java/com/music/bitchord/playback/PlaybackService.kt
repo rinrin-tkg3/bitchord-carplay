@@ -687,9 +687,19 @@ class PlaybackService : MediaLibraryService() {
      * Paired to the players through [activeFilter]'s role rather than tracked
      * as roles of their own: see [activeLoudness].
      */
-    private val loudnessA = LoudnessProcessor().apply { gainFor = ::loudnessGainFor }
-    private val loudnessB = LoudnessProcessor().apply { gainFor = ::loudnessGainFor }
+    private val loudnessStore = LoudnessStore(this)
+    private val loudnessA = LoudnessProcessor().apply {
+        gainFor = ::loudnessGainFor
+        knownGainFor = ::knownLoudnessGainFor
+        onLiveLoudnessUpdated = ::onLiveLoudnessUpdated
+    }
+    private val loudnessB = LoudnessProcessor().apply {
+        gainFor = ::loudnessGainFor
+        knownGainFor = ::knownLoudnessGainFor
+        onLiveLoudnessUpdated = ::onLiveLoudnessUpdated
+    }
     private var loudnessRetryJob: Job? = null
+    private var localLoudnessScanJob: Job? = null
 
     /** The platform audio session currently advertised to system audio tools. */
     private var advertisedAudioEffectSessionId: Int = C.AUDIO_SESSION_ID_UNSET
@@ -1965,6 +1975,23 @@ class PlaybackService : MediaLibraryService() {
         sparePlayer.audioSessionId = exoPlayer.audioSessionId
         audioManager?.registerAudioDeviceCallback(outputDeviceCallback, null)
         applyOutputRoute()
+        syncLoudnessLiveMeasure()
+        StreamResolver.onLoudnessObserved = { id, db ->
+            loudnessStore.record(id, db)
+            scope.launch(Dispatchers.Main) {
+                if (player?.currentMediaItem?.mediaId == id) publishLoudnessFor(id)
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            loudnessStore.preload()
+            withContext(Dispatchers.Main) {
+                val current = player?.currentMediaItem
+                if (current != null) {
+                    publishLoudnessFor(current.mediaId)
+                    scheduleLocalLoudnessScan(current)
+                }
+            }
+        }
 
         AppSettings.audioSessionId.value = exoPlayer.audioSessionId
         applySettings(exoPlayer)
@@ -1996,6 +2023,12 @@ class PlaybackService : MediaLibraryService() {
         // playback starts and when the queue moves on while already playing.
         lastRepeatMode = exoPlayer.repeatMode
         exoPlayer.addListener(playbackListener)
+        if (restored) {
+            // setMediaItems ran before playbackListener was attached, so mirror
+            // rebuildPlayersForOutput and prime loudness for the restored track.
+            setupLoudness(exoPlayer.currentMediaItem?.mediaId)
+            scheduleLocalLoudnessScan(exoPlayer.currentMediaItem)
+        }
         // After the player exists and before the session is built: the
         // session's wrapper reports the user's actions to it.
         partySync = PartySync(scope) { player }.also { it.start() }
@@ -4482,6 +4515,7 @@ class PlaybackService : MediaLibraryService() {
         // is precisely what carries the applied gain across the swap.
         setupLoudness(mediaItem?.mediaId)
         scheduleLoudnessRetry(mediaItem?.mediaId)
+        scheduleLocalLoudnessScan(exoPlayer.currentMediaItem ?: mediaItem)
 
         // Keep a real, bounded history in the player rather than merely hiding
         // old rows in Compose. MediaController mirrors the playlist across the
@@ -8234,7 +8268,9 @@ class PlaybackService : MediaLibraryService() {
         }
         scope.launch {
             AppSettings.loudnessNormalization.collect {
-                setupLoudness(player?.currentMediaItem?.mediaId)
+                val current = player?.currentMediaItem
+                setupLoudness(current?.mediaId)
+                scheduleLocalLoudnessScan(current)
             }
         }
         scope.launch {
@@ -8246,7 +8282,11 @@ class PlaybackService : MediaLibraryService() {
             ) { off, onSpeaker -> off && onSpeaker }
                 .distinctUntilChanged()
                 .drop(1)
-                .collect { setupLoudness(player?.currentMediaItem?.mediaId) }
+                .collect {
+                    val current = player?.currentMediaItem
+                    setupLoudness(current?.mediaId)
+                    scheduleLocalLoudnessScan(current)
+                }
         }
         scope.launch {
             // Explicit <Any, _>: these flows have mixed element types, and
@@ -8323,18 +8363,61 @@ class PlaybackService : MediaLibraryService() {
      * the YouTube stream alongside the substitute lookup rather than only when
      * one fails — see [StreamResolver.loudnessDbFor]'s own doc.
      */
+    private fun isLoudnessActiveForCurrentRoute(): Boolean {
+        if (!AppSettings.loudnessNormalization.value) return false
+        if (AppSettings.loudnessOffOnSpeaker.value &&
+            AudioOutputStatus.current.value.routeKind == AudioRouting.Kind.PHONE
+        ) return false
+        return true
+    }
+
+    private fun syncLoudnessLiveMeasure() {
+        val active = isLoudnessActiveForCurrentRoute()
+        loudnessA.liveMeasureEnabled = active
+        loudnessB.liveMeasureEnabled = active
+    }
+
+    private fun resolvedLoudnessDb(mediaId: String?): Double? {
+        val id = mediaId?.takeIf { it.isNotBlank() } ?: return null
+        return StreamResolver.loudnessDbFor(id) ?: loudnessStore.loudnessDbFor(id)
+    }
+
+    private fun loudnessDbToGainMb(loudnessDb: Double): Int =
+        (-loudnessDb * 100.0).roundToInt().coerceIn(MIN_LOUDNESS_GAIN_MB, MAX_LOUDNESS_GAIN_MB)
+
+    /**
+     * Known linear gain for [mediaId], returning `1f` when normalization is off
+     * or bypassed on speaker, or `null` when normalization is active and no figure
+     * is stored yet (so [LoudnessProcessor] engages its live BS.1770-4 meter).
+     *
+     * Called on the audio thread: reads only StateFlow values and ConcurrentHashMaps.
+     */
+    private fun knownLoudnessGainFor(mediaId: String): Float? {
+        if (!isLoudnessActiveForCurrentRoute()) return 1f
+        val loudnessDb = resolvedLoudnessDb(mediaId) ?: return null
+        return 10.0.pow(loudnessDbToGainMb(loudnessDb) / 2000.0).toFloat()
+    }
+
     private fun loudnessGainFor(mediaId: String): Float = loudnessGainMb(mediaId)
         ?.let { 10.0.pow(it / 2000.0).toFloat() }
         ?: 1f
 
     private fun loudnessGainMb(mediaId: String?): Int? {
-        if (!AppSettings.loudnessNormalization.value) return null
-        if (AppSettings.loudnessOffOnSpeaker.value &&
-            AudioOutputStatus.current.value.routeKind == AudioRouting.Kind.PHONE
-        ) return null
+        if (!isLoudnessActiveForCurrentRoute()) return null
         val id = mediaId?.takeIf { it.isNotBlank() } ?: return null
-        val loudnessDb = StreamResolver.loudnessDbFor(id) ?: return null
-        return (-loudnessDb * 100.0).roundToInt().coerceIn(MIN_LOUDNESS_GAIN_MB, MAX_LOUDNESS_GAIN_MB)
+        val loudnessDb = resolvedLoudnessDb(id) ?: activeLoudness().liveLoudnessDbFor(id) ?: return null
+        return loudnessDbToGainMb(loudnessDb)
+    }
+
+    private fun onLiveLoudnessUpdated(mediaId: String, loudnessDb: Double, trusted: Boolean) {
+        if (trusted) {
+            loudnessStore.record(mediaId, loudnessDb)
+        }
+        scope.launch(Dispatchers.Main) {
+            if (player?.currentMediaItem?.mediaId == mediaId) {
+                publishLoudnessFor(mediaId)
+            }
+        }
     }
 
     /**
@@ -8346,9 +8429,11 @@ class PlaybackService : MediaLibraryService() {
      * is the whole point of the stage being per player.
      */
     private fun setupLoudness(mediaId: String?) {
+        syncLoudnessLiveMeasure()
         val exoPlayer = player ?: return
         activeLoudness().track(mediaId, nextMediaIdOf(exoPlayer))
         publishLoudnessFor(mediaId)
+        scope.launch(Dispatchers.IO) { loudnessStore.flush() }
     }
 
     /** The track [exoPlayer] will move onto gaplessly, if any. */
@@ -8359,12 +8444,61 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun publishLoudnessFor(mediaId: String?) {
-        val gainMb = loudnessGainMb(mediaId)
-        val lufs = mediaId?.takeIf { it.isNotBlank() }?.let(StreamResolver::loudnessDbFor)
-        if (gainMb == null || lufs == null) {
+        if (!isLoudnessActiveForCurrentRoute()) {
+            AudioOutputStatus.publishLoudness(gainDb = null, lufs = null)
+            return
+        }
+        val id = mediaId?.takeIf { it.isNotBlank() }
+        val loudnessDb = resolvedLoudnessDb(id) ?: id?.let { activeLoudness().liveLoudnessDbFor(it) }
+        if (loudnessDb == null) {
             AudioOutputStatus.publishLoudness(gainDb = null, lufs = null)
         } else {
-            AudioOutputStatus.publishLoudness(gainDb = gainMb / 100f, lufs = lufs.toFloat())
+            val gainMb = loudnessDbToGainMb(loudnessDb)
+            val lufs = LoudnessStore.loudnessDbToLufs(loudnessDb).toFloat()
+            AudioOutputStatus.publishLoudness(gainDb = gainMb / 100f, lufs = lufs)
+        }
+    }
+
+    /**
+     * Scans the current (and next queued) local/downloaded track in the background
+     * whenever it lacks a persisted loudness figure, so even already-downloaded
+     * songs converge to true integrated LUFS in ~200 ms and start levelled from
+     * sample 0 on the next track and every replay.
+     */
+    private fun scheduleLocalLoudnessScan(currentItem: MediaItem?) {
+        localLoudnessScanJob?.cancel()
+        if (!isLoudnessActiveForCurrentRoute()) return
+        val exoPlayer = player
+        val nextItem = exoPlayer?.let { p ->
+            val nextIdx = p.nextMediaItemIndex
+            if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until p.mediaItemCount) p.getMediaItemAt(nextIdx) else null
+        }
+        val candidates = listOfNotNull(currentItem, nextItem)
+            .distinctBy { it.mediaId }
+            .filter { it.mediaId.isNotBlank() && resolvedLoudnessDb(it.mediaId) == null }
+        if (candidates.isEmpty()) return
+
+        localLoudnessScanJob = scope.launch(Dispatchers.IO) {
+            var updated = false
+            for (item in candidates) {
+                val id = item.mediaId
+                if (resolvedLoudnessDb(id) != null) continue
+                val itemUri = item.localConfiguration?.uri
+                val localUriStr = when (itemUri?.scheme?.lowercase()) {
+                    "file", "content" -> itemUri.toString()
+                    else -> Downloads.verifiedSavedUri(id)
+                } ?: continue
+                val measuredDb = LocalLoudnessAnalyzer.measureLoudnessDb(this@PlaybackService, localUriStr)
+                    ?: continue
+                loudnessStore.record(id, measuredDb)
+                updated = true
+                withContext(Dispatchers.Main) {
+                    if (player?.currentMediaItem?.mediaId == id) {
+                        publishLoudnessFor(id)
+                    }
+                }
+            }
+            if (updated) loudnessStore.flush()
         }
     }
 
@@ -8380,7 +8514,7 @@ class PlaybackService : MediaLibraryService() {
     private fun scheduleLoudnessRetry(mediaId: String?) {
         loudnessRetryJob?.cancel()
         val id = mediaId?.takeIf { it.isNotBlank() } ?: return
-        if (StreamResolver.loudnessDbFor(id) != null) return
+        if (resolvedLoudnessDb(id) != null) return
         loudnessRetryJob = scope.launch {
             delay(LOUDNESS_RETRY_MS)
             if (player?.currentMediaItem?.mediaId == id) publishLoudnessFor(id)
@@ -8769,7 +8903,10 @@ class PlaybackService : MediaLibraryService() {
         serviceLyrics = null
         cancelPrefetch()
         trackAnalyzer.release()
+        StreamResolver.onLoudnessObserved = null
         loudnessRetryJob?.cancel()
+        localLoudnessScanJob?.cancel()
+        CoroutineScope(Dispatchers.IO).launch { loudnessStore.flush() }
         // The YouTube Music history entry for whatever was playing, closed out
         // on the same terms as the ListenBrainz submit below: a swipe-away never
         // fires STATE_ENDED, and the tracker's own scope outlives this service,
@@ -10741,9 +10878,9 @@ class PlaybackService : MediaLibraryService() {
         /** Floor on the speed the window divides by, so a near-zero speed cannot stretch it to forever. */
         const val MIN_WINDOW_SPEED = 0.25f
 
-        /** Bounds on a track's normalization gain, in millibels: the range the platform LoudnessEnhancer this replaced accepted. */
+        /** Bounds on a track's normalization gain, in millibels (-15 dB to +9 dB; peak limiter prevents clipping). */
         const val MIN_LOUDNESS_GAIN_MB = -1500
-        const val MAX_LOUDNESS_GAIN_MB = 300
+        const val MAX_LOUDNESS_GAIN_MB = 900
 
         /** How long [scheduleLoudnessRetry] waits for a still-resolving figure. */
         const val LOUDNESS_RETRY_MS = 6_000L

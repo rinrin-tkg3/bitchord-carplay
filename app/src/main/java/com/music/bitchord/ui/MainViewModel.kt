@@ -424,6 +424,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
         _lyrics.value = null
         _lyricsSource.value = null
+        AppSettings.embeddedLyricsSource.value = null
         lyricsJob?.cancel()
         if (sources.isEmpty()) {
             // Switched off, or every source unticked. Nothing to look up, and
@@ -444,15 +445,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // on them would cost every such file the synced lyrics it got
             // before the file's own words were read at all.
             var embeddedPlain: List<LyricLine>? = null
+            var embeddedPlainSource: String? = null
             if (localUri != null) {
-                EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
-                    _lyrics.value = embedded
-                    // No source to name: what the file records is the lyrics,
-                    // not which of the eight services they came from months ago.
+                EmbeddedLyrics.forUriWithSource(getApplication(), localUri)?.let { loaded ->
+                    val savedSource = loaded.sourceLabel ?: Downloads.savedLyricsSourceFor(videoId)
+                    _lyrics.value = loaded.lines
                     _lyricsSource.value = null
+                    AppSettings.embeddedLyricsSource.value = savedSource
                     _lyricsChecked.value = true
-                    if (EmbeddedLyrics.isSynced(embedded)) return@launch
-                    embeddedPlain = embedded
+                    if (EmbeddedLyrics.isSynced(loaded.lines)) return@launch
+                    embeddedPlain = loaded.lines
+                    embeddedPlainSource = savedSource
                 }
             }
             if (durationMs <= 0L) {
@@ -477,9 +480,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (selected == null && embeddedPlain != null) {
                 _lyrics.value = embeddedPlain
                 _lyricsSource.value = null
+                AppSettings.embeddedLyricsSource.value = embeddedPlainSource
             } else {
                 _lyrics.value = selected?.lines
                 _lyricsSource.value = selected?.source
+                AppSettings.embeddedLyricsSource.value = null
             }
             _lyricsChecked.value = true
         }
@@ -573,6 +578,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun showLyricsResult(result: LyricsRepository.Result) {
         _lyrics.value = result.lines
         _lyricsSource.value = result.source
+        AppSettings.embeddedLyricsSource.value = null
         _lyricsChecked.value = true
     }
 

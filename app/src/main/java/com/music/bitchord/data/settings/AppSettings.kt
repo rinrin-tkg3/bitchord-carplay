@@ -427,7 +427,7 @@ object AppSettings {
     val loudnessNormalization = MutableStateFlow(true)
 
     /** Skip loudness normalization while the active output is the phone's own speaker. */
-    val loudnessOffOnSpeaker = MutableStateFlow(true)
+    val loudnessOffOnSpeaker = MutableStateFlow(false)
 
     /**
      * Whether a source offering a Dolby Atmos rendition is allowed to serve it.
@@ -793,6 +793,12 @@ object AppSettings {
      * always behaved.
      */
     val prioritizeSyllableSync = MutableStateFlow(false)
+
+    /**
+     * Source provider label of lyrics loaded from the currently playing downloaded
+     * file (e.g. "PetitLyrics", "Musixmatch"), or null when unknown or streaming.
+     */
+    val embeddedLyricsSource = MutableStateFlow<String?>(null)
 
     /** User-issued credential required by api.paxsenix.org. */
     val paxSenixApiKey = MutableStateFlow("")
@@ -1207,7 +1213,7 @@ object AppSettings {
         usbAllowFixedVolume.value = prefs.getBoolean(KEY_USB_ALLOW_FIXED_VOLUME, false)
         convertForLimitedDac.value = prefs.getBoolean(KEY_CONVERT_FOR_LIMITED_DAC, false)
         loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, true)
-        loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, true)
+        loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, false)
         dolbyAtmos.value = prefs.getBoolean(KEY_DOLBY_ATMOS, true)
         directSourceStream.value = prefs.getBoolean(KEY_DIRECT_SOURCE_STREAM, false)
         youtubePremiumAudio.value = prefs.getBoolean(KEY_YOUTUBE_PREMIUM_AUDIO, false)

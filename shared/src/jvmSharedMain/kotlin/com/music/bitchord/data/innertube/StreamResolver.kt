@@ -290,13 +290,27 @@ object StreamResolver {
         // The container carries no bitrate field, so this is the only place the
         // real figure is ever known.
         NerdStats.onStreamPicked(videoId, stream.kbps)
-        stream.loudnessDb?.let { loudness[videoId] = it }
+        rememberLoudness(videoId, stream.loudnessDb)
         remember(videoId, stream.url)
         return stream.url
     }
 
     /** Per-track loudness, read once and kept for as long as the process runs. */
     private val loudness = ConcurrentHashMap<String, Double>()
+
+    /**
+     * Optional observer notified whenever YouTube returns a loudness figure
+     * (either during playback resolution or download resolution), so the app
+     * layer can persist it across restarts and downloads.
+     */
+    @Volatile
+    var onLoudnessObserved: ((videoId: String, loudnessDb: Double) -> Unit)? = null
+
+    private fun rememberLoudness(videoId: String, loudnessDb: Double?) {
+        val db = loudnessDb?.takeIf { it.isFinite() } ?: return
+        loudness[videoId] = db
+        runCatching { onLoudnessObserved?.invoke(videoId, db) }
+    }
 
     /**
      * YouTube's own normalization figure for [videoId], or null when it has
@@ -714,6 +728,7 @@ object StreamResolver {
         strictM4a: Boolean = false,
     ): Stream {
         val stream = downloadStream(videoId, maxKbps, requireM4a, strictM4a)
+        rememberLoudness(videoId, stream.loudnessDb)
         val allowed = if (strictM4a) setOf("m4a") else setOf("m4a", "webm")
         check(stream.downloadExtension in allowed) {
             "Can't save ${stream.mimeType} — try again"

@@ -7,6 +7,7 @@ import com.music.bitchord.data.lyrics.LyricWord
 import com.music.bitchord.data.lyrics.toEnhancedLrc
 import com.music.bitchord.data.lyrics.toLrc
 import com.music.bitchord.download.FlacTagger
+import com.music.bitchord.download.LyricsTag
 import com.music.bitchord.download.Mp4Tagger
 import com.music.bitchord.download.WebmTagger
 import org.junit.Assert.assertEquals
@@ -267,6 +268,35 @@ class EmbeddedLyricsTest {
         // A downloaded .flac has no sidecar and never should be given one.
         assertNull(EmbeddedLyrics.sidecar(File(packageDir("lyrics.lrc" to lrc), "song.flac").path))
         assertNull(EmbeddedLyrics.sidecar(null))
+    }
+
+    @Test
+    fun `saved lyrics source header survives all containers and sidecars without being sung`() {
+        val taggedLrc = LyricsTag.withSourceHeader(lrc, "PetitLyrics", 64_000)
+        assertEquals("PetitLyrics", EmbeddedLyrics.sourceOf(taggedLrc))
+        assertEquals(2, EmbeddedLyrics.linesOf(taggedLrc)!!.size)
+
+        val containers = listOf(
+            Mp4Tagger.tag(minimalMp4(), "t", "a", null, taggedLrc, null, false),
+            FlacTagger.tag(minimalFlac(), "t", "a", null, taggedLrc, null, "image/jpeg"),
+            WebmTagger.tag(minimalWebm(), "t", "a", null, taggedLrc, null, "image/jpeg"),
+        )
+        for (bytes in containers) {
+            val raw = requireNotNull(EmbeddedLyrics.fromBytes(bytes))
+            assertEquals("PetitLyrics", EmbeddedLyrics.sourceOf(raw))
+            assertEquals(listOf("first line", "second line"), EmbeddedLyrics.linesOf(raw)!!.map { it.text })
+        }
+
+        val root = packageDir("lyrics.lrc" to taggedLrc)
+        val sidecarRaw = requireNotNull(EmbeddedLyrics.sidecar(File(root, "playlist.m3u8").path))
+        assertEquals("PetitLyrics", EmbeddedLyrics.sourceOf(sidecarRaw))
+        assertEquals(listOf("first line", "second line"), EmbeddedLyrics.linesOf(sidecarRaw)!!.map { it.text })
+    }
+
+    @Test
+    fun `legacy embedded lyrics without a source header return null source`() {
+        assertNull(EmbeddedLyrics.sourceOf(lrc))
+        assertNull(EmbeddedLyrics.sourceOf("[ar:Artist]\n[ti:Title]\n$lrc"))
     }
 
     /** A package directory holding a playlist plus whatever [files] the case needs. */

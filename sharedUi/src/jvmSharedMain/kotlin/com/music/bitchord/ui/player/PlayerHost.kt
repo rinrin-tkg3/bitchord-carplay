@@ -342,6 +342,8 @@ interface PlayerSettingsSource {
     /** Automatic acoustic Bluetooth lag compensation (ms), added on top of [lyricsOffsetMs]. */
     val autoAcousticLyricsOffsetMs: StateFlow<Int> get() = ZeroIntState
     val lyricsSourceOrder: StateFlow<List<LyricsSource>>
+    /** Source provider label of embedded lyrics loaded from a downloaded file, if known. */
+    val embeddedLyricsSource: StateFlow<String?> get() = NullStringState
     val meteredConnection: StateFlow<Boolean?>
     /** A temporary cap over both ceilings, null when none applies — the watch's, on the phone. */
     val streamCeilingOverride: StateFlow<AudioQuality?>
@@ -394,6 +396,7 @@ internal val PlayerSettings: PlayerSettingsSource
     get() = PlayerPlatform.host.settings
 
 private val defaultAutoMixArtwork: StateFlow<AutoMixArtworkPreferences> = MutableStateFlow(AutoMixArtworkPreferences())
+private val NullStringState: StateFlow<String?> = MutableStateFlow(null)
 
 /** The lyric offset sheet's range, in milliseconds either way. */
 const val MIN_LYRICS_OFFSET_MS = -5_000
