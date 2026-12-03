@@ -358,8 +358,6 @@ fun SettingsScreen(
     // result reports itself under the word "Export".
     var exportStatus by remember { mutableStateOf<String?>(null) }
     var importStatus by remember { mutableStateOf<String?>(null) }
-    var settingsExportStatus by remember { mutableStateOf<String?>(null) }
-    var settingsImportStatus by remember { mutableStateOf<String?>(null) }
     var confirmImport by remember { mutableStateOf(false) }
     var confirmClearSongCache by remember { mutableStateOf(false) }
     var confirmDeleteAutomixModel by remember { mutableStateOf(false) }
@@ -418,37 +416,6 @@ fun SettingsScreen(
                 },
                 onFailure = {
                     context.getString(R.string.import_failed, it.message ?: context.getString(R.string.unknown_error))
-                },
-            )
-        }
-    }
-    val settingsExportPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { target ->
-        if (target == null) return@rememberLauncherForActivityResult
-        backupScope.launch {
-            settingsExportStatus = Backup.exportSettingsTo(context, target).fold(
-                onSuccess = { count ->
-                    "設定をエクスポートしました（${count}項目）"
-                },
-                onFailure = {
-                    "エクスポート失敗: ${it.message ?: context.getString(R.string.unknown_error)}"
-                },
-            )
-        }
-    }
-    val settingsImportPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { source ->
-        if (source == null) return@rememberLauncherForActivityResult
-        backupScope.launch {
-            settingsImportStatus = Backup.importSettingsFrom(context, source).fold(
-                onSuccess = { count ->
-                    Toast.makeText(context, "設定をインポートしました（${count}項目）", Toast.LENGTH_SHORT).show()
-                    "設定をインポートしました（${count}項目）"
-                },
-                onFailure = {
-                    "インポート失敗: ${it.message ?: context.getString(R.string.unknown_error)}"
                 },
             )
         }
@@ -659,26 +626,6 @@ fun SettingsScreen(
                     SettingsGroup {
                         WearOsSettingsRow(onClick = onWearOs)
                     }
-                }
-                SettingsGroup(header = "設定のバックアップ") {
-                    SettingsRow(
-                        icon = SfIcons.FileUpload,
-                        title = "設定をエクスポート",
-                        subtitle = settingsExportStatus ?: "現在の設定をJSONファイルに保存します",
-                        onClick = { settingsExportPicker.launch(Backup.suggestedSettingsName()) },
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = TEXT_INSET),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    )
-                    SettingsRow(
-                        icon = SfIcons.FileDownload,
-                        title = "設定をインポート",
-                        subtitle = settingsImportStatus ?: "保存したJSONファイルから設定を復元します",
-                        onClick = {
-                            settingsImportPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
-                        },
-                    )
                 }
             }
         }
@@ -1824,28 +1771,8 @@ fun SettingsScreen(
                     onClick = { AppSettings.setReplayGenres(!replayGenres) },
                 )
             }
-            val exportSettingsTitle = "設定をエクスポート"
-            row(exportSettingsTitle, "settings", "backup", "export", "設定", "エクスポート") {
-                SettingsRow(
-                    icon = SfIcons.FileUpload,
-                    title = exportSettingsTitle,
-                    subtitle = settingsExportStatus ?: "現在の設定をJSONファイルに保存します",
-                    onClick = { settingsExportPicker.launch(Backup.suggestedSettingsName()) },
-                )
-            }
-            val importSettingsTitle = "設定をインポート"
-            row(importSettingsTitle, "settings", "backup", "restore", "import", "設定", "インポート") {
-                SettingsRow(
-                    icon = SfIcons.FileDownload,
-                    title = importSettingsTitle,
-                    subtitle = settingsImportStatus ?: "保存したJSONファイルから設定を復元します",
-                    onClick = {
-                        settingsImportPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
-                    },
-                )
-            }
             val exportDataTitle = stringResource(R.string.export_data)
-            row(exportDataTitle, "backup") {
+            row(exportDataTitle, "backup", "settings", "json", "export", "設定", "エクスポート") {
                 SettingsRow(
                     icon = SfIcons.FileUpload,
                     title = exportDataTitle,
@@ -1854,7 +1781,7 @@ fun SettingsScreen(
                 )
             }
             val importDataTitle = stringResource(R.string.import_data)
-            row(importDataTitle, "backup", "restore") {
+            row(importDataTitle, "backup", "restore", "settings", "json", "import", "設定", "インポート") {
                 SettingsRow(
                     icon = SfIcons.FileDownload,
                     title = importDataTitle,

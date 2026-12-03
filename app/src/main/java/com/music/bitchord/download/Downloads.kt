@@ -959,9 +959,45 @@ object Downloads {
         AutoDownloadManager.onDownloadCompleted(ids, wasAutoDownload = isAuto)
     }
 
-    /** Lyrics provider label recorded when [videoId] was downloaded, if known. */
-    fun savedLyricsSourceFor(videoId: String): String? =
-        _savedMetadata.value[videoId]?.lyricsSource?.takeIf { it.isNotBlank() }
+    /** Lyrics provider label recorded when [videoId] (or a track sharing [uri]) was downloaded, if known. */
+    fun savedLyricsSourceFor(videoId: String, uri: String? = null): String? {
+        val map = _savedMetadata.value
+        map[videoId]?.lyricsSource?.takeIf { it.isNotBlank() }?.let { return it }
+        if (!uri.isNullOrBlank()) {
+            map.values.firstOrNull { it.uri == uri && !it.lyricsSource.isNullOrBlank() }
+                ?.lyricsSource
+                ?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Persists a backfilled lyrics provider label for an existing downloaded
+     * song (and any paired videoId sharing the same saved file URI).
+     */
+    fun recordLyricsSource(videoId: String, uri: String?, sourceLabel: String) {
+        val clean = sourceLabel.trim()
+        if (clean.isEmpty()) return
+        val currentMap = _savedMetadata.value
+        val targetUri = uri?.takeIf { it.isNotBlank() } ?: currentMap[videoId]?.uri
+        val needsUpdate = currentMap.any { (id, meta) ->
+            (id == videoId || (targetUri != null && meta.uri == targetUri)) &&
+                meta.lyricsSource != clean
+        }
+        if (!needsUpdate) return
+        record(
+            saved = { it },
+            meta = { map ->
+                map.mapValues { (id, meta) ->
+                    if (id == videoId || (targetUri != null && meta.uri == targetUri)) {
+                        meta.copy(lyricsSource = clean)
+                    } else {
+                        meta
+                    }
+                }
+            },
+        )
+    }
 
     fun markAutoDownloadedMetadata(videoIds: Collection<String>) {
         if (videoIds.isEmpty()) return

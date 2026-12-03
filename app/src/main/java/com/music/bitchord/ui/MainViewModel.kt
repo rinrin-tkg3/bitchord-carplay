@@ -35,6 +35,7 @@ import com.music.bitchord.data.spotify.SpotifyImporter
 import com.music.bitchord.data.spotify.SpotifyLibrary
 import com.music.bitchord.data.spotify.SpotifyTrack
 import com.music.bitchord.data.lyrics.EmbeddedLyrics
+import com.music.bitchord.data.lyrics.EmbeddedLyricsSourceMatcher
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.data.lyrics.LyricsSource
@@ -357,6 +358,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Completed hits are retained for the playing track so choosing one is instant. */
     private val lyricsProviderResults = ConcurrentHashMap<LyricsSource, LyricsRepository.Result>()
 
+    /** Legacy downloads checked online this session that matched no provider (avoids repeat probes). */
+    private val legacyLyricsSourceChecked = ConcurrentHashMap.newKeySet<String>()
+
     private data class LyricsRequest(
         val videoId: String,
         val title: String,
@@ -448,12 +452,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var embeddedPlainSource: String? = null
             if (localUri != null) {
                 EmbeddedLyrics.forUriWithSource(getApplication(), localUri)?.let { loaded ->
-                    val savedSource = loaded.sourceLabel ?: Downloads.savedLyricsSourceFor(videoId)
+                    val savedSource = loaded.sourceLabel ?: Downloads.savedLyricsSourceFor(videoId, localUri)
                     _lyrics.value = loaded.lines
                     _lyricsSource.value = null
                     AppSettings.embeddedLyricsSource.value = savedSource
                     _lyricsChecked.value = true
-                    if (EmbeddedLyrics.isSynced(loaded.lines)) return@launch
+                    if (EmbeddedLyrics.isSynced(loaded.lines)) {
+                        // Already-downloaded songs saved before source tagging have no [by:...]
+                        // header or stored provider yet. Identify the matching provider once,
+                        // persist it in Downloads metadata, and update the caption live.
+                        if (savedSource == null && videoId.isNotBlank() && videoId !in legacyLyricsSourceChecked) {
+                            val effectiveDurationMs = durationMs.takeIf { it > 0L }
+                                ?: EmbeddedLyricsSourceMatcher.estimateDurationMs(loaded.lines)
+                            val identified = EmbeddedLyricsSourceMatcher.identifySource(
+                                videoId = videoId,
+                                title = title,
+                                artist = artist,
+                                durationMs = effectiveDurationMs,
+                                album = album,
+                                embedded = loaded.lines,
+                                enabledSources = sources,
+                                preferredOrder = AppSettings.lyricsSourceOrder.value,
+                                onSourceResult = { src, res ->
+                                    if (res != null) providerFinished(generation, src, res)
+                                },
+                            )
+                            val matched = identified.matched
+                            if (matched != null) {
+                                val label = matched.source.label
+                                Downloads.recordLyricsSource(videoId, localUri, label)
+                                if (generation == lyricsGeneration && _lyricsSource.value == null) {
+                                    AppSettings.embeddedLyricsSource.value = label
+                                }
+                            } else if (identified.anyProviderResponded) {
+                                legacyLyricsSourceChecked.add(videoId)
+                            }
+                        }
+                        return@launch
+                    }
                     embeddedPlain = loaded.lines
                     embeddedPlainSource = savedSource
                 }
@@ -478,9 +514,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val selected = picked
                 ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
             if (selected == null && embeddedPlain != null) {
+                val resolvedPlainSource = embeddedPlainSource
+                    ?: EmbeddedLyricsSourceMatcher.bestMatchAmong(
+                        embeddedPlain,
+                        lyricsProviderResults.values,
+                    )?.source?.label?.also { label ->
+                        if (videoId.isNotBlank()) Downloads.recordLyricsSource(videoId, localUri, label)
+                    }
                 _lyrics.value = embeddedPlain
                 _lyricsSource.value = null
-                AppSettings.embeddedLyricsSource.value = embeddedPlainSource
+                AppSettings.embeddedLyricsSource.value = resolvedPlainSource
             } else {
                 _lyrics.value = selected?.lines
                 _lyricsSource.value = selected?.source
