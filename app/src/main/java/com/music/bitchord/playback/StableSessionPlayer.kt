@@ -73,6 +73,15 @@ internal class StableSessionPlayer(
         invalidateState()
     }
 
+    /**
+     * Re-projects the delegate's current [MediaMetadata] (including dynamic
+     * live lock-screen / AOD lyrics) into the session snapshot without touching
+     * the underlying ExoPlayer playlist or artwork fields.
+     */
+    fun refreshMetadata() {
+        if (!released) invalidateState()
+    }
+
     override fun getState(): State {
         if (released) return State.Builder().build()
         val p = delegate

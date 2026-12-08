@@ -244,6 +244,113 @@ internal object MediaWidgetArt {
 
     private fun pillKey(key: String, widthPx: Int, heightPx: Int) = "pill|$key|$widthPx|$heightPx"
 
+    /**
+     * Full-card blurred artwork backdrop for live-lyrics widgets: soft colour
+     * bleed from the cover darkened by a deep slate scrim so large white lyrics
+     * stay crisp over any sleeve, rounded to the widget's corner radius.
+     */
+    suspend fun lyricsCard(
+        context: Context,
+        artworkUrl: String?,
+        widthPx: Int,
+        heightPx: Int,
+        key: String?,
+        cornerRadiusPx: Float,
+    ): Bitmap {
+        key?.let { peekLyricsCard(it, widthPx, heightPx) }?.let { return it }
+        val cover = if (key == null || isCoolingOff(key)) null else loadArtwork(context, artworkUrl, ROW_ART_PX)
+        val failed = cover == null && !artworkUrl.isNullOrBlank()
+        if (failed && key != null) failures[key] = SystemClock.elapsedRealtime()
+
+        val composed = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(composed)
+        if (cover == null) {
+            canvas.fillPlaceholder()
+        } else {
+            val workW = LYRICS_CARD_WORKING_PX
+            val workH = (workW * heightPx / widthPx.coerceAtLeast(1)).coerceIn(8, LYRICS_CARD_WORKING_PX * 2)
+            val crop = Bitmap.createBitmap(workW * 4, workH * 4, Bitmap.Config.ARGB_8888)
+            Canvas(crop).fillCentreCropped(cover)
+            val small = crop.halvedTo(workH.toFloat())
+            if (small !== crop) crop.recycle()
+            val w = small.width
+            val h = small.height
+            val pixels = IntArray(w * h)
+            small.getPixels(pixels, 0, w, 0, 0, w, h)
+            blurInPlace(
+                pixels,
+                IntArray(pixels.size),
+                w,
+                h,
+                (maxOf(w, h) * LYRICS_CARD_BLUR_FRACTION).roundToInt().coerceAtLeast(1),
+            )
+            small.setPixels(pixels, 0, w, 0, 0, w, h)
+            canvas.drawBitmap(
+                small,
+                Rect(0, 0, w, h),
+                Rect(0, 0, widthPx, heightPx),
+                Paint().apply { isFilterBitmap = true },
+            )
+            small.recycle()
+        }
+        canvas.drawRect(
+            0f,
+            0f,
+            widthPx.toFloat(),
+            heightPx.toFloat(),
+            Paint().apply {
+                shader = LinearGradient(
+                    0f, 0f, 0f, heightPx.toFloat(),
+                    0x780E1422, 0xB3090E18, Shader.TileMode.CLAMP,
+                )
+            },
+        )
+        val rounded = composed.withRoundedCorners(cornerRadiusPx, LYRICS_CARD_ALPHA)
+        composed.recycle()
+        if (!failed && key != null) composites.put(lyricsCardKey(key, widthPx, heightPx), rounded)
+        return rounded
+    }
+
+    /** [lyricsCard]'s result if already cached. @see peek */
+    fun peekLyricsCard(key: String?, widthPx: Int, heightPx: Int): Bitmap? =
+        key?.let { composites[lyricsCardKey(it, widthPx, heightPx)] }?.takeIf { !it.isRecycled }
+
+    private fun lyricsCardKey(key: String, widthPx: Int, heightPx: Int) =
+        "lyricsCard|$key|$widthPx|$heightPx"
+
+    /**
+     * Rounded-square cover thumbnail for live-lyrics widgets (40dp wide header,
+     * 24dp compact header). Cached separately so every lyric tick is instant.
+     */
+    suspend fun roundedThumb(
+        context: Context,
+        artworkUrl: String?,
+        sizePx: Int,
+        cornerRadiusPx: Float,
+        key: String,
+    ): Bitmap? {
+        peekRoundedThumb(key, sizePx, cornerRadiusPx)?.let { return it }
+        if (isCoolingOff(key)) return null
+        val cover = loadArtwork(context, artworkUrl, sizePx)
+        if (cover == null) {
+            if (!artworkUrl.isNullOrBlank()) failures[key] = SystemClock.elapsedRealtime()
+            return null
+        }
+        val square = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        Canvas(square).fillCentreCropped(cover)
+        val rounded = square.withRoundedCorners(cornerRadiusPx)
+        square.recycle()
+        composites.put(roundedThumbKey(key, sizePx, cornerRadiusPx), rounded)
+        return rounded
+    }
+
+    /** [roundedThumb]'s result if already cached. @see peek */
+    fun peekRoundedThumb(key: String, sizePx: Int, cornerRadiusPx: Float): Bitmap? =
+        composites[roundedThumbKey(key, sizePx, cornerRadiusPx)]?.takeIf { !it.isRecycled }
+
+    private fun roundedThumbKey(key: String, sizePx: Int, cornerRadiusPx: Float) =
+        "rthumb|$key|$sizePx|${cornerRadiusPx.roundToInt()}"
+
     /** Drops every remembered composite — the last widget has just been removed. */
     fun clear() {
         composites.evictAll()
@@ -714,6 +821,11 @@ internal object MediaWidgetArt {
      */
     private const val PILL_BLUR_FRACTION = 0.1f
 
+    /** Opacity and blur tuning for [lyricsCard]. */
+    private const val LYRICS_CARD_ALPHA = 242
+    private const val LYRICS_CARD_WORKING_PX = 56
+    private const val LYRICS_CARD_BLUR_FRACTION = 0.14f
+
     /** How far above the band the scrim starts, in bands. */
     private const val SCRIM_SCALE = 1.2f
 
@@ -725,7 +837,7 @@ internal object MediaWidgetArt {
      * would mean a cover decode and four scaling passes to draw the identical
      * bitmap again. Sized for a handful of widgets' worth at phone resolutions.
      */
-    private val composites = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+    private val composites = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
 

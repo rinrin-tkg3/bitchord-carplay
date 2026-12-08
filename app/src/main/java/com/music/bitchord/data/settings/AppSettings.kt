@@ -765,6 +765,15 @@ object AppSettings {
     /** Keeps player transport/scrubber controls visible while the lyrics panel is open. */
     val keepLyricsControlsVisible = MutableStateFlow(false)
 
+    /** Smoothly auto-scrolls unsynced lyrics proportionally to track playback progress. */
+    val unsyncedLyricsAutoScroll = MutableStateFlow(true)
+
+    /** Displays live lyrics inside BitChord home-screen widgets (all sizes). */
+    val widgetLyrics = MutableStateFlow(true)
+
+    /** Publishes live lyrics into lock-screen / AOD media metadata ("♪ ..."). */
+    val lockScreenLyrics = MutableStateFlow(true)
+
     /** Opens the full Now Playing player sheet immediately when tapping a song on the Home screen. */
     val openPlayerOnHomeSongTap = MutableStateFlow(false)
 
@@ -1312,6 +1321,9 @@ object AppSettings {
         }.getOrDefault(LastPlayerScreen.MAIN)
         syncedLyrics.value = prefs.getBoolean(KEY_SYNCED_LYRICS, true)
         keepLyricsControlsVisible.value = prefs.getBoolean(KEY_KEEP_LYRICS_CONTROLS_VISIBLE, false)
+        unsyncedLyricsAutoScroll.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, true)
+        widgetLyrics.value = prefs.getBoolean(KEY_WIDGET_LYRICS, true)
+        lockScreenLyrics.value = prefs.getBoolean(KEY_LOCK_SCREEN_LYRICS, true)
         openPlayerOnHomeSongTap.value = prefs.getBoolean(KEY_OPEN_PLAYER_ON_HOME_SONG_TAP, false)
         carPlayServerEnabled.value = prefs.getBoolean(KEY_CARPLAY_SERVER_ENABLED, true)
         lyricsSources.value = readLyricsSources()
@@ -2020,6 +2032,21 @@ object AppSettings {
     fun setKeepLyricsControlsVisible(value: Boolean) {
         keepLyricsControlsVisible.value = value
         prefs.edit().putBoolean(KEY_KEEP_LYRICS_CONTROLS_VISIBLE, value).apply()
+    }
+
+    fun setUnsyncedLyricsAutoScroll(value: Boolean) {
+        unsyncedLyricsAutoScroll.value = value
+        prefs.edit().putBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, value).apply()
+    }
+
+    fun setWidgetLyrics(value: Boolean) {
+        widgetLyrics.value = value
+        prefs.edit().putBoolean(KEY_WIDGET_LYRICS, value).apply()
+    }
+
+    fun setLockScreenLyrics(value: Boolean) {
+        lockScreenLyrics.value = value
+        prefs.edit().putBoolean(KEY_LOCK_SCREEN_LYRICS, value).apply()
     }
 
     fun setOpenPlayerOnHomeSongTap(value: Boolean) {
@@ -2841,6 +2868,9 @@ object AppSettings {
     private const val KEY_LAST_PLAYER_SCREEN = "last_player_screen"
     private const val KEY_SYNCED_LYRICS = "synced_lyrics"
     private const val KEY_KEEP_LYRICS_CONTROLS_VISIBLE = "keep_lyrics_controls_visible"
+    private const val KEY_UNSYNCED_LYRICS_AUTO_SCROLL = "unsynced_lyrics_auto_scroll"
+    private const val KEY_WIDGET_LYRICS = "widget_lyrics"
+    private const val KEY_LOCK_SCREEN_LYRICS = "lock_screen_lyrics"
     private const val KEY_OPEN_PLAYER_ON_HOME_SONG_TAP = "open_player_on_home_song_tap"
     private const val KEY_CARPLAY_SERVER_ENABLED = "carplay_server_enabled"
     private const val KEY_LYRICS_SOURCES = "lyrics_sources"

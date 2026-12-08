@@ -130,6 +130,7 @@ import com.music.bitchord.playback.PlaybackPosition
 import com.music.bitchord.sharedui.resources.*
 import com.music.bitchord.data.LocaleTags
 import com.music.bitchord.data.lyrics.CharGrowth
+import com.music.bitchord.data.lyrics.estimateUnsyncedLineIndex
 import com.music.bitchord.data.lyrics.isGeniusSectionHeader
 import com.music.bitchord.data.lyrics.GrowingWord
 import com.music.bitchord.data.lyrics.LyricAlignment
@@ -1845,6 +1846,8 @@ internal fun LyricsPanel(
      * read from its top edge leaves most of the screen below the words.
      */
     centerFocus: Boolean = false,
+    /** Total track length in ms, used for proportional auto-scrolling of unsynced lyrics. */
+    durationMs: Long = 0L,
     modifier: Modifier = Modifier,
 ) {
     val panelPlaying = isPlaying && active
@@ -1912,6 +1915,17 @@ internal fun LyricsPanel(
     val reduceDynamicBlur by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val lyricsBlur by PlayerSettings.lyricsBlur.collectAsStateWithLifecycle()
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val unsyncedAutoScroll by PlayerSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
+
+    val unsyncedLine by remember(lines, isSynced, unsyncedAutoScroll, durationMs) {
+        derivedStateOf {
+            if (isSynced || !unsyncedAutoScroll || durationMs <= 0L) {
+                -1
+            } else {
+                estimateUnsyncedLineIndex(lines, clock.longValue.coerceAtLeast(0L), durationMs)
+            }
+        }
+    }
 
     val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur &&
         renderEffectBlurSupported
@@ -1946,7 +1960,7 @@ internal fun LyricsPanel(
         onHide = onHideControls,
     )
 
-    val currentLine by rememberUpdatedState(focusLine)
+    val currentLine by rememberUpdatedState(if (isSynced) focusLine else unsyncedLine)
     val activeOnScreen by remember(listState) {
         derivedStateOf {
             listState.layoutInfo.visibleItemsInfo.any { it.index == currentLine }
@@ -1954,16 +1968,16 @@ internal fun LyricsPanel(
     }
     // Paused, there is no song to follow back to, so a hand scroll should sit
     // wherever it was left rather than snapping back on these timers.
-    LaunchedEffect(browsingByDrag, activeOnScreen, listState.isScrollInProgress, panelPlaying) {
-        if (panelPlaying && browsingByDrag && activeOnScreen && !listState.isScrollInProgress) {
+    LaunchedEffect(browsingByDrag, activeOnScreen, listState.isScrollInProgress, panelPlaying, isSynced) {
+        if (isSynced && panelPlaying && browsingByDrag && activeOnScreen && !listState.isScrollInProgress) {
             delay(600)
             browsingByDrag = false
         }
     }
 
-    LaunchedEffect(browsingByDrag, listState.isScrollInProgress, panelPlaying) {
+    LaunchedEffect(browsingByDrag, listState.isScrollInProgress, panelPlaying, isSynced) {
         if (panelPlaying && browsingByDrag && !listState.isScrollInProgress) {
-            delay(5_000)
+            delay(if (isSynced) 5_000L else 8_000L)
             browsingByDrag = false
         }
     }
@@ -2066,6 +2080,38 @@ internal fun LyricsPanel(
                                 )
                             }
                     }
+                }
+            }
+        }
+    }
+
+    // Proportional gentle auto-scroll for unsynced lyrics so the listener doesn't
+    // have to manually drag through the whole song. Pauses immediately on user
+    // drag or line picking, and keeps the estimated region in the upper third.
+    LaunchedEffect(unsyncedLine, browsing, active, isSynced, unsyncedAutoScroll, durationMs) {
+        if (active && !isSynced && unsyncedAutoScroll && !browsing &&
+            unsyncedLine >= 0 && unsyncedLine in lines.indices
+        ) {
+            snapshotFlow { listState.layoutInfo }.first { it.viewportSize.height > 0 }
+            val info = listState.layoutInfo
+            val targetOffset = (info.viewportSize.height * 0.28f).toInt()
+            val visible = info.visibleItemsInfo.firstOrNull { it.index == unsyncedLine }
+            when {
+                !placed -> {
+                    listState.scrollToItem(unsyncedLine, scrollOffset = -targetOffset)
+                    placed = true
+                }
+                visible != null -> {
+                    val distance = (visible.offset - targetOffset).toFloat()
+                    if (abs(distance) > 4f) {
+                        listState.animateScrollBy(
+                            value = distance,
+                            animationSpec = tween(durationMillis = 850, easing = LYRIC_EASING),
+                        )
+                    }
+                }
+                else -> {
+                    listState.animateScrollToItem(unsyncedLine, scrollOffset = -targetOffset)
                 }
             }
         }

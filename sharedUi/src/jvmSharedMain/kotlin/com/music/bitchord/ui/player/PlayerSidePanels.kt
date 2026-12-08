@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.lyrics.parseDurationTextMs
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.playback.PlaybackPosition
 import com.music.bitchord.sharedui.resources.*
@@ -45,6 +46,7 @@ fun LyricsSidePanel(
     onSelectLyricsProvider: (LyricsSource) -> Unit,
     lyricsUnavailable: Boolean,
     onSeek: (Long) -> Unit,
+    durationMs: Long = parseDurationTextMs(song.durationText),
     modifier: Modifier = Modifier,
 ) {
     val haptics = rememberHaptics()
@@ -119,6 +121,7 @@ fun LyricsSidePanel(
                         onHideControls = {},
                         translationProgress = particleProgress,
                         centerFocus = true,
+                        durationMs = durationMs,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }

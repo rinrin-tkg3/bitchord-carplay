@@ -67,12 +67,18 @@ abstract class MediaWidget : AppWidgetProvider() {
 
     /** A widget that has been dragged off the home screen has no last cover. */
     override fun onDeleted(context: Context, ids: IntArray) {
-        for (id in ids) lastArt.remove(id)
+        for (id in ids) {
+            lastArt.remove(id)
+            lastLyricsArt.remove(id)
+            lastThumb.remove(id)
+        }
     }
 
     override fun onDisabled(context: Context) {
         MediaWidgetArt.clear()
         lastArt.clear()
+        lastLyricsArt.clear()
+        lastThumb.clear()
     }
 
     /**
@@ -116,6 +122,20 @@ abstract class MediaWidget : AppWidgetProvider() {
          * or a three-cell one is promoted to a layout it has no room for.
          */
         const val WIDE_LAYOUT_MIN_DP = 215
+
+        /** Fast check (best called off main thread) for whether any BitChord widget is placed. */
+        fun hasAnyWidgets(context: Context): Boolean {
+            val app = context.applicationContext
+            val manager = runCatching { AppWidgetManager.getInstance(app) }.getOrNull() ?: return false
+            for ((provider, _) in PROVIDERS) {
+                val ids = runCatching { manager.getAppWidgetIds(ComponentName(app, provider)) }.getOrNull()
+                if (ids != null && ids.isNotEmpty()) return true
+            }
+            val pillIds = runCatching {
+                manager.getAppWidgetIds(ComponentName(app, MediaWidgetPill::class.java))
+            }.getOrNull()
+            return pillIds != null && pillIds.isNotEmpty()
+        }
 
         /**
          * Redraws every placed widget of any kind, the 4×1 included.
@@ -188,6 +208,44 @@ abstract class MediaWidget : AppWidgetProvider() {
             fallbackWidthDp: Int,
         ) {
             val size = measure(context, manager, id, fallbackWidthDp)
+            if (snapshot.hasDisplayableLyrics) {
+                val density = context.resources.displayMetrics.density
+                val thumbDp = if (size.wide) 40f else 24f
+                val thumbRadiusDp = if (size.wide) 8f else 6f
+                val thumbPx = (thumbDp * density).roundToInt().coerceAtLeast(1)
+                val thumbRadiusPx = thumbRadiusDp * density
+                val artKey = snapshot.artworkUrl
+                val cachedBg = MediaWidgetArt.peekLyricsCard(key, size.widthPx, size.heightPx)
+                val cachedThumb = artKey?.let { MediaWidgetArt.peekRoundedThumb(it, thumbPx, thumbRadiusPx) }
+                if (cachedBg == null || (artKey != null && cachedThumb == null)) {
+                    manager.push(
+                        id,
+                        lyricsViews(
+                            context,
+                            snapshot,
+                            size,
+                            cachedBg ?: lastLyricsArt[id],
+                            cachedThumb ?: lastThumb[id],
+                        ),
+                    )
+                }
+                val bg = cachedBg ?: MediaWidgetArt.lyricsCard(
+                    context = context,
+                    artworkUrl = snapshot.artworkUrl,
+                    widthPx = size.widthPx,
+                    heightPx = size.heightPx,
+                    key = key,
+                    cornerRadiusPx = size.cornerRadiusPx,
+                )
+                val thumb = cachedThumb ?: artKey?.let {
+                    MediaWidgetArt.roundedThumb(context, snapshot.artworkUrl, thumbPx, thumbRadiusPx, it)
+                }
+                lastLyricsArt[id] = bg
+                if (thumb != null) lastThumb[id] = thumb else lastThumb.remove(id)
+                manager.push(id, lyricsViews(context, snapshot, size, bg, thumb))
+                return
+            }
+
             val cached = MediaWidgetArt.peek(key, size.widthPx, size.heightPx, size.bandPx)
             if (cached == null) {
                 // The picture still has to be drawn, and that can mean a network
@@ -221,6 +279,51 @@ abstract class MediaWidget : AppWidgetProvider() {
 
         // ---- views ----
 
+        private fun lyricsViews(
+            context: Context,
+            snapshot: MediaWidgetSnapshot,
+            size: WidgetSize,
+            bg: Bitmap?,
+            thumb: Bitmap?,
+        ): RemoteViews {
+            val layout = if (size.wide) {
+                R.layout.widget_media_wide_lyrics
+            } else {
+                R.layout.widget_media_compact_lyrics
+            }
+            val views = RemoteViews(context.packageName, layout)
+            bg?.let { views.setImageViewBitmap(R.id.widget_art, it) }
+            thumb?.let {
+                views.setImageViewBitmap(R.id.widget_thumb, it)
+                views.setInt(R.id.widget_thumb, "setBackgroundResource", 0)
+            }
+
+            views.setTextViewText(R.id.widget_title, snapshot.title)
+            if (size.wide) {
+                views.setTextViewText(R.id.widget_artist, snapshot.artist)
+                views.setViewVisibility(
+                    R.id.widget_artist,
+                    if (snapshot.artist.isBlank()) View.GONE else View.VISIBLE,
+                )
+            }
+
+            val hasCurrent = snapshot.currentLyric.isNotBlank()
+            val currentLine = if (hasCurrent) snapshot.currentLyric else "♪  ···"
+            views.setTextViewText(R.id.widget_lyric_current, currentLine)
+            views.setTextColor(
+                R.id.widget_lyric_current,
+                if (hasCurrent) 0xFFFFFFFF.toInt() else 0x99FFFFFF.toInt(),
+            )
+            views.setTextViewText(R.id.widget_lyric_next, snapshot.nextLyric)
+            views.setViewVisibility(
+                R.id.widget_lyric_next,
+                if (snapshot.nextLyric.isBlank()) View.GONE else View.VISIBLE,
+            )
+
+            bindTransport(context, views, snapshot)
+            return views
+        }
+
         private fun views(
             context: Context,
             snapshot: MediaWidgetSnapshot,
@@ -250,6 +353,15 @@ abstract class MediaWidget : AppWidgetProvider() {
                 )
             }
 
+            bindTransport(context, views, snapshot)
+            return views
+        }
+
+        private fun bindTransport(
+            context: Context,
+            views: RemoteViews,
+            snapshot: MediaWidgetSnapshot,
+        ) {
             views.setImageViewResource(
                 R.id.widget_toggle,
                 if (snapshot.isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
@@ -301,7 +413,6 @@ abstract class MediaWidget : AppWidgetProvider() {
                     views.setOnClickPendingIntent(button, open)
                 }
             }
-            return views
         }
 
         /**
@@ -449,6 +560,8 @@ abstract class MediaWidget : AppWidgetProvider() {
          * is on screen, and dropped when the widget is.
          */
         private val lastArt = ConcurrentHashMap<Int, Bitmap>()
+        private val lastLyricsArt = ConcurrentHashMap<Int, Bitmap>()
+        private val lastThumb = ConcurrentHashMap<Int, Bitmap>()
 
         private const val MAX_BITMAP_PX = 1_200f
 

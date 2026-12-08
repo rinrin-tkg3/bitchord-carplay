@@ -138,7 +138,9 @@ class MediaWidgetPill : AppWidgetProvider() {
             disc: Bitmap?,
             body: Bitmap?,
         ): RemoteViews {
-            val views = RemoteViews(context.packageName, R.layout.widget_media_pill)
+            val lyricsMode = snapshot.hasDisplayableLyrics
+            val layout = if (lyricsMode) R.layout.widget_media_pill_lyrics else R.layout.widget_media_pill
+            val views = RemoteViews(context.packageName, layout)
             disc?.let { views.setImageViewBitmap(R.id.widget_art, it) }
             body?.let {
                 views.setImageViewBitmap(R.id.widget_pill_bg, it)
@@ -155,6 +157,10 @@ class MediaWidgetPill : AppWidgetProvider() {
                     else -> "${snapshot.title} - ${snapshot.artist}"
                 },
             )
+            if (lyricsMode) {
+                val pillLyric = snapshot.currentLyric.ifBlank { "♪ ${snapshot.nextLyric}" }
+                views.setTextViewText(R.id.widget_lyric_current, pillLyric)
+            }
 
             views.setImageViewResource(
                 R.id.widget_toggle,

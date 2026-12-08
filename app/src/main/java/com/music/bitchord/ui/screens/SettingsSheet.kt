@@ -270,6 +270,9 @@ fun SettingsScreen(
     val playerTheme by AppSettings.playerTheme.collectAsStateWithLifecycle()
     val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
     val keepLyricsControlsVisible by AppSettings.keepLyricsControlsVisible.collectAsStateWithLifecycle()
+    val unsyncedLyricsAutoScroll by AppSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
+    val widgetLyrics by AppSettings.widgetLyrics.collectAsStateWithLifecycle()
+    val lockScreenLyrics by AppSettings.lockScreenLyrics.collectAsStateWithLifecycle()
     val openPlayerOnHomeSongTap by AppSettings.openPlayerOnHomeSongTap.collectAsStateWithLifecycle()
     val hideLyricsPreview by AppSettings.hideLyricsPreview.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
@@ -1461,6 +1464,51 @@ fun SettingsScreen(
                             )
                         },
                         onClick = { AppSettings.setKeepLyricsControlsVisible(!keepLyricsControlsVisible) },
+                    )
+                }
+                val unsyncedAutoScrollTitle = "非同期歌詞を自動スクロール"
+                row(unsyncedAutoScrollTitle, "lyrics", "scroll", "unsynced", "歌詞", "自動", "スクロール", "非同期") {
+                    SettingsRow(
+                        icon = Icons.AutoMirrored.Rounded.Notes,
+                        title = unsyncedAutoScrollTitle,
+                        subtitle = "タイムスタンプがない歌詞でも再生位置に合わせて自動でゆっくりスクロールします",
+                        trailing = {
+                            IosSwitch(
+                                checked = unsyncedLyricsAutoScroll,
+                                onCheckedChange = AppSettings::setUnsyncedLyricsAutoScroll,
+                            )
+                        },
+                        onClick = { AppSettings.setUnsyncedLyricsAutoScroll(!unsyncedLyricsAutoScroll) },
+                    )
+                }
+                val widgetLyricsTitle = "ウィジェットに歌詞を表示"
+                row(widgetLyricsTitle, "lyrics", "widget", "home", "歌詞", "ウィジェット", "ホーム画面") {
+                    SettingsRow(
+                        icon = Icons.Rounded.Apps,
+                        title = widgetLyricsTitle,
+                        subtitle = "すべてのサイズのホーム画面ウィジェットに現在の歌詞をリアルタイム表示します",
+                        trailing = {
+                            IosSwitch(
+                                checked = widgetLyrics,
+                                onCheckedChange = AppSettings::setWidgetLyrics,
+                            )
+                        },
+                        onClick = { AppSettings.setWidgetLyrics(!widgetLyrics) },
+                    )
+                }
+                val lockScreenLyricsTitle = "ロック画面・AODに歌詞を表示"
+                row(lockScreenLyricsTitle, "lyrics", "lockscreen", "aod", "nowbar", "歌詞", "ロック画面", "通知") {
+                    SettingsRow(
+                        icon = Icons.Rounded.Brightness4,
+                        title = lockScreenLyricsTitle,
+                        subtitle = "ロック画面や常時表示ディスプレイ (AOD) のメディアプレーヤーに再生中の歌詞を表示します",
+                        trailing = {
+                            IosSwitch(
+                                checked = lockScreenLyrics,
+                                onCheckedChange = AppSettings::setLockScreenLyrics,
+                            )
+                        },
+                        onClick = { AppSettings.setLockScreenLyrics(!lockScreenLyrics) },
                     )
                 }
                 val lyricsBlurTitle = stringResource(R.string.blur_unfocused_lyrics)

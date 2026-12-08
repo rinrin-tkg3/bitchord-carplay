@@ -44,9 +44,19 @@ internal data class MediaWidgetSnapshot(
     val canLike: Boolean = false,
     /** Whether shuffle is on. Drawn by the 4×1 widget's Shuffle. */
     val shuffleEnabled: Boolean = false,
+    /** Active lyric line currently being sung (empty during intro/instrumental or when unavailable). */
+    val currentLyric: String = "",
+    /** Next upcoming lyric line for two-line preview in wide and compact widgets. */
+    val nextLyric: String = "",
+    /** Whether live lyrics display on home-screen widgets is enabled. */
+    val showLyrics: Boolean = true,
 ) {
     /** Whether there is a track to draw at all. */
     val hasTrack: Boolean get() = mediaId != null
+
+    /** Whether widgets should draw the live-lyrics layout for this snapshot. */
+    val hasDisplayableLyrics: Boolean
+        get() = hasTrack && showLyrics && (currentLyric.isNotBlank() || nextLyric.isNotBlank())
 
     companion object {
 
@@ -72,6 +82,26 @@ internal data class MediaWidgetSnapshot(
                 .putBoolean(KEY_LIKED, snapshot.isLiked)
                 .putBoolean(KEY_CAN_LIKE, snapshot.canLike)
                 .putBoolean(KEY_SHUFFLE, snapshot.shuffleEnabled)
+                .putString(KEY_CURRENT_LYRIC, snapshot.currentLyric)
+                .putString(KEY_NEXT_LYRIC, snapshot.nextLyric)
+                .putBoolean(KEY_SHOW_LYRICS, snapshot.showLyrics)
+                .apply()
+        }
+
+        /** Updates only the live lyric fields for [mediaId] without touching transport flags. */
+        fun saveLyrics(
+            context: Context,
+            mediaId: String?,
+            currentLyric: String,
+            nextLyric: String,
+            showLyrics: Boolean,
+        ) {
+            val prefs = prefs(context)
+            if (mediaId != null && prefs.getString(KEY_MEDIA_ID, null) != mediaId) return
+            prefs.edit()
+                .putString(KEY_CURRENT_LYRIC, currentLyric)
+                .putString(KEY_NEXT_LYRIC, nextLyric)
+                .putBoolean(KEY_SHOW_LYRICS, showLyrics)
                 .apply()
         }
 
@@ -91,6 +121,9 @@ internal data class MediaWidgetSnapshot(
                     isLiked = prefs.getBoolean(KEY_LIKED, false),
                     canLike = prefs.getBoolean(KEY_CAN_LIKE, false),
                     shuffleEnabled = prefs.getBoolean(KEY_SHUFFLE, false),
+                    currentLyric = prefs.getString(KEY_CURRENT_LYRIC, "").orEmpty(),
+                    nextLyric = prefs.getString(KEY_NEXT_LYRIC, "").orEmpty(),
+                    showLyrics = prefs.getBoolean(KEY_SHOW_LYRICS, true),
                 )
             }
             return EMPTY
@@ -110,5 +143,8 @@ internal data class MediaWidgetSnapshot(
         private const val KEY_LIKED = "liked"
         private const val KEY_CAN_LIKE = "can_like"
         private const val KEY_SHUFFLE = "shuffle"
+        private const val KEY_CURRENT_LYRIC = "current_lyric"
+        private const val KEY_NEXT_LYRIC = "next_lyric"
+        private const val KEY_SHOW_LYRICS = "show_lyrics"
     }
 }

@@ -111,6 +111,7 @@ import com.music.bitchord.data.lyrics.EmbeddedLyrics
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.lyrics.currentAndNextLyricLines
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
 import com.music.bitchord.data.model.QueueEntryIdentity
@@ -996,8 +997,12 @@ class PlaybackService : MediaLibraryService() {
     private val sessionSongHistory = mutableListOf<Song>()
 
     private var serviceLyricsJob: Job? = null
+    private var serviceLyricsMediaId: String? = null
     private var serviceLyrics: List<LyricLine>? = null
     private var lastPublishedSubtitle: String? = null
+    private var lastPublishedWidgetLyric: String = ""
+    private var lastPublishedWidgetNextLyric: String = ""
+    private var lastPublishedWidgetShowLyrics: Boolean = false
     private var lyricsTickerJob: Job? = null
 
     /**
@@ -1087,6 +1092,13 @@ class PlaybackService : MediaLibraryService() {
             // on advancing through a song that has stopped — and finishes it.
             if (isPlaying) {
                 pushDiscordPresence(exoPlayer)
+                val currentMediaId = song?.videoId
+                if (currentMediaId != null &&
+                    (serviceLyricsMediaId != currentMediaId ||
+                        (serviceLyrics == null && serviceLyricsJob?.isActive != true))
+                ) {
+                    loadLyricsForCurrentTrack()
+                }
                 startLyricsTicker()
             } else {
                 clearDiscordPresence()
@@ -1114,7 +1126,16 @@ class PlaybackService : MediaLibraryService() {
             // speaker — an internal path, since the session player's door
             // already sends a listener's play to the receiver. The phone goes
             // quiet again and the receiver is asked instead.
-            if (playWhenReady) player?.let(speakers::onLocalStartedPlaying)
+            if (playWhenReady) {
+                player?.let(speakers::onLocalStartedPlaying)
+                val currentMediaId = player?.currentMediaItem?.mediaId
+                if (currentMediaId != null &&
+                    (serviceLyricsMediaId != currentMediaId ||
+                        (serviceLyrics == null && serviceLyricsJob?.isActive != true))
+                ) {
+                    loadLyricsForCurrentTrack()
+                }
+            }
             publishWidgetState(playing = playWhenReady)
             // The only place the *reason* can be read. A party has to tell a
             // pause the listener asked for from one another app imposed, and
@@ -1140,7 +1161,7 @@ class PlaybackService : MediaLibraryService() {
                 lastSeekAt = SystemClock.elapsedRealtime()
                 MicLyricsLatencyCalibrator.onPlaybackSeekOrReset()
                 if (exoPlayer.isPlaying) pushDiscordPresence(exoPlayer)
-                updateLyricSubtitle()
+                updateLiveLyrics()
                 // The watch extrapolates its progress ring from the last
                 // position it was given, the same way Discord does.
                 WearBridge.republish(this@PlaybackService, exoPlayer)
@@ -7154,6 +7175,17 @@ class PlaybackService : MediaLibraryService() {
             ?: MediaWidgetSnapshot.load(this).takeIf { it.mediaId == song.videoId }?.isLiked
             ?: false
         val reported: Player = mediaSession?.player ?: exoPlayer
+        val showWidgetLyrics = AppSettings.syncedLyrics.value && AppSettings.widgetLyrics.value
+        val widgetCurrentLyric = if (showWidgetLyrics && serviceLyricsMediaId == song.videoId) {
+            lastPublishedWidgetLyric
+        } else {
+            ""
+        }
+        val widgetNextLyric = if (showWidgetLyrics && serviceLyricsMediaId == song.videoId) {
+            lastPublishedWidgetNextLyric
+        } else {
+            ""
+        }
         val snapshot = MediaWidgetSnapshot(
             mediaId = song.videoId,
             title = song.title,
@@ -7168,6 +7200,9 @@ class PlaybackService : MediaLibraryService() {
             isLiked = liked,
             canLike = canLike(exoPlayer.currentMediaItem),
             shuffleEnabled = QueueShuffle.enabled.value,
+            currentLyric = widgetCurrentLyric,
+            nextLyric = widgetNextLyric,
+            showLyrics = showWidgetLyrics,
         )
         MediaWidgetSnapshot.save(this, snapshot)
         MediaWidget.refresh(this)
@@ -8260,8 +8295,22 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.lyricsSourceOrder,
                 AppSettings.prioritizeSyllableSync,
             ).collect {
-                loadLyricsForCurrentTrack()
+                loadLyricsForCurrentTrack(force = true)
             }
+        }
+        scope.launch {
+            combine(
+                AppSettings.widgetLyrics,
+                AppSettings.lockScreenLyrics,
+                AppSettings.lyricsOffsetMs,
+                AppSettings.autoAcousticLyricsOffsetMs,
+            ) { widget, lockScreen, manualOffset, autoOffset ->
+                listOf(widget, lockScreen, manualOffset, autoOffset)
+            }
+                .drop(1)
+                .collect {
+                    updateLiveLyrics()
+                }
         }
         scope.launch {
             AppSettings.spatialAudio.collect { applySpatialAudioEnabled() }
@@ -8900,7 +8949,12 @@ class PlaybackService : MediaLibraryService() {
         lyricsTickerJob = null
         serviceLyricsJob?.cancel()
         serviceLyricsJob = null
+        serviceLyricsMediaId = null
         serviceLyrics = null
+        lastPublishedSubtitle = null
+        lastPublishedWidgetLyric = ""
+        lastPublishedWidgetNextLyric = ""
+        lastPublishedWidgetShowLyrics = false
         cancelPrefetch()
         trackAnalyzer.release()
         StreamResolver.onLoudnessObserved = null
@@ -8980,33 +9034,54 @@ class PlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 
-    private fun loadLyricsForCurrentTrack() {
+    private fun loadLyricsForCurrentTrack(force: Boolean = false) {
         val currentPlayer = player
         val currentSong = currentPlayer?.currentMediaItem?.toSong() ?: run {
+            serviceLyricsJob?.cancel()
+            serviceLyricsJob = null
+            serviceLyricsMediaId = null
             serviceLyrics = null
             stopLyricsTicker()
             return
         }
 
         if (!AppSettings.syncedLyrics.value) {
+            serviceLyricsJob?.cancel()
+            serviceLyricsJob = null
+            serviceLyricsMediaId = null
             serviceLyrics = null
             stopLyricsTicker()
             return
         }
 
-        // Lock-screen lyric subtitles are only shown while playing; avoid extra
-        // lyrics fetches for paused/restored tracks.
-        if (!currentPlayer.isPlaying) return
+        val trackChanged = serviceLyricsMediaId != currentSong.videoId
+        if (trackChanged) {
+            serviceLyricsJob?.cancel()
+            serviceLyricsJob = null
+            serviceLyrics = null
+            serviceLyricsMediaId = currentSong.videoId
+            updateLiveLyrics()
+        }
+
+        // Avoid speculative network fetches on cold-restored paused queues;
+        // start as soon as playback is requested (playWhenReady) or playing.
+        if (!force && !currentPlayer.playWhenReady && !currentPlayer.isPlaying) return
+
+        if (!force && !trackChanged && (serviceLyrics != null || serviceLyricsJob?.isActive == true)) {
+            updateLiveLyrics()
+            return
+        }
 
         val trackDurationMs = currentPlayer.duration.takeIf { it > 0 } ?: currentSong.durationMillis()
         if (currentSong.localUri == null && trackDurationMs <= 0L) return
 
+        val targetVideoId = currentSong.videoId
         serviceLyricsJob?.cancel()
         serviceLyricsJob = scope.launch(Dispatchers.IO) {
             val localUri = currentSong.localUri
             val embedded = localUri?.let { EmbeddedLyrics.forUri(this@PlaybackService, it) }
-            // The file's plain words don't end the lookup: a source may have
-            // them synced, which is all a lock-screen line can follow.
+            // Prefer synced lyrics when available, but keep plain unsynced lyrics
+            // as a fallback so widgets & lock screen still progress with the track.
             var lines: List<LyricLine>? = embedded?.takeIf(EmbeddedLyrics::isSynced)
             if (lines == null) {
                 val found = LyricsRepository.lyrics(
@@ -9022,9 +9097,12 @@ class PlaybackService : MediaLibraryService() {
                 lines = found?.lines?.takeIf(EmbeddedLyrics::isSynced) ?: embedded ?: found?.lines
             }
             withContext(Dispatchers.Main) {
+                if (player?.currentMediaItem?.mediaId != targetVideoId) return@withContext
+                serviceLyricsMediaId = targetVideoId
                 serviceLyrics = lines
+                updateLiveLyrics()
                 if (player?.isPlaying == true) {
-                    updateLyricSubtitle()
+                    startLyricsTicker()
                 }
             }
         }
@@ -9034,8 +9112,8 @@ class PlaybackService : MediaLibraryService() {
         if (lyricsTickerJob?.isActive == true) return
         lyricsTickerJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
-                updateLyricSubtitle()
-                delay(500L)
+                updateLiveLyrics()
+                delay(250L)
             }
         }
     }
@@ -9043,41 +9121,70 @@ class PlaybackService : MediaLibraryService() {
     private fun stopLyricsTicker() {
         lyricsTickerJob?.cancel()
         lyricsTickerJob = null
-        updateLyricSubtitle()
+        updateLiveLyrics()
     }
 
-    private fun updateLyricSubtitle() {
-        val exoPlayer = player ?: return
-        val currentSong = exoPlayer.currentMediaItem?.toSong() ?: return
-        val lines = serviceLyrics
-        val pos = crossfade?.loopPositionMs() ?: exoPlayer.currentPosition
-        val subtitleText = if (lines != null && lines.isNotEmpty() && AppSettings.syncedLyrics.value) {
-            val idx = lines.indexOfLast { it.timeMs <= pos }
-            val currentLine = lines.getOrNull(idx)
-            if (currentLine != null && !currentLine.isGap && currentLine.text.isNotBlank()) {
-                "♪ ${currentLine.text}"
-            } else {
-                currentSong.artist
-            }
+    private fun updateLiveLyrics() {
+        val exoPlayer = player
+        val currentSong = exoPlayer?.currentMediaItem?.toSong()
+        val lyricsEnabled = AppSettings.syncedLyrics.value
+        val lines = if (lyricsEnabled && currentSong != null && serviceLyricsMediaId == currentSong.videoId) {
+            serviceLyrics
         } else {
-            currentSong.artist
+            null
+        }
+        val pos = exoPlayer?.let { crossfade?.loopPositionMs() ?: it.currentPosition } ?: 0L
+        val totalOffsetMs = AppSettings.lyricsOffsetMs.value + AppSettings.autoAcousticLyricsOffsetMs.value
+        val adjustedPos = (pos + totalOffsetMs.toLong()).coerceAtLeast(0L)
+        val durationMs = exoPlayer?.duration?.takeIf { it > 0L }
+            ?: currentSong?.durationMillis()
+            ?: 0L
+
+        val preview = if (!lines.isNullOrEmpty()) {
+            currentAndNextLyricLines(lines, adjustedPos, durationMs)
+        } else {
+            null
         }
 
-        if (subtitleText != lastPublishedSubtitle) {
-            lastPublishedSubtitle = subtitleText
-            // buildUpon() off the metadata that's already playing, not a fresh
-            // Builder() — a synced lyric line can advance every second or two,
-            // and re-stating setArtworkUri() on every tick made media3 treat
-            // the cover as newly changed that often, racing its own artwork
-            // decode/cache against the legacy MediaSession broadcast and
-            // crashing with "cannot use a recycled source in createBitmap".
-            // Carrying the existing artwork field forward keeps that field
-            // untouched while still firing onMediaMetadataChanged for the
-            // subtitle itself.
-            exoPlayer.playlistMetadata = exoPlayer.mediaMetadata
-                .buildUpon()
-                .setSubtitle(subtitleText)
-                .build()
+        // Lock Screen / AOD / Media Notification live lyric line ("♪ <line>") while playing;
+        // null restores the track's real artist name in SessionPlayer.getMediaMetadata().
+        val lockScreenText = if (
+            AppSettings.lockScreenLyrics.value &&
+            exoPlayer?.isPlaying == true &&
+            preview != null &&
+            preview.current.isNotBlank()
+        ) {
+            "♪ ${preview.current}"
+        } else {
+            null
+        }
+        if (lockScreenText != lastPublishedSubtitle) {
+            lastPublishedSubtitle = lockScreenText
+            sessionFacade?.refreshMetadata()
+        }
+
+        // Home Screen Widgets (4×2 wide, 2×2 compact, 4×1 pill): preserve the
+        // current lyric line across pauses so the widget doesn't snap layouts.
+        val showWidgetLyrics = lyricsEnabled && AppSettings.widgetLyrics.value
+        val widgetCurrent = if (showWidgetLyrics) preview?.current.orEmpty() else ""
+        val widgetNext = if (showWidgetLyrics) preview?.next.orEmpty() else ""
+        val widgetChanged = widgetCurrent != lastPublishedWidgetLyric ||
+            widgetNext != lastPublishedWidgetNextLyric ||
+            showWidgetLyrics != lastPublishedWidgetShowLyrics
+        if (widgetChanged) {
+            lastPublishedWidgetLyric = widgetCurrent
+            lastPublishedWidgetNextLyric = widgetNext
+            lastPublishedWidgetShowLyrics = showWidgetLyrics
+            if (currentSong != null) {
+                MediaWidgetSnapshot.saveLyrics(
+                    context = this,
+                    mediaId = currentSong.videoId,
+                    currentLyric = widgetCurrent,
+                    nextLyric = widgetNext,
+                    showLyrics = showWidgetLyrics,
+                )
+                MediaWidget.refresh(this)
+            }
         }
     }
 
@@ -9727,9 +9834,12 @@ class PlaybackService : MediaLibraryService() {
 
         override fun getMediaMetadata(): MediaMetadata {
             val base = wrappedPlayer.mediaMetadata
-            val subtitle = getSubtitle()
-            return if (!subtitle.isNullOrBlank()) {
-                base.buildUpon().setSubtitle(subtitle).build()
+            val lyric = getSubtitle()
+            return if (!lyric.isNullOrBlank()) {
+                base.buildUpon()
+                    .setArtist(lyric)
+                    .setSubtitle(lyric)
+                    .build()
             } else {
                 base
             }

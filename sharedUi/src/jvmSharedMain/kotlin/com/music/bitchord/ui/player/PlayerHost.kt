@@ -382,6 +382,7 @@ interface PlayerSettingsSource {
     val spotifyCanvasAutoHide: StateFlow<Boolean>
     val syncedLyrics: StateFlow<Boolean>
     val keepLyricsControlsVisible: StateFlow<Boolean> get() = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val unsyncedLyricsAutoScroll: StateFlow<Boolean> get() = DefaultTrueState
     val translationLanguage: StateFlow<String>
     val versionAlignmentInProgress: StateFlow<Boolean>
 
@@ -397,6 +398,7 @@ internal val PlayerSettings: PlayerSettingsSource
 
 private val defaultAutoMixArtwork: StateFlow<AutoMixArtworkPreferences> = MutableStateFlow(AutoMixArtworkPreferences())
 private val NullStringState: StateFlow<String?> = MutableStateFlow(null)
+private val DefaultTrueState: StateFlow<Boolean> = MutableStateFlow(true)
 
 /** The lyric offset sheet's range, in milliseconds either way. */
 const val MIN_LYRICS_OFFSET_MS = -5_000
