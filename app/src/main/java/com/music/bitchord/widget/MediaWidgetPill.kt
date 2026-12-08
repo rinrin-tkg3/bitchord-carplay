@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.PowerManager
 import android.graphics.Bitmap
 import android.util.Log
 import android.view.View
@@ -18,7 +19,9 @@ import com.music.bitchord.playback.PlayerDeepLink
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -51,7 +54,11 @@ class MediaWidgetPill : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, ids: IntArray) {
-        for (id in ids) lastBody.remove(id)
+        for (id in ids) {
+            lyricsAnimJobs.remove(id)?.cancel()
+            lastRenderedLyrics.remove(id)
+            lastBody.remove(id)
+        }
     }
 
     private fun renderAsync(context: Context, ids: IntArray) {
@@ -81,6 +88,87 @@ class MediaWidgetPill : AppWidgetProvider() {
             }
         }
 
+        /** Fast animated lyric-only update for placed 4×1 pill widgets. */
+        internal fun refreshLyrics(context: Context) {
+            val app = context.applicationContext
+            scope.launch {
+                val manager = runCatching { AppWidgetManager.getInstance(app) }.getOrNull() ?: return@launch
+                val ids = runCatching {
+                    manager.getAppWidgetIds(ComponentName(app, MediaWidgetPill::class.java))
+                }.getOrNull()
+                if (ids == null || ids.isEmpty()) return@launch
+                val snapshot = MediaWidgetSnapshot.load(app)
+                for (id in ids) {
+                    runCatching {
+                        updatePillLyrics(app, manager, id, snapshot)
+                    }.onFailure { error ->
+                        Log.w("MediaWidgetPill", "Failed animated lyrics update for pill widget $id", error)
+                    }
+                }
+            }
+        }
+
+        private suspend fun updatePillLyrics(
+            context: Context,
+            manager: AppWidgetManager,
+            id: Int,
+            snapshot: MediaWidgetSnapshot,
+        ) {
+            val mediaId = snapshot.mediaId
+            if (!snapshot.hasDisplayableLyrics || mediaId == null) {
+                lyricsAnimJobs.remove(id)?.cancel()
+                lastRenderedLyrics.remove(id)
+                render(context, intArrayOf(id))
+                return
+            }
+
+            val prev = lastRenderedLyrics[id]
+            if (prev == null || prev.mediaId != mediaId) {
+                render(context, intArrayOf(id))
+                return
+            }
+            val displayNew = snapshot.currentLyric.ifBlank { "♪ ${snapshot.nextLyric}" }
+            if (prev.displayText == displayNew) return
+
+            lastRenderedLyrics[id] = RenderedPillLyric(mediaId, displayNew)
+            lyricsAnimJobs.remove(id)?.cancel()
+
+            val spec = stageSpec(context, manager, id)
+            val animate = isScreenInteractive(context) && snapshot.isPlaying
+
+            if (!animate) {
+                val settled = MediaWidgetLyricsCanvas.renderFrame(
+                    context = context,
+                    spec = spec,
+                    currentLyric = snapshot.currentLyric,
+                    nextLyric = snapshot.nextLyric,
+                    progress = 1f,
+                )
+                if (!manager.pushPartial(id, stageOnlyViews(context, settled))) {
+                    render(context, intArrayOf(id))
+                }
+                return
+            }
+
+            lyricsAnimJobs[id] = scope.launch {
+                for (fraction in WidgetLyricTransitionMath.ANIMATION_FRACTIONS) {
+                    val frame = MediaWidgetLyricsCanvas.renderFrame(
+                        context = context,
+                        spec = spec,
+                        currentLyric = snapshot.currentLyric,
+                        nextLyric = snapshot.nextLyric,
+                        prevCurrentLyric = prev.displayText,
+                        progress = fraction,
+                    )
+                    if (!manager.pushPartial(id, stageOnlyViews(context, frame))) {
+                        render(context, intArrayOf(id))
+                        return@launch
+                    }
+                    if (fraction < 1f) delay(WidgetLyricTransitionMath.FRAME_DELAY_MS)
+                }
+            }
+        }
+
         /**
          * Pushes the controls at once when either picture still has to be drawn,
          * for the same reason [MediaWidget] does: a tap should be answered in a
@@ -95,13 +183,35 @@ class MediaWidgetPill : AppWidgetProvider() {
             val discPx = resources.getDimensionPixelSize(R.dimen.widget_pill_art)
             val heightPx = resources.getDimensionPixelSize(R.dimen.widget_pill_height)
             for (id in ids) {
-                val widthPx = widthPx(context, manager, id)
+                lyricsAnimJobs.remove(id)?.cancel()
+                val widthDp = widthDp(context, manager, id)
+                val widthPx = (widthDp * resources.displayMetrics.density).roundToInt().coerceIn(1, MAX_WIDTH_PX)
+                val stageBitmap = if (snapshot.hasDisplayableLyrics) {
+                    MediaWidgetLyricsCanvas.renderFrame(
+                        context = context,
+                        spec = stageSpecForWidth(widthDp, resources.displayMetrics.density),
+                        currentLyric = snapshot.currentLyric,
+                        nextLyric = snapshot.nextLyric,
+                        progress = 1f,
+                    )
+                } else {
+                    null
+                }
                 val cachedDisc = key?.let { MediaWidgetArt.peekCircle(it, discPx) }
                 val cachedBody = key?.let { MediaWidgetArt.peekPill(it, widthPx, heightPx) }
                 if (cachedDisc == null || cachedBody == null) {
                     // With what this widget last drew, not with nothing: a
                     // RemoteViews replaces the whole tree. See MediaWidget.render.
-                    manager.push(id, views(context, snapshot, cachedDisc ?: lastDisc, cachedBody ?: lastBody[id]))
+                    manager.push(
+                        id,
+                        views(
+                            context,
+                            snapshot,
+                            cachedDisc ?: lastDisc?.takeIf { !it.isRecycled },
+                            cachedBody ?: lastBody[id]?.takeIf { !it.isRecycled },
+                            stageBitmap,
+                        ),
+                    )
                 }
                 val drawn = withTimeoutOrNull(RENDER_TIMEOUT_MS) {
                     val disc = cachedDisc ?: key?.let {
@@ -114,24 +224,46 @@ class MediaWidgetPill : AppWidgetProvider() {
                 // placeholder disc rather than the previous track's picture.
                 lastDisc = disc
                 lastBody[id] = body
-                manager.push(id, views(context, snapshot, disc, body))
+                if (snapshot.hasDisplayableLyrics && snapshot.mediaId != null) {
+                    lastRenderedLyrics[id] = RenderedPillLyric(
+                        mediaId = snapshot.mediaId,
+                        displayText = snapshot.currentLyric.ifBlank { "♪ ${snapshot.nextLyric}" },
+                    )
+                } else {
+                    lastRenderedLyrics.remove(id)
+                }
+                manager.push(id, views(context, snapshot, disc, body, stageBitmap))
             }
         }
 
-        /**
-         * The capsule's width in pixels: the widget's width for the orientation
-         * in force, as [MediaWidget.measure] reads it. The capsule is
-         * match_parent, so it is exactly this wide and the body bitmap lands
-         * 1:1 — its round ends stay round rather than being stretched.
-         */
-        private fun widthPx(context: Context, manager: AppWidgetManager, id: Int): Int {
+        private fun widthDp(context: Context, manager: AppWidgetManager, id: Int): Int {
             val options = runCatching { manager.getAppWidgetOptions(id) }.getOrNull()
             val landscape =
                 context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-            val widthDp = options?.getInt(
+            return options?.getInt(
                 if (landscape) AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH else AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH,
             )?.takeIf { it > 0 } ?: FALLBACK_WIDTH_DP
-            return (widthDp * context.resources.displayMetrics.density).roundToInt().coerceIn(1, MAX_WIDTH_PX)
+        }
+
+        private fun stageSpec(context: Context, manager: AppWidgetManager, id: Int): MediaWidgetLyricsCanvas.StageSpec =
+            stageSpecForWidth(widthDp(context, manager, id), context.resources.displayMetrics.density)
+
+        private fun stageSpecForWidth(widthDp: Int, density: Float): MediaWidgetLyricsCanvas.StageSpec =
+            MediaWidgetLyricsCanvas.measureStage(
+                style = MediaWidgetLyricsCanvas.Style.PILL,
+                stageWidthDp = (widthDp - 109f).coerceAtLeast(90f),
+                stageHeightDp = 24f,
+                density = density,
+            )
+
+        private fun stageOnlyViews(context: Context, stage: Bitmap): RemoteViews =
+            RemoteViews(context.packageName, R.layout.widget_media_pill_lyrics).apply {
+                setImageViewBitmap(R.id.widget_lyrics_stage, stage)
+            }
+
+        private fun isScreenInteractive(context: Context): Boolean {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+            return runCatching { pm.isInteractive }.getOrDefault(true)
         }
 
         private fun views(
@@ -139,6 +271,7 @@ class MediaWidgetPill : AppWidgetProvider() {
             snapshot: MediaWidgetSnapshot,
             disc: Bitmap?,
             body: Bitmap?,
+            stage: Bitmap?,
         ): RemoteViews {
             val lyricsMode = snapshot.hasDisplayableLyrics
             val layout = if (lyricsMode) R.layout.widget_media_pill_lyrics else R.layout.widget_media_pill
@@ -159,9 +292,8 @@ class MediaWidgetPill : AppWidgetProvider() {
                     else -> "${snapshot.title} - ${snapshot.artist}"
                 },
             )
-            if (lyricsMode) {
-                val pillLyric = snapshot.currentLyric.ifBlank { "♪ ${snapshot.nextLyric}" }
-                views.setTextViewText(R.id.widget_lyric_current, pillLyric)
+            if (lyricsMode && stage != null) {
+                views.setImageViewBitmap(R.id.widget_lyrics_stage, stage)
             }
 
             views.setImageViewResource(
@@ -242,6 +374,14 @@ class MediaWidgetPill : AppWidgetProvider() {
             runCatching { updateAppWidget(id, views) }
         }
 
+        private fun AppWidgetManager.pushPartial(id: Int, views: RemoteViews): Boolean =
+            runCatching { partiallyUpdateAppWidget(id, views) }.isSuccess
+
+        private data class RenderedPillLyric(
+            val mediaId: String,
+            val displayText: String,
+        )
+
         private val ACTIONS = listOf(
             R.id.widget_like to MediaWidgetActions.ACTION_LIKE,
             R.id.widget_previous to MediaWidgetActions.ACTION_PREVIOUS,
@@ -262,6 +402,8 @@ class MediaWidgetPill : AppWidgetProvider() {
 
         /** The body each instance currently shows. @see render */
         private val lastBody = ConcurrentHashMap<Int, Bitmap>()
+        private val lastRenderedLyrics = ConcurrentHashMap<Int, RenderedPillLyric>()
+        private val lyricsAnimJobs = ConcurrentHashMap<Int, Job>()
 
         /** Four cells by the launcher's 70n − 30 arithmetic, for a host that hasn't said. */
         private const val FALLBACK_WIDTH_DP = 250

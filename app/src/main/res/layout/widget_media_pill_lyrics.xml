@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   The 4×1 capsule widget in live-lyrics mode: same blurred capsule and circular
-  cover art, with a compact title above the bold current lyric line and the
-  5-button transport row underneath.
+  cover art, with a compact title above the animated single-line lyrics stage
+  and the 5-button transport row underneath.
 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
@@ -42,7 +42,6 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginLeft="6dp"
-                android:layout_marginTop="2dp"
                 android:layout_weight="1"
                 android:orientation="vertical">
 
@@ -59,33 +58,29 @@
                     android:textColor="#B8FFFFFF"
                     android:textSize="11sp" />
 
-                <TextView
-                    android:id="@+id/widget_lyric_current"
+                <ImageView
+                    android:id="@+id/widget_lyrics_stage"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:ellipsize="end"
-                    android:fontFamily="@font/sf_pro_display_bold"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:paddingLeft="10dp"
-                    android:paddingRight="10dp"
-                    android:textColor="#FFFFFFFF"
-                    android:textSize="13.5sp" />
+                    android:layout_height="24dp"
+                    android:layout_marginLeft="10dp"
+                    android:layout_marginTop="1dp"
+                    android:layout_marginRight="10dp"
+                    android:importantForAccessibility="no"
+                    android:scaleType="fitXY" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="32dp"
+                    android:layout_height="30dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
                     <ImageView
                         android:id="@+id/widget_like"
-                        android:layout_width="32dp"
-                        android:layout_height="32dp"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
                         android:background="@drawable/widget_transport_button"
                         android:contentDescription="@string/like"
-                        android:padding="7dp"
+                        android:padding="6dp"
                         android:src="@drawable/ic_widget_star" />
 
                     <FrameLayout
@@ -95,8 +90,8 @@
 
                     <ImageView
                         android:id="@+id/widget_previous"
-                        android:layout_width="32dp"
-                        android:layout_height="32dp"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
                         android:background="@drawable/widget_transport_button"
                         android:contentDescription="@string/widget_previous"
                         android:padding="5dp"
@@ -109,8 +104,8 @@
 
                     <ImageView
                         android:id="@+id/widget_toggle"
-                        android:layout_width="32dp"
-                        android:layout_height="32dp"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
                         android:background="@drawable/widget_transport_button"
                         android:contentDescription="@string/widget_play"
                         android:padding="3dp"
@@ -123,8 +118,8 @@
 
                     <ImageView
                         android:id="@+id/widget_next"
-                        android:layout_width="32dp"
-                        android:layout_height="32dp"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
                         android:background="@drawable/widget_transport_button"
                         android:contentDescription="@string/widget_next"
                         android:padding="5dp"
@@ -137,8 +132,8 @@
 
                     <ImageView
                         android:id="@+id/widget_shuffle"
-                        android:layout_width="32dp"
-                        android:layout_height="32dp"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
                         android:background="@drawable/widget_transport_button"
                         android:contentDescription="@string/shuffle_off"
                         android:padding="6dp"

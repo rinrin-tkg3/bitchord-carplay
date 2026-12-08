@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The 4×2 wide widget in live-lyrics mode: blurred artwork backdrop, compact
-  header (rounded thumbnail + title/artist + previous/play-pause/next), and
-  two large left-aligned live lyric lines (current bright white, next dimmed).
+  The 4×2 / 4×3 wide widget in live-lyrics mode: frosted blurred-artwork card
+  with a compact top header (rounded thumbnail, title/artist, borderless white
+  transport glyphs) and a full-width animated lyrics stage occupying the lower
+  60%+ of the card.
 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
@@ -22,20 +23,20 @@
         android:layout_height="match_parent"
         android:orientation="vertical"
         android:paddingLeft="14dp"
-        android:paddingTop="12dp"
+        android:paddingTop="11dp"
         android:paddingRight="10dp"
-        android:paddingBottom="12dp">
+        android:paddingBottom="10dp">
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="38dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <ImageView
                 android:id="@+id/widget_thumb"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
                 android:background="@drawable/widget_thumb_placeholder"
                 android:contentDescription="@string/widget_artwork"
                 android:scaleType="fitXY" />
@@ -57,7 +58,7 @@
                     android:includeFontPadding="false"
                     android:maxLines="1"
                     android:textColor="#FFFFFFFF"
-                    android:textSize="14sp" />
+                    android:textSize="13.5sp" />
 
                 <TextView
                     android:id="@+id/widget_artist"
@@ -68,70 +69,45 @@
                     android:fontFamily="@font/sf_pro_display_regular"
                     android:includeFontPadding="false"
                     android:maxLines="1"
-                    android:textColor="#B8FFFFFF"
+                    android:textColor="#A6FFFFFF"
                     android:textSize="11.5sp" />
             </LinearLayout>
 
             <ImageView
                 android:id="@+id/widget_previous"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
                 android:background="@drawable/widget_transport_button"
                 android:contentDescription="@string/widget_previous"
-                android:padding="8dp"
+                android:padding="7dp"
                 android:src="@drawable/ic_widget_previous" />
 
             <ImageView
                 android:id="@+id/widget_toggle"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
                 android:background="@drawable/widget_transport_button"
                 android:contentDescription="@string/widget_play"
-                android:padding="7dp"
+                android:padding="6dp"
                 android:src="@drawable/ic_widget_play" />
 
             <ImageView
                 android:id="@+id/widget_next"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
                 android:background="@drawable/widget_transport_button"
                 android:contentDescription="@string/widget_next"
-                android:padding="8dp"
+                android:padding="7dp"
                 android:src="@drawable/ic_widget_next" />
         </LinearLayout>
 
-        <LinearLayout
+        <ImageView
+            android:id="@+id/widget_lyrics_stage"
             android:layout_width="match_parent"
             android:layout_height="0dp"
+            android:layout_marginTop="4dp"
             android:layout_weight="1"
-            android:gravity="center_vertical"
-            android:orientation="vertical"
-            android:paddingTop="6dp"
-            android:paddingRight="4dp">
-
-            <TextView
-                android:id="@+id/widget_lyric_current"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:fontFamily="@font/sf_pro_display_bold"
-                android:includeFontPadding="false"
-                android:lineSpacingMultiplier="1.08"
-                android:maxLines="2"
-                android:textColor="#FFFFFFFF"
-                android:textSize="17sp" />
-
-            <TextView
-                android:id="@+id/widget_lyric_next"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="5dp"
-                android:ellipsize="end"
-                android:fontFamily="@font/sf_pro_display_medium"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:textColor="#8CFFFFFF"
-                android:textSize="13sp" />
-        </LinearLayout>
+            android:importantForAccessibility="no"
+            android:scaleType="fitXY" />
     </LinearLayout>
 </FrameLayout>

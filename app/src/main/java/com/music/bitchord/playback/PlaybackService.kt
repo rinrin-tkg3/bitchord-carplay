@@ -9113,7 +9113,7 @@ class PlaybackService : MediaLibraryService() {
         lyricsTickerJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 updateLiveLyrics()
-                delay(250L)
+                delay(150L)
             }
         }
     }
@@ -9168,9 +9168,10 @@ class PlaybackService : MediaLibraryService() {
         val showWidgetLyrics = lyricsEnabled && AppSettings.widgetLyrics.value
         val widgetCurrent = if (showWidgetLyrics) preview?.current.orEmpty() else ""
         val widgetNext = if (showWidgetLyrics) preview?.next.orEmpty() else ""
+        val showModeChanged = showWidgetLyrics != lastPublishedWidgetShowLyrics
         val widgetChanged = widgetCurrent != lastPublishedWidgetLyric ||
             widgetNext != lastPublishedWidgetNextLyric ||
-            showWidgetLyrics != lastPublishedWidgetShowLyrics
+            showModeChanged
         if (widgetChanged) {
             lastPublishedWidgetLyric = widgetCurrent
             lastPublishedWidgetNextLyric = widgetNext
@@ -9183,7 +9184,11 @@ class PlaybackService : MediaLibraryService() {
                     nextLyric = widgetNext,
                     showLyrics = showWidgetLyrics,
                 )
-                MediaWidget.refresh(this)
+                if (showModeChanged) {
+                    MediaWidget.refresh(this)
+                } else {
+                    MediaWidget.refreshLyrics(this)
+                }
             }
         }
     }

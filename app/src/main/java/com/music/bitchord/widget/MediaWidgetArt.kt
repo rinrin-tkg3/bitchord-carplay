@@ -307,6 +307,8 @@ internal object MediaWidgetArt {
         )
         val rounded = composed.withRoundedCorners(cornerRadiusPx, LYRICS_CARD_ALPHA)
         if (rounded !== composed) composed.recycle()
+        // Subtle inner frosted-glass rim highlight matching One UI / Liquid Glass cards.
+        drawGlassRim(rounded, cornerRadiusPx, context.resources.displayMetrics.density)
         if (!failed && key != null) composites.put(lyricsCardKey(key, widthPx, heightPx), rounded)
         return rounded
     }
@@ -743,6 +745,22 @@ internal object MediaWidgetArt {
         return out
     }
 
+    private fun drawGlassRim(target: Bitmap, cornerRadiusPx: Float, density: Float) {
+        val strokePx = (1.1f * density).coerceIn(1f, 3.5f)
+        val half = strokePx / 2f
+        val rect = RectF(half, half, target.width - half, target.height - half)
+        val radius = (cornerRadiusPx - half).coerceAtLeast(0f)
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokePx
+            shader = LinearGradient(
+                0f, 0f, target.width.toFloat(), target.height.toFloat(),
+                LYRICS_CARD_RIM_TOP, LYRICS_CARD_RIM_BOTTOM, Shader.TileMode.CLAMP,
+            )
+        }
+        Canvas(target).drawRoundRect(rect, radius, radius, rimPaint)
+    }
+
     // ---- tuning ----
 
     /**
@@ -822,12 +840,14 @@ internal object MediaWidgetArt {
     private const val PILL_BLUR_FRACTION = 0.1f
 
     /** Opacity and blur tuning for [lyricsCard]. */
-    private const val LYRICS_CARD_ALPHA = 242
+    private const val LYRICS_CARD_ALPHA = 238
     private const val LYRICS_CARD_WORKING_PX = 56
     private const val LYRICS_CARD_BLUR_FRACTION = 0.14f
     /** Explicit Int ARGB stops so Kotlin resolves LinearGradient(..., int, int, TileMode), not @ColorLong. */
-    private const val LYRICS_CARD_SCRIM_TOP: Int = 0x780E1422
-    private const val LYRICS_CARD_SCRIM_BOTTOM: Int = 0xB3090E18.toInt()
+    private const val LYRICS_CARD_SCRIM_TOP: Int = 0x6E0C1222
+    private const val LYRICS_CARD_SCRIM_BOTTOM: Int = 0xAD080D18.toInt()
+    private const val LYRICS_CARD_RIM_TOP: Int = 0x38FFFFFF
+    private const val LYRICS_CARD_RIM_BOTTOM: Int = 0x12FFFFFF
 
     /** How far above the band the scrim starts, in bands. */
     private const val SCRIM_SCALE = 1.2f
