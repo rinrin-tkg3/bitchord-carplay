@@ -10,11 +10,13 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import com.music.bitchord.MainActivity
 import com.music.bitchord.R
 import com.music.bitchord.playback.PlayerDeepLink
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -195,7 +197,11 @@ abstract class MediaWidget : AppWidgetProvider() {
                 // showing, which is the same thing they would keep if their
                 // render had timed out.
                 if (budget <= 0L) return
-                withTimeoutOrNull(budget) { render(context, manager, id, snapshot, key, fallbackWidthDp) }
+                runCatching {
+                    withTimeoutOrNull(budget) { render(context, manager, id, snapshot, key, fallbackWidthDp) }
+                }.onFailure { error ->
+                    Log.w("MediaWidget", "Failed to render widget $id", error)
+                }
             }
         }
 
@@ -224,8 +230,8 @@ abstract class MediaWidget : AppWidgetProvider() {
                             context,
                             snapshot,
                             size,
-                            cachedBg ?: lastLyricsArt[id],
-                            cachedThumb ?: lastThumb[id],
+                            cachedBg ?: lastLyricsArt[id]?.takeIf { !it.isRecycled },
+                            cachedThumb ?: lastThumb[id]?.takeIf { !it.isRecycled },
                         ),
                     )
                 }
@@ -262,7 +268,7 @@ abstract class MediaWidget : AppWidgetProvider() {
                 // the old cover for the fraction of a second the new one takes is
                 // the smaller wrong: it is briefly the wrong picture rather than
                 // durably no picture.
-                manager.push(id, views(context, snapshot, size, lastArt[id]))
+                manager.push(id, views(context, snapshot, size, lastArt[id]?.takeIf { !it.isRecycled }))
             }
             val art = cached ?: MediaWidgetArt.render(
                 context = context,
@@ -538,7 +544,11 @@ abstract class MediaWidget : AppWidgetProvider() {
          * a provider instance lives only for the duration of one `onReceive`, and
          * [refresh] is not called from a receiver at all.
          */
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private val scope = CoroutineScope(
+            SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, error ->
+                Log.w("MediaWidget", "Unhandled widget render error", error)
+            },
+        )
 
         /** How long any one widget's artwork may take before it is given up on. */
         private const val RENDER_TIMEOUT_MS = 8_000L

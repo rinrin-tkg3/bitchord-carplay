@@ -301,12 +301,12 @@ internal object MediaWidgetArt {
             Paint().apply {
                 shader = LinearGradient(
                     0f, 0f, 0f, heightPx.toFloat(),
-                    0x780E1422, 0xB3090E18, Shader.TileMode.CLAMP,
+                    LYRICS_CARD_SCRIM_TOP, LYRICS_CARD_SCRIM_BOTTOM, Shader.TileMode.CLAMP,
                 )
             },
         )
         val rounded = composed.withRoundedCorners(cornerRadiusPx, LYRICS_CARD_ALPHA)
-        composed.recycle()
+        if (rounded !== composed) composed.recycle()
         if (!failed && key != null) composites.put(lyricsCardKey(key, widthPx, heightPx), rounded)
         return rounded
     }
@@ -339,7 +339,7 @@ internal object MediaWidgetArt {
         val square = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         Canvas(square).fillCentreCropped(cover)
         val rounded = square.withRoundedCorners(cornerRadiusPx)
-        square.recycle()
+        if (rounded !== square) square.recycle()
         composites.put(roundedThumbKey(key, sizePx, cornerRadiusPx), rounded)
         return rounded
     }
@@ -825,6 +825,9 @@ internal object MediaWidgetArt {
     private const val LYRICS_CARD_ALPHA = 242
     private const val LYRICS_CARD_WORKING_PX = 56
     private const val LYRICS_CARD_BLUR_FRACTION = 0.14f
+    /** Explicit Int ARGB stops so Kotlin resolves LinearGradient(..., int, int, TileMode), not @ColorLong. */
+    private const val LYRICS_CARD_SCRIM_TOP: Int = 0x780E1422
+    private const val LYRICS_CARD_SCRIM_BOTTOM: Int = 0xB3090E18.toInt()
 
     /** How far above the band the scrim starts, in bands. */
     private const val SCRIM_SCALE = 1.2f

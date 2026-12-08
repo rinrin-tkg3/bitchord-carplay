@@ -9,11 +9,13 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.graphics.Bitmap
+import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import com.music.bitchord.MainActivity
 import com.music.bitchord.R
 import com.music.bitchord.playback.PlayerDeepLink
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -248,7 +250,11 @@ class MediaWidgetPill : AppWidgetProvider() {
             R.id.widget_shuffle to MediaWidgetActions.ACTION_SHUFFLE,
         )
 
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private val scope = CoroutineScope(
+            SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, error ->
+                Log.w("MediaWidgetPill", "Unhandled pill widget render error", error)
+            },
+        )
 
         /** The disc all instances currently show. @see render */
         @Volatile
