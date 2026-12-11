@@ -48,14 +48,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.layout
@@ -161,37 +164,49 @@ fun ThinSlider(
         label = "sliderDragProgress",
     )
     val multiWaveAmplitudeFactor by animateFloatAsState(
-        targetValue = if (style == SeekBarStyle.MULTI_WAVE && (isPlaying || dragging)) 1f else 0f,
+        targetValue = if (style == SeekBarStyle.MULTI_WAVE && isPlaying) 1f else 0f,
         animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
         label = "multiWaveAmp",
     )
-    val multiWavePhase1 = if (style == SeekBarStyle.MULTI_WAVE && isPlaying && !reduceAnimation) {
-        val transition = rememberInfiniteTransition(label = "multiWavePhase1")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2_600, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "multiWavePhase1Value",
-        )
-    } else {
-        null
+    // Persistent continuous phase accumulators for MULTI_WAVE: never snap back
+    // to 0 on pause/resume, smoothly decelerate while flattening, and stop the
+    // frame loop completely once flat (0 idle CPU while paused).
+    var multiWavePhase1 by remember { mutableFloatStateOf(0f) }
+    var multiWavePhase2 by remember { mutableFloatStateOf(0f) }
+    val latestMultiWaveAmp = rememberUpdatedState(multiWaveAmplitudeFactor)
+    val multiWaveLoopActive = style == SeekBarStyle.MULTI_WAVE &&
+        !reduceAnimation &&
+        (isPlaying || multiWaveAmplitudeFactor > 0.001f)
+    LaunchedEffect(multiWaveLoopActive) {
+        if (!multiWaveLoopActive) return@LaunchedEffect
+        var lastNanos = System.nanoTime()
+        val omega1 = (2.0 * PI / 2.6).toFloat()
+        val omega2 = (2.0 * PI / 3.7).toFloat()
+        while (true) {
+            withFrameNanos {
+                val now = System.nanoTime()
+                val dtSec = ((now - lastNanos).coerceIn(0L, MAX_FRAME_NANOS) / 1_000_000_000.0).toFloat()
+                lastNanos = now
+                val amp = latestMultiWaveAmp.value
+                multiWavePhase1 = SeekBarGeometry.advanceContinuousWavePhase(multiWavePhase1, dtSec, omega1, amp)
+                multiWavePhase2 = SeekBarGeometry.advanceContinuousWavePhase(multiWavePhase2, dtSec, omega2, amp)
+            }
+        }
     }
-    val multiWavePhase2 = if (style == SeekBarStyle.MULTI_WAVE && isPlaying && !reduceAnimation) {
-        val transition = rememberInfiniteTransition(label = "multiWavePhase2")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 3_700, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "multiWavePhase2Value",
-        )
-    } else {
-        null
+    // Material 3 LinearWavyProgressIndicator snaps its internal waveOffset to 0
+    // the moment waveSpeed transitions to 0.dp. Keep waveSpeed active across the
+    // 500ms amplitude-flattening animation on pause so the wave flattens smoothly
+    // in place with zero sideways jump, then turn waveSpeed off once flat.
+    var wavyMotionActive by remember { mutableStateOf(isPlaying) }
+    LaunchedEffect(style, isPlaying, reduceAnimation) {
+        if (style != SeekBarStyle.WAVY || reduceAnimation) {
+            wavyMotionActive = false
+        } else if (isPlaying) {
+            wavyMotionActive = true
+        } else {
+            delay(WAVY_PAUSE_SETTLE_GRACE_MS)
+            wavyMotionActive = false
+        }
     }
     // The sheen gets a minimum beat even when the switch resolves instantly —
     // a cached offset can land in a few hundred milliseconds — so its entry,
@@ -278,63 +293,88 @@ fun ThinSlider(
             val fillAlpha = if (dragging) activeColor.alpha else mixPulse?.alpha(activeColor.alpha) ?: activeColor.alpha
             val effectiveActive = activeColor.copy(alpha = fillAlpha)
             val strokePx = with(density) { (4.0f + 1.4f * dragProgress).dp.toPx() }
+            val thumbWPx = with(density) { (4.6f + 1.4f * dragProgress).dp.toPx() }
             val indicatorStroke = remember(strokePx) {
                 Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
             }
+            val effectiveFraction = (fraction * fillFactor).coerceIn(0f, 1f)
+            val alignedIndicatorProgress = SeekBarGeometry.wavyIndicatorProgress(
+                fraction = effectiveFraction,
+                widthPx = sliderWidthPx.toFloat(),
+                strokeWidthPx = strokePx,
+                thumbWidthPx = thumbWPx,
+            )
+            val latestIndicatorProgress = rememberUpdatedState(alignedIndicatorProgress)
+            val progressProvider = remember { { latestIndicatorProgress.value } }
+            val wavyAmplitudeProvider = remember(isPlaying) {
+                { p: Float ->
+                    if (isPlaying && p > 0.005f && p < 0.995f) 1f else 0f
+                }
+            }
             val wavyBoxHeight = activeHeight + 12.dp
+            // Offscreen inner layer lets BlendMode.Clear carve a crisp pill mask
+            // so semi-transparent wave/track ink never protrudes or double-blends
+            // behind the vertical handle, while vibrantChrome blends the unified
+            // result onto the artwork outside.
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(wavyBoxHeight)
-                    .vibrantChrome(vibrant),
+                    .vibrantChrome(vibrant)
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
                 contentAlignment = Alignment.Center,
             ) {
                 LinearWavyProgressIndicator(
-                    progress = { (fraction * fillFactor).coerceIn(0f, 1f) },
+                    progress = progressProvider,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(14.dp + (dragProgress * 3f).dp),
+                        .height(12.5.dp + (dragProgress * 3.0f).dp),
                     color = effectiveActive,
                     trackColor = inactiveColor,
                     stroke = indicatorStroke,
                     trackStroke = indicatorStroke,
-                    gapSize = if (fillFactor > 0.05f) 10.dp else 4.dp,
+                    gapSize = 0.dp,
                     stopSize = 4.dp,
-                    amplitude = { p ->
-                        if ((isPlaying || dragging) && p > 0.01f && p < 0.995f) 1f else 0f
-                    },
-                    wavelength = 30.dp,
-                    waveSpeed = if (isPlaying && !reduceAnimation) 20.dp else 0.dp,
+                    amplitude = wavyAmplitudeProvider,
+                    wavelength = 32.dp,
+                    waveSpeed = if (wavyMotionActive && !reduceAnimation) 18.dp else 0.dp,
                 )
-                // Overlay Automix transition window + Material 3 Expressive vertical pill handle.
+                // Overlay Automix transition window + flush Material 3 vertical pill handle.
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(wavyBoxHeight),
                 ) {
                     val centerY = size.height / 2f
-                    val barH = strokePx
                     drawTransitionWindowOverlay(
                         window = shownWindow,
                         windowAlpha = windowAlpha,
                         markerColor = markerColor,
-                        top = centerY - barH / 2f,
-                        trackHeight = barH,
-                        radius = CornerRadius(barH / 2f),
+                        top = centerY - strokePx / 2f,
+                        trackHeight = strokePx,
+                        radius = CornerRadius(strokePx / 2f),
                     )
                     if (fillFactor > 0.05f) {
-                        val thumbW = (3.8f + 1.0f * dragProgress).dp.toPx()
-                        val thumbH = (16.5f + 4.5f * dragProgress).dp.toPx().coerceAtMost(size.height)
-                        val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
-                        val thumbX = filledX.coerceIn(
-                            thumbW / 2f,
-                            (size.width - thumbW / 2f).coerceAtLeast(thumbW / 2f),
+                        val thumbH = (18.0f + 4.5f * dragProgress).dp.toPx().coerceAtMost(size.height)
+                        val thumbX = SeekBarGeometry.thumbCenterX(
+                            fraction = effectiveFraction,
+                            widthPx = size.width,
+                            thumbWidthPx = thumbWPx,
+                        )
+                        // Clear exact pill silhouette first so wave/track caps never
+                        // show a double-alpha seam underneath a translucent handle.
+                        drawRoundRect(
+                            color = Color.Transparent,
+                            topLeft = Offset(thumbX - thumbWPx / 2f, centerY - thumbH / 2f),
+                            size = Size(thumbWPx, thumbH),
+                            cornerRadius = CornerRadius(thumbWPx / 2f),
+                            blendMode = BlendMode.Clear,
                         )
                         drawRoundRect(
                             color = effectiveActive.copy(alpha = (effectiveActive.alpha * fillFactor).coerceIn(0f, 1f)),
-                            topLeft = Offset(thumbX - thumbW / 2f, centerY - thumbH / 2f),
-                            size = Size(thumbW, thumbH),
-                            cornerRadius = CornerRadius(thumbW / 2f),
+                            topLeft = Offset(thumbX - thumbWPx / 2f, centerY - thumbH / 2f),
+                            size = Size(thumbWPx, thumbH),
+                            cornerRadius = CornerRadius(thumbWPx / 2f),
                         )
                     }
                 }
@@ -345,11 +385,19 @@ fun ThinSlider(
                 SeekBarStyle.MULTI_WAVE -> activeHeight + 14.dp
                 else -> activeHeight + 10.dp
             }
+            val needsOffscreen = style == SeekBarStyle.DASHED
             Canvas(
                 Modifier
                     .fillMaxWidth()
                     .height(canvasHeight)
-                    .vibrantChrome(vibrant),
+                    .vibrantChrome(vibrant)
+                    .then(
+                        if (needsOffscreen) {
+                            Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 val cover = if (dragging) 0f else mixPulse?.cover ?: 0f
                 val base = value.coerceIn(0f, 1f)
@@ -387,8 +435,8 @@ fun ThinSlider(
                         fillFactor = fillFactor,
                         dragProgress = dragProgress,
                         waveAmpFactor = multiWaveAmplitudeFactor,
-                        phase1 = multiWavePhase1?.value ?: 0f,
-                        phase2 = multiWavePhase2?.value ?: 0f,
+                        phase1 = multiWavePhase1,
+                        phase2 = multiWavePhase2,
                         activeColor = effectiveActive,
                         inactiveColor = inactiveColor,
                         shownWindow = shownWindow,
@@ -524,6 +572,12 @@ fun ThinSlider(
         }
     }
 }
+
+/**
+ * Longer than Material 3's 500ms DecreasingAmplitudeAnimationSpec so the wave
+ * finishes flattening completely to 0 before waveSpeed drops to 0.dp.
+ */
+private const val WAVY_PAUSE_SETTLE_GRACE_MS = 650L
 
 private const val SHEEN_BAND_FRACTION = 0.34f
 
@@ -670,7 +724,8 @@ private fun DrawScope.drawMultiWaveSeekBar(
 
 /**
  * SantopimediaControl3.5's signature capsule + tall vertical marker + fixed-grid
- * aligned rounded dashes for the unplayed track.
+ * aligned rounded dashes for the unplayed track, trimmed cleanly right against
+ * the vertical marker so dashes never crawl and never leave a wide blank hole.
  */
 private fun DrawScope.drawDashedCapsuleSeekBar(
     fraction: Float,
@@ -685,53 +740,59 @@ private fun DrawScope.drawDashedCapsuleSeekBar(
     val centerY = size.height / 2f
     val trackH = (4.6f + 2.2f * dragProgress).dp.toPx()
     val r = trackH / 2f
-    val markerW = (3.4f + 1.1f * dragProgress).dp.toPx()
-    val markerH = (15.0f + 4.0f * dragProgress).dp.toPx().coerceAtMost(size.height)
-    val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
+    val markerW = (4.0f + 1.2f * dragProgress).dp.toPx()
+    val markerH = (16.0f + 4.0f * dragProgress).dp.toPx().coerceAtMost(size.height)
+    val effectiveFraction = (fraction * fillFactor).coerceIn(0f, 1f)
+    val markerX = SeekBarGeometry.thumbCenterX(effectiveFraction, size.width, markerW)
+    val markerRight = (markerX + markerW / 2f).coerceAtMost(size.width)
 
-    // Unplayed: fixed-grid aligned rounded dashes (never crawls as progress advances)
-    val dashW = (r * 3.4f).coerceAtLeast(7.dp.toPx())
-    val dashGap = (r * 2.6f).coerceAtLeast(5.5.dp.toPx())
+    // Unplayed: fixed-grid rounded dashes trimmed flush at the marker's right edge.
+    val dashW = 6.5.dp.toPx()
+    val dashGap = 3.5.dp.toPx()
     val dashH = (trackH * 0.72f).coerceAtLeast(2.6.dp.toPx())
     val dashR = dashH / 2f
-    val step = dashW + dashGap
-    val unplayedStart = (filledX + markerW * 0.85f).coerceAtMost(size.width)
-    if (unplayedStart < size.width) {
-        val offsetInCell = unplayedStart % step
-        var dashX = if (offsetInCell < 0.5f) unplayedStart else unplayedStart + (step - offsetInCell)
-        while (dashX + dashW <= size.width) {
-            val midFraction = (dashX + dashW * 0.5f) / size.width
-            val inWindow = shownWindow != null && windowAlpha > 0f && midFraction in shownWindow
-            val dashColor = if (inWindow) {
-                markerColor.copy(alpha = (markerColor.alpha * windowAlpha).coerceIn(inactiveColor.alpha, 1f))
-            } else {
-                inactiveColor.copy(alpha = (inactiveColor.alpha * 1.25f).coerceAtMost(0.55f))
-            }
-            drawRoundRect(
-                color = dashColor,
-                topLeft = Offset(dashX, centerY - dashR),
-                size = Size(dashW, dashH),
-                cornerRadius = CornerRadius(dashR),
-            )
-            dashX += step
+    val segments = SeekBarGeometry.computeDashedSegments(
+        unplayedStartX = markerRight,
+        widthPx = size.width,
+        dashWidthPx = dashW,
+        dashGapPx = dashGap,
+        minSegmentWidthPx = 1.2.dp.toPx(),
+    )
+    for (seg in segments) {
+        val midFraction = ((seg.left + seg.right) * 0.5f) / size.width
+        val inWindow = shownWindow != null && windowAlpha > 0f && midFraction in shownWindow
+        val dashColor = if (inWindow) {
+            markerColor.copy(alpha = (markerColor.alpha * windowAlpha).coerceIn(inactiveColor.alpha, 1f))
+        } else {
+            inactiveColor.copy(alpha = (inactiveColor.alpha * 1.25f).coerceAtMost(0.55f))
         }
+        val radius = min(dashR, seg.width / 2f)
+        drawRoundRect(
+            color = dashColor,
+            topLeft = Offset(seg.left, centerY - dashR),
+            size = Size(seg.width, dashH),
+            cornerRadius = CornerRadius(radius),
+        )
     }
 
-    // Played capsule bar
-    if (filledX > 0.5f) {
+    // Played capsule bar stopping at the marker centerline (never protrudes past the right edge).
+    if (markerX > 0.5f && fillFactor > 0.01f) {
         drawRoundRect(
             color = activeColor,
             topLeft = Offset(0f, centerY - r),
-            size = Size(max(filledX, trackH * fillFactor).coerceAtMost(size.width), trackH),
+            size = Size(markerX.coerceAtMost(size.width), trackH),
             cornerRadius = CornerRadius(r),
         )
     }
 
-    // Crisp vertical pill playhead marker
+    // Crisp vertical pill playhead marker with clear cutout underneath to avoid double-alpha seam.
     if (fillFactor > 0.05f) {
-        val markerX = filledX.coerceIn(
-            markerW / 2f,
-            (size.width - markerW / 2f).coerceAtLeast(markerW / 2f),
+        drawRoundRect(
+            color = Color.Transparent,
+            topLeft = Offset(markerX - markerW / 2f, centerY - markerH / 2f),
+            size = Size(markerW, markerH),
+            cornerRadius = CornerRadius(markerW / 2f),
+            blendMode = BlendMode.Clear,
         )
         drawRoundRect(
             color = activeColor.copy(alpha = (activeColor.alpha * fillFactor).coerceIn(0f, 1f)),
@@ -743,7 +804,7 @@ private fun DrawScope.drawDashedCapsuleSeekBar(
 }
 
 /**
- * Forward arrow tip (→) at the playhead with fixed-grid aligned circular dots
+ * Forward arrow tip (→) at the playhead with tight fixed-grid circular dots
  * across the unplayed track (inspired by SantopimediaControl3.5's dotted + arrow style).
  */
 private fun DrawScope.drawDottedArrowSeekBar(
@@ -759,37 +820,41 @@ private fun DrawScope.drawDottedArrowSeekBar(
     val centerY = size.height / 2f
     val trackH = (4.2f + 1.8f * dragProgress).dp.toPx()
     val r = trackH / 2f
-    val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
+    val effectiveFraction = (fraction * fillFactor).coerceIn(0f, 1f)
     val arrowSize = (5.4f + 1.5f * dragProgress).dp.toPx()
     val arrowStroke = (2.6f + 0.8f * dragProgress).dp.toPx()
+    val filledX = (size.width * effectiveFraction).coerceIn(0f, size.width)
+    val tipX = filledX.coerceIn(arrowSize, (size.width - arrowStroke * 0.5f).coerceAtLeast(arrowSize))
+    val tipRightEdge = (tipX + arrowStroke * 0.5f).coerceAtMost(size.width)
 
-    // Unplayed: grid-aligned circular dots
-    val dotR = (r * 0.78f).coerceAtLeast(1.7.dp.toPx())
-    val dotStep = (dotR * 4.4f).coerceAtLeast(7.5.dp.toPx())
-    val dotsStart = (filledX + arrowSize * 0.9f).coerceAtMost(size.width)
-    if (dotsStart < size.width - dotR) {
-        val offsetInCell = dotsStart % dotStep
-        var dotX = if (offsetInCell < 0.5f) dotsStart else dotsStart + (dotStep - offsetInCell)
-        while (dotX < size.width - dotR) {
-            val dotFrac = dotX / size.width
-            val inWindow = shownWindow != null && windowAlpha > 0f && dotFrac in shownWindow
-            val dotColor = if (inWindow) {
-                markerColor.copy(alpha = (markerColor.alpha * windowAlpha).coerceIn(inactiveColor.alpha, 1f))
-            } else {
-                inactiveColor.copy(alpha = (inactiveColor.alpha * 1.35f).coerceAtMost(0.60f))
-            }
-            drawCircle(
-                color = dotColor,
-                radius = dotR,
-                center = Offset(dotX, centerY),
-            )
-            dotX += dotStep
+    // Unplayed: tight fixed-grid circular dots right after the arrow tip.
+    val dotR = 1.55.dp.toPx()
+    val dotStep = 5.0.dp.toPx()
+    val dotCenters = SeekBarGeometry.computeDottedCenters(
+        tipRightEdgeX = tipRightEdge,
+        widthPx = size.width,
+        dotRadiusPx = dotR,
+        dotStepPx = dotStep,
+        minClearancePx = 1.0.dp.toPx(),
+    )
+    for (dotX in dotCenters) {
+        val dotFrac = dotX / size.width
+        val inWindow = shownWindow != null && windowAlpha > 0f && dotFrac in shownWindow
+        val dotColor = if (inWindow) {
+            markerColor.copy(alpha = (markerColor.alpha * windowAlpha).coerceIn(inactiveColor.alpha, 1f))
+        } else {
+            inactiveColor.copy(alpha = (inactiveColor.alpha * 1.35f).coerceAtMost(0.60f))
         }
+        drawCircle(
+            color = dotColor,
+            radius = dotR,
+            center = Offset(dotX, centerY),
+        )
     }
 
-    // Played solid bar leading cleanly into the arrow shaft
-    val barEnd = (filledX - arrowSize * 0.15f).coerceAtLeast(0f)
-    if (barEnd > 0.5f) {
+    // Played solid bar tucked strictly behind the arrow apex (never protrudes past →).
+    val barEnd = (tipX - arrowStroke * 0.65f).coerceAtLeast(0f)
+    if (barEnd > 0.5f && fillFactor > 0.01f) {
         drawRoundRect(
             color = activeColor,
             topLeft = Offset(0f, centerY - r),
@@ -800,7 +865,6 @@ private fun DrawScope.drawDottedArrowSeekBar(
 
     // Forward-pointing rounded chevron/arrow tip
     if (fillFactor > 0.05f) {
-        val tipX = filledX.coerceIn(arrowSize, (size.width - arrowStroke * 0.5f).coerceAtLeast(arrowSize))
         val tipColor = activeColor.copy(alpha = (activeColor.alpha * fillFactor).coerceIn(0f, 1f))
         drawLine(
             color = tipColor,
