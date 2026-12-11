@@ -32,6 +32,7 @@ import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.AudioRouting
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator
+import com.music.bitchord.playback.audio.UnsyncedLyricsAudioAligner
 import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.playback.audio.bitperfect.DacVolume
 import com.music.bitchord.playback.cast.CastController
@@ -67,6 +68,12 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
     override val autoMixVisualState get() = AutoMixVisualFeed.state
 
+    override val unsyncedLyricAnchors get() = UnsyncedLyricsAudioAligner.anchors
+
+    override fun setUnsyncedLyricsPanelVisible(visible: Boolean) {
+        UnsyncedLyricsAudioAligner.setLyricsPanelVisible(visible)
+    }
+
     override fun onAutoMixScrubIntent() = AutoMixVisualFeed.cancel()
 
     @Composable
@@ -94,6 +101,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val hideStatusBar get() = AppSettings.hideStatusBarInPlayer
         override val lastPlayerScreen get() = AppSettings.lastPlayerScreen
         override val playerTheme get() = AppSettings.playerTheme
+        override val seekBarStyle get() = AppSettings.seekBarStyle
         override val lyricsBlur get() = AppSettings.lyricsBlur
         override val lyricsOffsetMs get() = AppSettings.lyricsOffsetMs
         override val autoAcousticLyricsOffsetMs get() = AppSettings.autoAcousticLyricsOffsetMs

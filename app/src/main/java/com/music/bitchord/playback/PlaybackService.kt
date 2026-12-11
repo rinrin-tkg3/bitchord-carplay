@@ -77,6 +77,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.guava.future
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.audio.UnsyncedLyricsAudioAligner
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.CastPlayback
 import com.music.bitchord.playback.cast.CastSink
@@ -999,11 +1000,22 @@ class PlaybackService : MediaLibraryService() {
     private var serviceLyricsJob: Job? = null
     private var serviceLyricsMediaId: String? = null
     private var serviceLyrics: List<LyricLine>? = null
-    private var lastPublishedSubtitle: String? = null
     private var lastPublishedWidgetLyric: String = ""
     private var lastPublishedWidgetNextLyric: String = ""
     private var lastPublishedWidgetShowLyrics: Boolean = false
     private var lyricsTickerJob: Job? = null
+
+    private data class SessionMetadataOverlay(
+        val title: String? = null,
+        val artist: String? = null,
+        val albumTitle: String? = null,
+    )
+
+    @Volatile
+    private var activeMetadataOverlay: SessionMetadataOverlay? = null
+    private var marqueeTickerJob: Job? = null
+    private var marqueeTick: Int = 0
+    private var marqueeMediaId: String? = null
 
     /**
      * Everything the service books against the player it is currently on.
@@ -1090,6 +1102,8 @@ class PlaybackService : MediaLibraryService() {
             // refreshing it. Discord's countdown runs on its own clock from the
             // timestamps it was given, so a presence left up while paused goes
             // on advancing through a song that has stopped — and finishes it.
+            UnsyncedLyricsAudioAligner.onPlaybackStateChanged(isPlaying)
+            updateCarMarquee(resetTick = false)
             if (isPlaying) {
                 pushDiscordPresence(exoPlayer)
                 val currentMediaId = song?.videoId
@@ -1160,6 +1174,7 @@ class PlaybackService : MediaLibraryService() {
                 invalidateQueueUndo()
                 lastSeekAt = SystemClock.elapsedRealtime()
                 MicLyricsLatencyCalibrator.onPlaybackSeekOrReset()
+                UnsyncedLyricsAudioAligner.onPlaybackSeekOrReset()
                 if (exoPlayer.isPlaying) pushDiscordPresence(exoPlayer)
                 updateLiveLyrics()
                 // The watch extrapolates its progress ring from the last
@@ -1189,6 +1204,10 @@ class PlaybackService : MediaLibraryService() {
                 swappingMediaId = null
                 return
             }
+
+            // Prime loudness with the new mediaId immediately before anything else on
+            // the main thread runs so the DSP audio thread snaps on sample 0.
+            activeLoudness().track(mediaItem?.mediaId, nextMediaIdOf(exoPlayer))
 
             // A receiver, if it is the speaker, is put on whatever became
             // current — or it is the one that moved, and this is the phone
@@ -2003,16 +2022,9 @@ class PlaybackService : MediaLibraryService() {
                 if (player?.currentMediaItem?.mediaId == id) publishLoudnessFor(id)
             }
         }
-        scope.launch(Dispatchers.IO) {
-            loudnessStore.preload()
-            withContext(Dispatchers.Main) {
-                val current = player?.currentMediaItem
-                if (current != null) {
-                    publishLoudnessFor(current.mediaId)
-                    scheduleLocalLoudnessScan(current)
-                }
-            }
-        }
+        // Preload persisted loudness figures synchronously (~1-2 ms JSON read) BEFORE
+        // restoring the queue so the very first track starts levelled from sample 0.
+        loudnessStore.preload()
 
         AppSettings.audioSessionId.value = exoPlayer.audioSessionId
         applySettings(exoPlayer)
@@ -2150,7 +2162,11 @@ class PlaybackService : MediaLibraryService() {
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         cast = speakers,
         onShuffleRequest = ::toggleShuffleFromSession,
-    ) { lastPublishedSubtitle }
+        onUpcomingTrackIntent = { mediaId, nextMediaId ->
+            if (mediaId != null) activeLoudness().track(mediaId, nextMediaId)
+        },
+        getMetadataOverlay = { activeMetadataOverlay },
+    )
 
     /**
      * Moves the controller-visible facade to the new deck. MediaSession keeps
@@ -4696,6 +4712,7 @@ class PlaybackService : MediaLibraryService() {
         // onMediaItemTransition, and [adoptPlayer] calls this handler by hand.
         publishWidgetState()
         loadLyricsForCurrentTrack()
+        updateCarMarquee(resetTick = true)
         if (exoPlayer.isPlaying) startLyricsTicker()
     }
 
@@ -8301,15 +8318,43 @@ class PlaybackService : MediaLibraryService() {
         scope.launch {
             combine(
                 AppSettings.widgetLyrics,
-                AppSettings.lockScreenLyrics,
                 AppSettings.lyricsOffsetMs,
                 AppSettings.autoAcousticLyricsOffsetMs,
-            ) { widget, lockScreen, manualOffset, autoOffset ->
-                listOf(widget, lockScreen, manualOffset, autoOffset)
+                AppSettings.unsyncedLyricsAutoScroll,
+                AppSettings.unsyncedLyricsAudioSync,
+            ) { widget, manualOffset, autoOffset, autoScroll, audioSync ->
+                listOf(widget, manualOffset, autoOffset, autoScroll, audioSync)
             }
                 .drop(1)
                 .collect {
                     updateLiveLyrics()
+                    val currentPlayer = player
+                    val currentSong = currentPlayer?.currentMediaItem?.toSong()
+                    if (currentSong != null) {
+                        val durationMs = currentPlayer.duration.takeIf { it > 0L } ?: currentSong.durationMillis()
+                        UnsyncedLyricsAudioAligner.setActiveTrack(
+                            trackId = currentSong.videoId,
+                            title = currentSong.title,
+                            artist = currentSong.artist,
+                            lines = if (serviceLyricsMediaId == currentSong.videoId) serviceLyrics else null,
+                            durationMs = durationMs,
+                        )
+                    }
+                }
+        }
+        scope.launch {
+            combine(
+                AppSettings.carMetadataMarquee,
+                AppSettings.carMarqueeMaxChars,
+                AppSettings.carMarqueeSpeedMs,
+                AppSettings.carMarqueeBluetoothOnly,
+                AudioOutputStatus.current.map { it.routeKind == AudioRouting.Kind.BLUETOOTH }.distinctUntilChanged(),
+            ) { enabled, maxChars, speedMs, btOnly, btConnected ->
+                listOf(enabled, maxChars, speedMs, btOnly, btConnected)
+            }
+                .drop(1)
+                .collect {
+                    restartCarMarqueeIfSpeedChanged()
                 }
         }
         scope.launch {
@@ -8518,11 +8563,20 @@ class PlaybackService : MediaLibraryService() {
         localLoudnessScanJob?.cancel()
         if (!isLoudnessActiveForCurrentRoute()) return
         val exoPlayer = player
-        val nextItem = exoPlayer?.let { p ->
-            val nextIdx = p.nextMediaItemIndex
-            if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until p.mediaItemCount) p.getMediaItemAt(nextIdx) else null
+        val upcomingItems = buildList {
+            if (exoPlayer != null) {
+                val curIdx = exoPlayer.currentMediaItemIndex
+                if (curIdx != C.INDEX_UNSET) {
+                    for (offset in 1..2) {
+                        val idx = curIdx + offset
+                        if (idx in 0 until exoPlayer.mediaItemCount) {
+                            add(exoPlayer.getMediaItemAt(idx))
+                        }
+                    }
+                }
+            }
         }
-        val candidates = listOfNotNull(currentItem, nextItem)
+        val candidates = (listOfNotNull(currentItem) + upcomingItems)
             .distinctBy { it.mediaId }
             .filter { it.mediaId.isNotBlank() && resolvedLoudnessDb(it.mediaId) == null }
         if (candidates.isEmpty()) return
@@ -8933,6 +8987,10 @@ class PlaybackService : MediaLibraryService() {
         castPlayback.release()
         closeAudioEffectSession()
         MicLyricsLatencyCalibrator.onLocalPlaybackStateChanged(false)
+        UnsyncedLyricsAudioAligner.onPlaybackStateChanged(false)
+        marqueeTickerJob?.cancel()
+        marqueeTickerJob = null
+        activeMetadataOverlay = null
         bluetoothTracker.stop()
         audioManager?.unregisterAudioDeviceCallback(outputDeviceCallback)
         partySync?.stop()
@@ -8951,7 +9009,6 @@ class PlaybackService : MediaLibraryService() {
         serviceLyricsJob = null
         serviceLyricsMediaId = null
         serviceLyrics = null
-        lastPublishedSubtitle = null
         lastPublishedWidgetLyric = ""
         lastPublishedWidgetNextLyric = ""
         lastPublishedWidgetShowLyrics = false
@@ -9041,6 +9098,7 @@ class PlaybackService : MediaLibraryService() {
             serviceLyricsJob = null
             serviceLyricsMediaId = null
             serviceLyrics = null
+            UnsyncedLyricsAudioAligner.setActiveTrack(null, "", "", null, 0L)
             stopLyricsTicker()
             return
         }
@@ -9050,6 +9108,7 @@ class PlaybackService : MediaLibraryService() {
             serviceLyricsJob = null
             serviceLyricsMediaId = null
             serviceLyrics = null
+            UnsyncedLyricsAudioAligner.setActiveTrack(null, "", "", null, 0L)
             stopLyricsTicker()
             return
         }
@@ -9060,6 +9119,7 @@ class PlaybackService : MediaLibraryService() {
             serviceLyricsJob = null
             serviceLyrics = null
             serviceLyricsMediaId = currentSong.videoId
+            UnsyncedLyricsAudioAligner.setActiveTrack(null, "", "", null, 0L)
             updateLiveLyrics()
         }
 
@@ -9100,6 +9160,13 @@ class PlaybackService : MediaLibraryService() {
                 if (player?.currentMediaItem?.mediaId != targetVideoId) return@withContext
                 serviceLyricsMediaId = targetVideoId
                 serviceLyrics = lines
+                UnsyncedLyricsAudioAligner.setActiveTrack(
+                    trackId = targetVideoId,
+                    title = currentSong.title,
+                    artist = currentSong.artist,
+                    lines = lines,
+                    durationMs = player?.duration?.takeIf { it > 0L } ?: trackDurationMs,
+                )
                 updateLiveLyrics()
                 if (player?.isPlaying == true) {
                     startLyricsTicker()
@@ -9140,27 +9207,11 @@ class PlaybackService : MediaLibraryService() {
             ?: currentSong?.durationMillis()
             ?: 0L
 
+        val anchors = currentSong?.let { UnsyncedLyricsAudioAligner.anchorsFor(it.videoId) }.orEmpty()
         val preview = if (!lines.isNullOrEmpty()) {
-            currentAndNextLyricLines(lines, adjustedPos, durationMs)
+            currentAndNextLyricLines(lines, adjustedPos, durationMs, anchors)
         } else {
             null
-        }
-
-        // Lock Screen / AOD / Media Notification live lyric line ("♪ <line>") while playing;
-        // null restores the track's real artist name in SessionPlayer.getMediaMetadata().
-        val lockScreenText = if (
-            AppSettings.lockScreenLyrics.value &&
-            exoPlayer?.isPlaying == true &&
-            preview != null &&
-            preview.current.isNotBlank()
-        ) {
-            "♪ ${preview.current}"
-        } else {
-            null
-        }
-        if (lockScreenText != lastPublishedSubtitle) {
-            lastPublishedSubtitle = lockScreenText
-            sessionFacade?.refreshMetadata()
         }
 
         // Home Screen Widgets (4×2 wide, 2×2 compact, 4×1 pill): preserve the
@@ -9190,6 +9241,119 @@ class PlaybackService : MediaLibraryService() {
                     MediaWidget.refreshLyrics(this)
                 }
             }
+        }
+    }
+
+    private fun shouldRunCarMarquee(): Boolean {
+        if (!AppSettings.carMetadataMarquee.value) return false
+        if (player?.isPlaying != true) return false
+        if (AppSettings.carMarqueeBluetoothOnly.value &&
+            AudioOutputStatus.current.value.routeKind != AudioRouting.Kind.BLUETOOTH
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun restartCarMarqueeIfSpeedChanged() {
+        marqueeTickerJob?.cancel()
+        marqueeTickerJob = null
+        updateCarMarquee(resetTick = true)
+    }
+
+    private fun updateCarMarquee(resetTick: Boolean) {
+        val exoPlayer = player
+        val song = exoPlayer?.currentMediaItem?.toSong()
+        if (song == null || !shouldRunCarMarquee()) {
+            marqueeTickerJob?.cancel()
+            marqueeTickerJob = null
+            if (activeMetadataOverlay != null) {
+                activeMetadataOverlay = null
+                sessionFacade?.refreshMetadata()
+            }
+            return
+        }
+
+        val maxChars = AppSettings.carMarqueeMaxChars.value
+        val rawTitle = song.title
+        val rawArtist = song.artist
+        val rawAlbum = song.albumName.orEmpty()
+        val scrollTitle = MetadataMarquee.needsScroll(rawTitle, maxChars)
+        val scrollArtist = MetadataMarquee.needsScroll(rawArtist, maxChars)
+        val scrollAlbum = MetadataMarquee.needsScroll(rawAlbum, maxChars)
+
+        if (!scrollTitle && !scrollArtist && !scrollAlbum) {
+            marqueeTickerJob?.cancel()
+            marqueeTickerJob = null
+            if (activeMetadataOverlay != null) {
+                activeMetadataOverlay = null
+                sessionFacade?.refreshMetadata()
+            }
+            return
+        }
+
+        if (resetTick || marqueeMediaId != song.videoId) {
+            marqueeMediaId = song.videoId
+            marqueeTick = 0
+        }
+
+        publishMarqueeTick(rawTitle, rawArtist, rawAlbum, scrollTitle, scrollArtist, scrollAlbum, maxChars)
+
+        if (marqueeTickerJob?.isActive != true) {
+            marqueeTickerJob = scope.launch(Dispatchers.Main) {
+                while (isActive) {
+                    delay(AppSettings.carMarqueeSpeedMs.value.coerceIn(250L, 1_000L))
+                    if (!shouldRunCarMarquee()) {
+                        if (activeMetadataOverlay != null) {
+                            activeMetadataOverlay = null
+                            sessionFacade?.refreshMetadata()
+                        }
+                        break
+                    }
+                    val activeSong = player?.currentMediaItem?.toSong() ?: break
+                    val limit = AppSettings.carMarqueeMaxChars.value
+                    val t = activeSong.title
+                    val a = activeSong.artist
+                    val al = activeSong.albumName.orEmpty()
+                    val st = MetadataMarquee.needsScroll(t, limit)
+                    val sa = MetadataMarquee.needsScroll(a, limit)
+                    val sal = MetadataMarquee.needsScroll(al, limit)
+                    if (!st && !sa && !sal) {
+                        if (activeMetadataOverlay != null) {
+                            activeMetadataOverlay = null
+                            sessionFacade?.refreshMetadata()
+                        }
+                        break
+                    }
+                    if (marqueeMediaId != activeSong.videoId) {
+                        marqueeMediaId = activeSong.videoId
+                        marqueeTick = 0
+                    } else {
+                        marqueeTick++
+                    }
+                    publishMarqueeTick(t, a, al, st, sa, sal, limit)
+                }
+            }
+        }
+    }
+
+    private fun publishMarqueeTick(
+        rawTitle: String,
+        rawArtist: String,
+        rawAlbum: String,
+        scrollTitle: Boolean,
+        scrollArtist: Boolean,
+        scrollAlbum: Boolean,
+        maxChars: Int,
+    ) {
+        val nextOverlay = SessionMetadataOverlay(
+            title = if (scrollTitle) MetadataMarquee.windowAt(rawTitle, maxChars, marqueeTick) else null,
+            artist = if (scrollArtist) MetadataMarquee.windowAt(rawArtist, maxChars, marqueeTick) else null,
+            albumTitle = if (scrollAlbum) MetadataMarquee.windowAt(rawAlbum, maxChars, marqueeTick) else null,
+        )
+        if (nextOverlay != activeMetadataOverlay) {
+            activeMetadataOverlay = nextOverlay
+            sessionFacade?.refreshMetadata()
         }
     }
 
@@ -9242,7 +9406,9 @@ class PlaybackService : MediaLibraryService() {
         private val onQueueUndoRouteChanged: () -> Unit,
         /** Flips the app's own shuffle — the queue edit in [QueueShuffle]. */
         private val onShuffleRequest: () -> Unit,
-        private val getSubtitle: () -> String?,
+        /** Primes loudness with the upcoming mediaId BEFORE ExoPlayer decodes sample 0. */
+        private val onUpcomingTrackIntent: (mediaId: String?, nextMediaId: String?) -> Unit,
+        private val getMetadataOverlay: () -> SessionMetadataOverlay?,
     ) : ForwardingPlayer(player), CastSink {
 
         // The listeners registered through this wrapper, kept so the receiver's
@@ -9742,6 +9908,14 @@ class PlaybackService : MediaLibraryService() {
                 castPrevious()
                 return
             }
+            if (wrappedPlayer.currentPosition <= wrappedPlayer.maxSeekToPreviousPosition) {
+                val prevIdx = wrappedPlayer.previousMediaItemIndex
+                if (prevIdx != C.INDEX_UNSET && prevIdx in 0 until wrappedPlayer.mediaItemCount) {
+                    val prevId = wrappedPlayer.getMediaItemAt(prevIdx).mediaId
+                    val nextId = wrappedPlayer.currentMediaItem?.mediaId
+                    onUpcomingTrackIntent(prevId, nextId)
+                }
+            }
             super.seekToPrevious()
         }
 
@@ -9759,12 +9933,22 @@ class PlaybackService : MediaLibraryService() {
         override fun seekToDefaultPosition(mediaItemIndex: Int) {
             if (locked()) return
             onAutoMixInterruptingIntent()
+            if (mediaItemIndex in 0 until wrappedPlayer.mediaItemCount) {
+                val targetId = wrappedPlayer.getMediaItemAt(mediaItemIndex).mediaId
+                val nextId = if (mediaItemIndex + 1 < wrappedPlayer.mediaItemCount) {
+                    wrappedPlayer.getMediaItemAt(mediaItemIndex + 1).mediaId
+                } else {
+                    null
+                }
+                onUpcomingTrackIntent(targetId, nextId)
+            }
             super.seekToDefaultPosition(mediaItemIndex)
         }
 
         override fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean) {
             if (locked()) return
             onAutoMixInterruptingIntent()
+            onUpcomingTrackIntent(mediaItems.firstOrNull()?.mediaId, mediaItems.getOrNull(1)?.mediaId)
             super.setMediaItems(mediaItems, resetPosition)
         }
 
@@ -9775,6 +9959,11 @@ class PlaybackService : MediaLibraryService() {
         ) {
             if (locked()) return
             onAutoMixInterruptingIntent()
+            val targetIdx = startIndex.coerceIn(0, (mediaItems.size - 1).coerceAtLeast(0))
+            onUpcomingTrackIntent(
+                mediaItems.getOrNull(targetIdx)?.mediaId,
+                mediaItems.getOrNull(targetIdx + 1)?.mediaId,
+            )
             super.setMediaItems(mediaItems, startIndex, startPositionMs)
         }
 
@@ -9839,15 +10028,12 @@ class PlaybackService : MediaLibraryService() {
 
         override fun getMediaMetadata(): MediaMetadata {
             val base = wrappedPlayer.mediaMetadata
-            val lyric = getSubtitle()
-            return if (!lyric.isNullOrBlank()) {
-                base.buildUpon()
-                    .setArtist(lyric)
-                    .setSubtitle(lyric)
-                    .build()
-            } else {
-                base
-            }
+            val overlay = getMetadataOverlay() ?: return base
+            return base.buildUpon().apply {
+                overlay.title?.let { setTitle(it); setDisplayTitle(it) }
+                overlay.artist?.let { setArtist(it) }
+                overlay.albumTitle?.let { setAlbumTitle(it) }
+            }.build()
         }
 
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
@@ -9862,6 +10048,13 @@ class PlaybackService : MediaLibraryService() {
                 cast.seekTo(positionMs)
                 return
             }
+            val targetId = wrappedPlayer.getMediaItemAt(mediaItemIndex).mediaId
+            val nextId = if (mediaItemIndex + 1 < wrappedPlayer.mediaItemCount) {
+                wrappedPlayer.getMediaItemAt(mediaItemIndex + 1).mediaId
+            } else {
+                null
+            }
+            onUpcomingTrackIntent(targetId, nextId)
             if (mediaItemIndex <= wrappedPlayer.currentMediaItemIndex) {
                 wrappedPlayer.seekTo(mediaItemIndex, positionMs)
                 return
@@ -9904,6 +10097,15 @@ class PlaybackService : MediaLibraryService() {
                 castPrevious()
                 return
             }
+            if (wrappedPlayer.currentPosition <= wrappedPlayer.maxSeekToPreviousPosition) {
+                val prevIdx = wrappedPlayer.previousMediaItemIndex
+                if (prevIdx != C.INDEX_UNSET && prevIdx in 0 until wrappedPlayer.mediaItemCount) {
+                    onUpcomingTrackIntent(
+                        wrappedPlayer.getMediaItemAt(prevIdx).mediaId,
+                        wrappedPlayer.currentMediaItem?.mediaId,
+                    )
+                }
+            }
             wrappedPlayer.seekToPrevious()
         }
 
@@ -9911,6 +10113,15 @@ class PlaybackService : MediaLibraryService() {
             if (locked()) return
             onUserIntent()
             crossfade.onSkipRequested()
+            val nextIdx = wrappedPlayer.nextMediaItemIndex
+            if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until wrappedPlayer.mediaItemCount) {
+                val afterNext = if (nextIdx + 1 < wrappedPlayer.mediaItemCount) {
+                    wrappedPlayer.getMediaItemAt(nextIdx + 1).mediaId
+                } else {
+                    null
+                }
+                onUpcomingTrackIntent(wrappedPlayer.getMediaItemAt(nextIdx).mediaId, afterNext)
+            }
             wrappedPlayer.seekToNextMediaItem()
         }
 
@@ -9918,6 +10129,15 @@ class PlaybackService : MediaLibraryService() {
             if (locked()) return
             onUserIntent()
             crossfade.onSkipRequested()
+            val nextIdx = wrappedPlayer.nextMediaItemIndex
+            if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until wrappedPlayer.mediaItemCount) {
+                val afterNext = if (nextIdx + 1 < wrappedPlayer.mediaItemCount) {
+                    wrappedPlayer.getMediaItemAt(nextIdx + 1).mediaId
+                } else {
+                    null
+                }
+                onUpcomingTrackIntent(wrappedPlayer.getMediaItemAt(nextIdx).mediaId, afterNext)
+            }
             wrappedPlayer.seekToNext()
         }
     }

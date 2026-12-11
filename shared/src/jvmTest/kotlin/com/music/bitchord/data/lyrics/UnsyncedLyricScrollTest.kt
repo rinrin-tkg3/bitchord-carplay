@@ -113,4 +113,68 @@ class UnsyncedLyricScrollTest {
 
         assertNull(currentAndNextLyricLines(emptyList(), 0L, 120_000L))
     }
+
+    @Test
+    fun `normalizeLyricForMatch folds katakana, strips prolonged mark, and folds full width characters`() {
+        assertEquals("めろでぃabc123", normalizeLyricForMatch("メロディー ＡＢＣ 123!!"))
+    }
+
+    @Test
+    fun `matchTranscribedTextToLyricLine locks onto imperfect vocal transcription and picks nearest chorus`() {
+        val lines = listOf(
+            LyricLine(0L, "[Verse 1]"),
+            LyricLine(0L, "夜明けの街を一人歩いてた"),
+            LyricLine(0L, "君の名前を呼んでみたんだ"),
+            LyricLine(0L, "届かない声だけが響くよ"),
+            LyricLine(0L, "[Verse 2]"),
+            LyricLine(0L, "季節が巡り風が冷たくて"),
+            LyricLine(0L, "君の名前を呼んでみたんだ"),
+            LyricLine(0L, "また明日ねと笑った記憶"),
+        )
+
+        // Approximate katakana/hiragana transcription without kanji near Verse 1 -> picks index 2
+        val firstChorus = matchTranscribedTextToLyricLine(
+            lines = lines,
+            heardText = "きみのなまえをよんでみた",
+            suggestedIndex = 2,
+            expectedLineIndex = 2,
+        )
+        assertNotNull(firstChorus)
+        assertEquals(2, firstChorus.lineIndex)
+
+        // Same repeated chorus later in song (expectedLineIndex = 6) -> picks index 6
+        val secondChorus = matchTranscribedTextToLyricLine(
+            lines = lines,
+            heardText = "君の名前を呼んでみた",
+            suggestedIndex = null,
+            expectedLineIndex = 6,
+        )
+        assertNotNull(secondChorus)
+        assertEquals(6, secondChorus.lineIndex)
+    }
+
+    @Test
+    fun `estimateUnsyncedLineIndexWithAnchors interpolates between anchors and merges monotonically`() {
+        val lines = (0..10).map { i -> LyricLine(0L, "Line number $i of the song") }
+        val anchors = mergeUnsyncedAnchors(
+            listOf(UnsyncedLyricAnchor(lineIndex = 2, positionMs = 30_000L)),
+            UnsyncedLyricAnchor(lineIndex = 6, positionMs = 70_000L),
+        )
+        assertEquals(2, anchors.size)
+        // Midpoint between (line 2 @ 30s) and (line 6 @ 70s) should land around line 4.
+        val mid = estimateUnsyncedLineIndexWithAnchors(lines, 50_000L, 180_000L, anchors)
+        assertTrue(mid in 3..5, "Expected interpolated line 3..5, got $mid")
+
+        // Adding (line=1 @ 60s) conflicts with earlier (line=2 @ 30s) but remains monotonic before (line=6 @ 70s).
+        val merged = mergeUnsyncedAnchors(anchors, UnsyncedLyricAnchor(lineIndex = 1, positionMs = 60_000L))
+        assertEquals(2, merged.size)
+        assertEquals(1, merged[0].lineIndex)
+        assertEquals(6, merged[1].lineIndex)
+
+        // Adding (line=8 @ 50s) conflicts with later (line=6 @ 70s) and supersedes it cleanly.
+        val mergedLaterConflict = mergeUnsyncedAnchors(anchors, UnsyncedLyricAnchor(lineIndex = 8, positionMs = 50_000L))
+        assertEquals(2, mergedLaterConflict.size)
+        assertEquals(2, mergedLaterConflict[0].lineIndex)
+        assertEquals(8, mergedLaterConflict[1].lineIndex)
+    }
 }

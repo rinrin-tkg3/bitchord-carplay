@@ -4,6 +4,7 @@ import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.audio.LoudnessMeter
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.log10
 import kotlin.math.pow
 
 /**
@@ -105,7 +106,10 @@ class LoudnessProcessor {
 
     /** Points this chain at a track, and the one after it. Called from the app thread. */
     fun track(mediaId: String?, nextMediaId: String?) {
-        this.mediaId = mediaId
+        if (mediaId != this.mediaId) {
+            this.mediaId = mediaId
+            snap = true
+        }
         this.nextMediaId = nextMediaId
     }
 
@@ -152,11 +156,39 @@ class LoudnessProcessor {
     private fun resetLiveMeter(newMediaId: String?) {
         measuredMediaId = newMediaId
         meter.reset()
-        liveTargetGain = 1f
+        liveTargetGain = if (liveMeasureEnabled && newMediaId != null) INITIAL_UNKNOWN_GAIN else 1f
         liveTrackFrames = 0L
         liveLastPublishedBlocks = 0
         lastLiveMediaId = newMediaId
         lastLiveLoudnessDb = null
+    }
+
+    /**
+     * Ultra-fast zero-allocation opening RMS probe used on block #0..#N before
+     * BS.1770-4 completes its first 400 ms gating block. Prevents any loud burst
+     * on sample 0 of an unmeasured track by estimating instant loudness right on
+     * the incoming block BEFORE scaling it.
+     */
+    private fun estimateOpeningGainForUnknownTrack(samples: FloatArray, frames: Int, channels: Int): Float {
+        if (frames <= 0 || channels <= 0) return INITIAL_UNKNOWN_GAIN
+        var sumSq = 0.0
+        val sampleCount = frames * channels
+        for (i in 0 until sampleCount) {
+            val s = samples[i].toDouble()
+            sumSq += s * s
+        }
+        // BS.1770-4 sums per-channel mean square (weight 1.0 for L/R).
+        val meanSquareSum = sumSq / frames.toDouble()
+        if (meanSquareSum <= 1e-9) return INITIAL_UNKNOWN_GAIN
+        val approxLufs = -0.691 + 10.0 * log10(meanSquareSum)
+        if (approxLufs <= OPENING_SILENCE_GATE_LUFS) {
+            // Silent or gentle fade-in: keep safe modern mastering headroom (-5.5 dB)
+            // so when drums/vocals hit moments later they never blast before BS.1770-4 settles.
+            return INITIAL_UNKNOWN_GAIN
+        }
+        val targetGainDb = (LoudnessStore.TARGET_LUFS - approxLufs)
+            .coerceIn(MIN_LIVE_GAIN_DB, INITIAL_UNKNOWN_MAX_GAIN_DB)
+        return 10.0.pow(targetGainDb / 20.0).toFloat()
     }
 
     fun process(block: AudioBlock) {
@@ -167,6 +199,7 @@ class LoudnessProcessor {
         val id = mediaId
         if (id != measuredMediaId) {
             resetLiveMeter(id)
+            snap = true
         }
 
         val knownProvider = knownGainFor
@@ -190,6 +223,14 @@ class LoudnessProcessor {
                     if (blocks != liveLastPublishedBlocks) {
                         liveLastPublishedBlocks = blocks
                         runCatching { onLiveLoudnessUpdated?.invoke(id, loudnessDb, meter.trusted) }
+                    }
+                } else {
+                    // Before the first 400 ms BS.1770-4 block completes, tighten attenuation
+                    // immediately if the opening block is louder than our -5.5 dB prior,
+                    // eliminating any loud burst at 0:00.
+                    val instantGain = estimateOpeningGainForUnknownTrack(block.samples, frames, channels)
+                    if (snap || instantGain < liveTargetGain) {
+                        liveTargetGain = instantGain
                     }
                 }
                 useSlowRefine = liveTrackFrames > openingFrames
@@ -281,5 +322,15 @@ class LoudnessProcessor {
         private const val MIN_LIVE_GAIN_DB = -15.0
         private const val MAX_LIVE_GAIN_DB = 9.0
         private const val PROVISIONAL_MAX_GAIN_DB = 4.0
+
+        /**
+         * Conservative initial attenuation for unmeasured tracks (~ -5.5 dB, matching
+         * typical modern -8.5 LUFS mastering) so tracks never blast loud at 0:00 before
+         * BS.1770-4 completes its first 400 ms gating block.
+         */
+        private const val INITIAL_UNKNOWN_GAIN_DB = -5.5
+        private const val INITIAL_UNKNOWN_MAX_GAIN_DB = -2.5
+        private const val OPENING_SILENCE_GATE_LUFS = -24.0
+        private val INITIAL_UNKNOWN_GAIN = 10.0.pow(INITIAL_UNKNOWN_GAIN_DB / 20.0).toFloat()
     }
 }

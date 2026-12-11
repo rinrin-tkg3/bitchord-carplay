@@ -15,6 +15,7 @@ import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -85,6 +86,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatDelegate
 import com.music.bitchord.data.lyrics.translationLanguageName
+import com.music.bitchord.data.settings.SeekBarStyle
+import com.music.bitchord.playback.MetadataMarquee
+import com.music.bitchord.ui.player.ThinSlider
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -268,11 +272,17 @@ fun SettingsScreen(
     val fullBleedDetailArtwork by AppSettings.fullBleedDetailArtwork.collectAsStateWithLifecycle()
     val showTotalDuration by AppSettings.showTotalDuration.collectAsStateWithLifecycle()
     val playerTheme by AppSettings.playerTheme.collectAsStateWithLifecycle()
+    val seekBarStyle by AppSettings.seekBarStyle.collectAsStateWithLifecycle()
+    var showSeekBarStylePicker by remember { mutableStateOf(false) }
     val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
     val keepLyricsControlsVisible by AppSettings.keepLyricsControlsVisible.collectAsStateWithLifecycle()
     val unsyncedLyricsAutoScroll by AppSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
+    val unsyncedLyricsAudioSync by AppSettings.unsyncedLyricsAudioSync.collectAsStateWithLifecycle()
     val widgetLyrics by AppSettings.widgetLyrics.collectAsStateWithLifecycle()
-    val lockScreenLyrics by AppSettings.lockScreenLyrics.collectAsStateWithLifecycle()
+    val carMetadataMarquee by AppSettings.carMetadataMarquee.collectAsStateWithLifecycle()
+    val carMarqueeMaxChars by AppSettings.carMarqueeMaxChars.collectAsStateWithLifecycle()
+    val carMarqueeSpeedMs by AppSettings.carMarqueeSpeedMs.collectAsStateWithLifecycle()
+    val carMarqueeBluetoothOnly by AppSettings.carMarqueeBluetoothOnly.collectAsStateWithLifecycle()
     val openPlayerOnHomeSongTap by AppSettings.openPlayerOnHomeSongTap.collectAsStateWithLifecycle()
     val hideLyricsPreview by AppSettings.hideLyricsPreview.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
@@ -1330,6 +1340,26 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
                 )
             }
+            val seekBarStyleTitle = "シークバーのデザイン"
+            row(seekBarStyleTitle, "seekbar", "scrubber", "slider", "wavy", "waveform", "glow", "シークバー", "波形", "デザイン") {
+                SettingsRow(
+                    icon = Icons.Rounded.Waves,
+                    title = seekBarStyleTitle,
+                    subtitle = "${seekBarStyle.label} — ${seekBarStyle.subtitle}",
+                    trailing = { Chevron() },
+                    onClick = { showSeekBarStylePicker = true },
+                )
+            }
+            if (showSeekBarStylePicker) {
+                SeekBarStylePickerDialog(
+                    selected = seekBarStyle,
+                    onSelect = {
+                        AppSettings.setSeekBarStyle(it)
+                        showSeekBarStylePicker = false
+                    },
+                    onDismiss = { showSeekBarStylePicker = false },
+                )
+            }
             val animatedCoverArtTitle = stringResource(R.string.animated_cover_art)
             // Carries the keywords of the rows that only appear once it is on,
             // so searching "spotify" with animated covers switched off turns up
@@ -1481,6 +1511,17 @@ fun SettingsScreen(
                         onClick = { AppSettings.setUnsyncedLyricsAutoScroll(!unsyncedLyricsAutoScroll) },
                     )
                 }
+                if (unsyncedLyricsAutoScroll) {
+                    val unsyncedAudioSyncTitle = "音声を聴いて非同期歌詞を追従 (AI)"
+                    row(unsyncedAudioSyncTitle, "lyrics", "ai", "gemini", "audio", "transcribe", "文字起こし", "追従", "非同期", divided = false) {
+                        SettingsSubRow(
+                            title = unsyncedAudioSyncTitle,
+                            subtitle = "再生中の歌声を聴いて大まかに文字起こしし、合致する歌詞付近へ自動で位置合わせします（学習結果を保存）",
+                            checked = unsyncedLyricsAudioSync,
+                            onCheckedChange = AppSettings::setUnsyncedLyricsAudioSync,
+                        )
+                    }
+                }
                 val widgetLyricsTitle = "ウィジェットに歌詞を表示"
                 row(widgetLyricsTitle, "lyrics", "widget", "home", "歌詞", "ウィジェット", "ホーム画面") {
                     SettingsRow(
@@ -1494,21 +1535,6 @@ fun SettingsScreen(
                             )
                         },
                         onClick = { AppSettings.setWidgetLyrics(!widgetLyrics) },
-                    )
-                }
-                val lockScreenLyricsTitle = "ロック画面・AODに歌詞を表示"
-                row(lockScreenLyricsTitle, "lyrics", "lockscreen", "aod", "nowbar", "歌詞", "ロック画面", "通知") {
-                    SettingsRow(
-                        icon = Icons.Rounded.Brightness4,
-                        title = lockScreenLyricsTitle,
-                        subtitle = "ロック画面や常時表示ディスプレイ (AOD) のメディアプレーヤーに再生中の歌詞を表示します",
-                        trailing = {
-                            IosSwitch(
-                                checked = lockScreenLyrics,
-                                onCheckedChange = AppSettings::setLockScreenLyrics,
-                            )
-                        },
-                        onClick = { AppSettings.setLockScreenLyrics(!lockScreenLyrics) },
                     )
                 }
                 val lyricsBlurTitle = stringResource(R.string.blur_unfocused_lyrics)
@@ -1597,6 +1623,33 @@ fun SettingsScreen(
                         },
                         trailing = { Chevron() },
                         onClick = onTranslationLanguage,
+                    )
+                }
+            }
+            val carMarqueeTitle = "カーナビ・Bluetooth 曲情報の文字流し"
+            row(carMarqueeTitle, "car", "bluetooth", "avrcp", "marquee", "album", "artist", "カーナビ", "文字流し", "スクロール", "省略") {
+                SettingsRow(
+                    icon = Icons.Rounded.GraphicEq,
+                    title = carMarqueeTitle,
+                    subtitle = "設定文字数を超える曲名・アーティスト・アルバム名を右から左へ流して「…」の省略を防ぎます",
+                    trailing = {
+                        IosSwitch(
+                            checked = carMetadataMarquee,
+                            onCheckedChange = AppSettings::setCarMetadataMarquee,
+                        )
+                    },
+                    onClick = { AppSettings.setCarMetadataMarquee(!carMetadataMarquee) },
+                )
+            }
+            if (carMetadataMarquee) {
+                row("カーナビ文字流し詳細", "car", "bluetooth", "marquee", "文字数", "速度", divided = false) {
+                    CarMarqueeConfigPanel(
+                        maxChars = carMarqueeMaxChars,
+                        speedMs = carMarqueeSpeedMs,
+                        bluetoothOnly = carMarqueeBluetoothOnly,
+                        onMaxCharsChange = AppSettings::setCarMarqueeMaxChars,
+                        onSpeedChange = AppSettings::setCarMarqueeSpeedMs,
+                        onBluetoothOnlyChange = AppSettings::setCarMarqueeBluetoothOnly,
                     )
                 }
             }
@@ -3491,5 +3544,218 @@ private fun SmartAutoDownloadSheetHost(
         SmartAutoDownloadSheet(
             onDismiss = { openState.value = false },
         )
+    }
+}
+
+@Composable
+private fun SeekBarStylePickerDialog(
+    selected: SeekBarStyle,
+    onSelect: (SeekBarStyle) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val previewAccent = MaterialTheme.colorScheme.primary
+    val previewTrack = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("シークバーのデザイン") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SeekBarStyle.entries.forEach { style ->
+                    val isSelected = style == selected
+                    var previewPos by remember(style) { mutableStateOf(0.58f) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (isSelected) {
+                                    previewAccent.copy(alpha = 0.14f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                            )
+                            .border(
+                                width = if (isSelected) 1.5.dp else 0.5.dp,
+                                color = if (isSelected) previewAccent else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            .clickable { onSelect(style) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = style.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = style.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = SfIcons.Check,
+                                    contentDescription = null,
+                                    tint = previewAccent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        ThinSlider(
+                            value = previewPos,
+                            onValueChange = { previewPos = it },
+                            style = style,
+                            isPlaying = true,
+                            activeColor = if (isSelected) previewAccent else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                            inactiveColor = previewTrack,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("閉じる")
+            }
+        },
+    )
+}
+
+@Composable
+private fun CarMarqueeConfigPanel(
+    maxChars: Int,
+    speedMs: Long,
+    bluetoothOnly: Boolean,
+    onMaxCharsChange: (Int) -> Unit,
+    onSpeedChange: (Long) -> Unit,
+    onBluetoothOnlyChange: (Boolean) -> Unit,
+) {
+    val speedOptions = remember { listOf(700L to "ゆっくり", 500L to "標準", 350L to "速め") }
+    val selectedSpeedIdx = speedOptions.indexOfFirst { it.first == speedMs }.takeIf { it >= 0 } ?: 1
+    var previewTick by remember(maxChars, speedMs) { mutableStateOf(0) }
+    LaunchedEffect(maxChars, speedMs) {
+        while (true) {
+            kotlinx.coroutines.delay(speedMs)
+            previewTick++
+        }
+    }
+    val sampleAlbum = "モグラとコンクリート - EP (Special Edition)"
+    val previewWindow = MetadataMarquee.windowAt(sampleAlbum, maxChars, previewTick)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = ROW_INSET, end = ROW_INSET, top = 4.dp, bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Live car-head-unit preview
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF101828))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Text(
+                text = "プレビュー（最大 $maxChars 文字・右→左スクロール）",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF94A3B8),
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = previewWindow,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+            )
+        }
+
+        // Max character count slider (8..32)
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "表示文字数（カーナビの枠）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "${maxChars}文字",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = maxChars.toFloat(),
+                onValueChange = { onMaxCharsChange(it.toInt().coerceIn(MetadataMarquee.MIN_MAX_CHARS, MetadataMarquee.MAX_MAX_CHARS)) },
+                valueRange = MetadataMarquee.MIN_MAX_CHARS.toFloat()..MetadataMarquee.MAX_MAX_CHARS.toFloat(),
+                steps = MetadataMarquee.MAX_MAX_CHARS - MetadataMarquee.MIN_MAX_CHARS - 1,
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                ),
+            )
+        }
+
+        // Scroll speed picker
+        Column(Modifier.fillMaxWidth()) {
+            Text(
+                text = "スクロール速度",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Spacer(Modifier.height(6.dp))
+            SegmentedControl(
+                options = speedOptions.map { it.second },
+                selectedIndex = selectedSpeedIdx,
+                onSelect = { onSpeedChange(speedOptions[it].first) },
+            )
+        }
+
+        // Bluetooth-only switch
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onBluetoothOnlyChange(!bluetoothOnly) }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "Bluetooth接続中のみ有効",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "OFFにするとスマホ本体のロック画面通知でも動作テストできます",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            IosSwitch(
+                checked = bluetoothOnly,
+                onCheckedChange = onBluetoothOnlyChange,
+            )
+        }
     }
 }

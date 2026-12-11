@@ -120,6 +120,48 @@ class LoudnessStoreAndLiveMeterTest {
         assertEquals(amp * 0.5f, peak(settled), 0.02f)
     }
 
+    @Test
+    fun `unknown loud track is attenuated from sample 0 with no loud burst`() {
+        val proc = LoudnessProcessor().apply {
+            knownGainFor = { null }
+            liveMeasureEnabled = true
+            configure(sampleRate, 2)
+            track("brand-new-loud", null)
+        }
+
+        // -7 dBFS stereo sine (~-7 LUFS, +7 dB hotter than -14 LUFS)
+        val amp = 10.0.pow(-7.0 / 20.0).toFloat()
+        val firstBlock = sineBlock(amp, frames = 2048)
+        proc.process(firstBlock)
+
+        // Must already be attenuated on block #0 (no brief unattenuated loud burst!).
+        val firstPeak = peak(firstBlock)
+        assertTrue(
+            "Expected immediate attenuation on block #0 (orig amp=$amp, got peak=$firstPeak)",
+            firstPeak < amp * 0.65f,
+        )
+    }
+
+    @Test
+    fun `switching to a new known track snaps immediately on sample 0`() {
+        val gains = mapOf("quiet" to 1.6f, "loud" to 0.45f)
+        val proc = LoudnessProcessor().apply {
+            knownGainFor = { gains[it] }
+            liveMeasureEnabled = true
+            configure(sampleRate, 2)
+            track("quiet", "loud")
+        }
+
+        // Play quiet track so currentGain is elevated (+4 dB)
+        feedSine(proc, 0.2f, seconds = 0.2)
+
+        // Switch track without an intermediate flush: must snap immediately to track "loud"'s gain.
+        proc.track("loud", null)
+        val firstBlock = sineBlock(0.8f, frames = 2048)
+        proc.process(firstBlock)
+        assertEquals(0.8f * 0.45f, peak(firstBlock), 0.02f)
+    }
+
     private fun sineBlock(amplitude: Float, frames: Int = 4096): AudioBlock {
         val block = AudioBlock(channelCount = 2, capacityFrames = frames)
         for (f in 0 until frames) {

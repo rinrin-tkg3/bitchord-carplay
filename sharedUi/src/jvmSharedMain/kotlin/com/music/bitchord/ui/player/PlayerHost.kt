@@ -9,10 +9,12 @@ import com.music.bitchord.data.canvas.CanvasArtwork
 import com.music.bitchord.data.listentogether.PartyMember
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.lyrics.UnsyncedLyricAnchor
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.LastPlayerScreen
 import com.music.bitchord.data.settings.PlayerTheme
+import com.music.bitchord.data.settings.SeekBarStyle
 import com.music.bitchord.data.settings.SmartAnalysis
 import com.music.bitchord.data.settings.MixBlend
 import com.music.bitchord.data.settings.MixTransitionView
@@ -220,6 +222,13 @@ interface PlayerHost {
     /** Wraps an action with runtime microphone permission request on platforms that require one. */
     @Composable
     fun rememberMicPermissionRequester(onGranted: () -> Unit): () -> Unit = onGranted
+
+    /** Live audio-transcribed scroll anchors for tracks with unsynced lyrics, keyed by videoId. */
+    val unsyncedLyricAnchors: StateFlow<Map<String, List<UnsyncedLyricAnchor>>>
+        get() = EmptyUnsyncedAnchors
+
+    /** Informs the host whether the user is currently viewing an unsynced lyrics panel. */
+    fun setUnsyncedLyricsPanelVisible(visible: Boolean) = Unit
 }
 
 /** A remembered Bluetooth audio output with its per-device auto-calibration toggle. */
@@ -245,6 +254,7 @@ data class MicCalibrationUi(
 
 private val DefaultMicCalibration = MutableStateFlow(MicCalibrationUi())
 private val ZeroIntState = MutableStateFlow(0)
+private val EmptyUnsyncedAnchors = MutableStateFlow<Map<String, List<UnsyncedLyricAnchor>>>(emptyMap())
 
 private val NoCast = MutableStateFlow(CastUi())
 
@@ -337,6 +347,7 @@ interface PlayerSettingsSource {
     val hideStatusBar: StateFlow<Boolean>
     val lastPlayerScreen: StateFlow<LastPlayerScreen>
     val playerTheme: StateFlow<PlayerTheme>
+    val seekBarStyle: StateFlow<SeekBarStyle> get() = DefaultSeekBarStyle
     val lyricsBlur: StateFlow<Boolean>
     val lyricsOffsetMs: StateFlow<Int>
     /** Automatic acoustic Bluetooth lag compensation (ms), added on top of [lyricsOffsetMs]. */
@@ -399,6 +410,7 @@ internal val PlayerSettings: PlayerSettingsSource
 private val defaultAutoMixArtwork: StateFlow<AutoMixArtworkPreferences> = MutableStateFlow(AutoMixArtworkPreferences())
 private val NullStringState: StateFlow<String?> = MutableStateFlow(null)
 private val DefaultTrueState: StateFlow<Boolean> = MutableStateFlow(true)
+private val DefaultSeekBarStyle: StateFlow<SeekBarStyle> = MutableStateFlow(SeekBarStyle.CAPSULE)
 
 /** The lyric offset sheet's range, in milliseconds either way. */
 const val MIN_LYRICS_OFFSET_MS = -5_000

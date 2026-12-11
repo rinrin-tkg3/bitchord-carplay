@@ -421,19 +421,28 @@ class PrecisionAudioSink(
             // Feed audible reference audio to Bluetooth acoustic latency calibrator (no-op when inactive).
             // Stamp each block with the exact wall-clock time when ExoPlayer's playhead (lyrics clock)
             // reaches this block, removing both AudioTrack buffer lead bias and startup fill bursts.
-            if (isAudible() && configuredSampleRate > 0 && MicLyricsLatencyCalibrator.isReferenceTapNeeded()) {
-                val playheadPosUs = lastPlayheadPosUs
-                val playheadNanos = lastPlayheadWallNanos
+            if (isAudible() && configuredSampleRate > 0) {
                 val blockEndUs = if (loopBlockUs != C.TIME_UNSET) {
                     loopBlockUs + Util.sampleCountToDurationUs(decodedFrames.toLong(), configuredSampleRate)
                 } else {
                     C.TIME_UNSET
                 }
-                if (blockEndUs != C.TIME_UNSET && playheadPosUs != C.TIME_UNSET && playheadNanos > 0L) {
-                    val speed = playbackParameters.speed.coerceIn(0.25f, 4.0f)
-                    val leadUs = (blockEndUs - playheadPosUs).coerceIn(-250_000L, 4_000_000L)
-                    val playheadBlockEndNanos = playheadNanos + ((leadUs.toDouble() / speed.toDouble()) * 1_000.0).toLong()
-                    MicLyricsLatencyCalibrator.onAudibleAudioBlock(audioBlock, configuredSampleRate, playheadBlockEndNanos)
+                if (MicLyricsLatencyCalibrator.isReferenceTapNeeded()) {
+                    val playheadPosUs = lastPlayheadPosUs
+                    val playheadNanos = lastPlayheadWallNanos
+                    if (blockEndUs != C.TIME_UNSET && playheadPosUs != C.TIME_UNSET && playheadNanos > 0L) {
+                        val speed = playbackParameters.speed.coerceIn(0.25f, 4.0f)
+                        val leadUs = (blockEndUs - playheadPosUs).coerceIn(-250_000L, 4_000_000L)
+                        val playheadBlockEndNanos = playheadNanos + ((leadUs.toDouble() / speed.toDouble()) * 1_000.0).toLong()
+                        MicLyricsLatencyCalibrator.onAudibleAudioBlock(audioBlock, configuredSampleRate, playheadBlockEndNanos)
+                    }
+                }
+                if (UnsyncedLyricsAudioAligner.isAudioTapNeeded() && blockEndUs != C.TIME_UNSET) {
+                    UnsyncedLyricsAudioAligner.onAudibleAudioBlock(
+                        block = audioBlock,
+                        sampleRateHz = configuredSampleRate,
+                        trackPositionMs = (blockEndUs / 1_000L).coerceAtLeast(0L),
+                    )
                 }
             }
 

@@ -1,14 +1,33 @@
 package com.music.bitchord.data.lyrics
 
+import kotlin.math.abs
+import kotlin.math.exp
+
 /**
- * Current and upcoming lyric lines for compact live surfaces (home screen widgets,
- * lock screen / AOD metadata, and unsynced lyrics estimation).
+ * Current and upcoming lyric lines for compact live surfaces (home screen widgets
+ * and unsynced lyrics estimation).
  */
 data class LiveLyricPreview(
     val current: String,
     val next: String = "",
     val isSynced: Boolean = true,
     val isInstrumental: Boolean = false,
+)
+
+/**
+ * A timestamp anchor produced by listening to the playing audio and matching
+ * approximate vocal transcription against an unsynced track's lyric lines.
+ */
+data class UnsyncedLyricAnchor(
+    val lineIndex: Int,
+    val positionMs: Long,
+    val confidence: Float = 0.7f,
+)
+
+/** Result of matching transcribed vocal text against an unsynced lyrics list. */
+data class MatchedLyricResult(
+    val lineIndex: Int,
+    val confidence: Float,
 )
 
 /** Whether [lines] carries real per-line timestamps rather than plain text. */
@@ -38,11 +57,7 @@ fun parseDurationTextMs(durationText: String?): Long {
 
 /**
  * Estimates which line in an unsynced [lines] list is roughly being sung at
- * [positionMs] within a track of length [durationMs].
- *
- * Uses proportional character-weighted line durations with intro/outro margins
- * and stanza-break breathing room, skipping blank lines and `[Verse]` headers
- * so the returned index always points to a singable line (or `-1` if none exist).
+ * [positionMs] within a track of length [durationMs], without audio anchors.
  */
 fun estimateUnsyncedLineIndex(
     lines: List<LyricLine>,
@@ -56,64 +71,227 @@ fun estimateUnsyncedLineIndex(
     val lastSingable = lines.indexOfLast(::isSingableLyricLine)
     if (firstSingable == lastSingable) return firstSingable
 
-    val introMs = (durationMs * UNSYNCED_INTRO_FRACTION).toLong()
-        .coerceIn(UNSYNCED_MIN_INTRO_MS, UNSYNCED_MAX_INTRO_MS)
-        .coerceAtMost(durationMs / 4L)
-    val outroMs = (durationMs * UNSYNCED_OUTRO_FRACTION).toLong()
-        .coerceIn(UNSYNCED_MIN_OUTRO_MS, UNSYNCED_MAX_OUTRO_MS)
-        .coerceAtMost(durationMs / 4L)
-    val vocalStartMs = introMs
-    val vocalEndMs = (durationMs - outroMs).coerceAtLeast(vocalStartMs + 1_000L)
-
+    val (vocalStartMs, vocalEndMs) = vocalWindowMs(durationMs)
     if (positionMs <= vocalStartMs) return firstSingable
     if (positionMs >= vocalEndMs) return lastSingable
 
-    val weights = DoubleArray(lines.size)
-    var totalWeight = 0.0
-    for (i in lines.indices) {
-        val text = lines[i].text.trim()
-        val weight = when {
-            text.isEmpty() -> UNSYNCED_GAP_WEIGHT
-            isGeniusSectionHeader(text) -> UNSYNCED_HEADER_WEIGHT
-            else -> UNSYNCED_LINE_BASE_WEIGHT + text.length.coerceAtMost(UNSYNCED_MAX_LINE_CHARS)
+    return interpolateLineByWeight(
+        lines = lines,
+        fromIndex = firstSingable,
+        toIndex = lastSingable,
+        fraction = (positionMs - vocalStartMs).toDouble() / (vocalEndMs - vocalStartMs).toDouble(),
+    )
+}
+
+/**
+ * Estimates the active unsynced line using audio-transcribed [anchors] when
+ * available, smoothly interpolating between confirmed anchors and extrapolating
+ * gently forward from the most recent recognized verse. Falls back to
+ * [estimateUnsyncedLineIndex] when [anchors] is empty.
+ */
+fun estimateUnsyncedLineIndexWithAnchors(
+    lines: List<LyricLine>,
+    positionMs: Long,
+    durationMs: Long,
+    anchors: List<UnsyncedLyricAnchor>,
+): Int {
+    if (lines.isEmpty()) return -1
+    if (anchors.isEmpty()) return estimateUnsyncedLineIndex(lines, positionMs, durationMs)
+
+    val firstSingable = lines.indexOfFirst(::isSingableLyricLine)
+    if (firstSingable < 0) return -1
+    val lastSingable = lines.indexOfLast(::isSingableLyricLine)
+    if (firstSingable == lastSingable) return firstSingable
+
+    val valid = anchors
+        .filter { it.lineIndex in firstSingable..lastSingable && it.positionMs >= 0L }
+        .sortedBy { it.positionMs }
+    if (valid.isEmpty()) return estimateUnsyncedLineIndex(lines, positionMs, durationMs)
+
+    val before = valid.lastOrNull { it.positionMs <= positionMs }
+    val after = valid.firstOrNull { it.positionMs > positionMs }
+
+    val (_, vocalEndMs) = if (durationMs > 0L) {
+        vocalWindowMs(durationMs)
+    } else {
+        0L to (valid.last().positionMs + 60_000L)
+    }
+    val vocalStartMs = if (durationMs > 0L) vocalWindowMs(durationMs).first else 0L
+
+    return when {
+        before != null && after != null -> {
+            if (after.lineIndex <= before.lineIndex) {
+                snapToSingable(lines, before.lineIndex, firstSingable, lastSingable)
+            } else {
+                val span = (after.positionMs - before.positionMs).coerceAtLeast(1L)
+                val fraction = (positionMs - before.positionMs).toDouble() / span.toDouble()
+                interpolateLineByWeight(lines, before.lineIndex, after.lineIndex, fraction)
+            }
         }
-        weights[i] = weight
-        totalWeight += weight
+        before != null -> {
+            val elapsedMs = (positionMs - before.positionMs).coerceAtLeast(0L)
+            if (elapsedMs < 800L || before.lineIndex >= lastSingable) {
+                snapToSingable(lines, before.lineIndex, firstSingable, lastSingable)
+            } else {
+                // Estimate forward pace from remaining vocal duration, bounded so short
+                // remaining time or long trailing outros don't race or freeze.
+                val remainingSingable = countSingableLines(lines, before.lineIndex, lastSingable)
+                    .coerceAtLeast(1)
+                val naturalDurationMs = (vocalEndMs - before.positionMs)
+                    .coerceIn(remainingSingable * 1_600L, remainingSingable * 5_500L)
+                    .coerceAtLeast(2_000L)
+                val fraction = (elapsedMs.toDouble() / naturalDurationMs.toDouble()).coerceIn(0.0, 1.0)
+                interpolateLineByWeight(lines, before.lineIndex, lastSingable, fraction)
+            }
+        }
+        after != null -> {
+            if (positionMs <= vocalStartMs || after.lineIndex <= firstSingable) {
+                firstSingable
+            } else {
+                val span = (after.positionMs - vocalStartMs).coerceAtLeast(1L)
+                val fraction = ((positionMs - vocalStartMs).toDouble() / span.toDouble()).coerceIn(0.0, 1.0)
+                interpolateLineByWeight(lines, firstSingable, after.lineIndex, fraction)
+            }
+        }
+        else -> estimateUnsyncedLineIndex(lines, positionMs, durationMs)
     }
-    if (totalWeight <= 0.0) return firstSingable
+}
 
-    val progress = ((positionMs - vocalStartMs).toDouble() / (vocalEndMs - vocalStartMs).toDouble())
-        .coerceIn(0.0, 1.0)
-    val targetWeight = progress * totalWeight
+/**
+ * Merges a newly discovered [added] anchor into [existing], keeping timestamps
+ * strictly sorted and removing older nearby or non-monotonic conflicting anchors.
+ */
+fun mergeUnsyncedAnchors(
+    existing: List<UnsyncedLyricAnchor>,
+    added: UnsyncedLyricAnchor,
+): List<UnsyncedLyricAnchor> {
+    // Drop older anchors within ±4 seconds of the new one, or any older anchor that
+    // contradicts monotonicity relative to the freshly heard position.
+    val filtered = existing.filter { old ->
+        val tooClose = abs(old.positionMs - added.positionMs) < 4_000L
+        val conflictsOrder = (old.positionMs < added.positionMs && old.lineIndex > added.lineIndex) ||
+            (old.positionMs > added.positionMs && old.lineIndex < added.lineIndex)
+        !tooClose && !conflictsOrder
+    }
+    return (filtered + added).sortedBy { it.positionMs }
+}
 
-    var accumulated = 0.0
-    var landed = lastSingable
-    for (i in lines.indices) {
-        accumulated += weights[i]
-        if (accumulated >= targetWeight) {
-            landed = i
-            break
+/**
+ * Normalizes Japanese and Latin lyrics for approximate vocal transcription matching:
+ * folds Katakana -> Hiragana, full-width ASCII -> half-width, lowercases, and strips
+ * punctuation and whitespace.
+ */
+fun normalizeLyricForMatch(text: String): String {
+    if (text.isBlank()) return ""
+    val sb = StringBuilder(text.length)
+    for (ch in text) {
+        val normalized = when {
+            ch in '\u30A1'..'\u30F6' -> (ch.code - 0x60).toChar() // Katakana -> Hiragana
+            ch in '\uFF01'..'\uFF5E' -> (ch.code - 0xFEE0).toChar().lowercaseChar() // Full-width ASCII
+            ch in 'A'..'Z' -> ch.lowercaseChar()
+            ch in 'a'..'z' || ch in '0'..'9' -> ch
+            ch in '\u3041'..'\u3096' -> ch // Hiragana
+            ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' -> ch // CJK Ideographs
+            ch in '\uAC00'..'\uD7AF' -> ch // Hangul
+            else -> continue
+        }
+        sb.append(normalized)
+    }
+    return sb.toString()
+}
+
+/**
+ * Fuzzy-matches transcribed vocals ([heardText]) and/or an AI-suggested line index
+ * ([suggestedIndex]) against unsynced [lines], using [expectedLineIndex] as a gentle
+ * tie-breaker so repeated choruses lock onto the right occurrence.
+ */
+fun matchTranscribedTextToLyricLine(
+    lines: List<LyricLine>,
+    heardText: String,
+    suggestedIndex: Int?,
+    expectedLineIndex: Int,
+): MatchedLyricResult? {
+    if (lines.isEmpty()) return null
+    val singableIndices = lines.indices.filter { isSingableLyricLine(lines[it]) }
+    if (singableIndices.isEmpty()) return null
+
+    val heardNorm = normalizeLyricForMatch(heardText)
+    val validSuggestion = suggestedIndex?.takeIf { it in lines.indices && isSingableLyricLine(lines[it]) }
+
+    // If transcription text is empty/very short, trust a high-signal explicit suggestion only.
+    if (heardNorm.length < 3) {
+        return validSuggestion?.let { MatchedLyricResult(it, confidence = 0.58f) }
+    }
+
+    val heardBigrams = charBigrams(heardNorm)
+    val normByIdx = HashMap<Int, String>(singableIndices.size)
+    for (idx in singableIndices) {
+        normByIdx[idx] = normalizeLyricForMatch(lines[idx].text)
+    }
+
+    var bestIdx = -1
+    var bestScore = 0.0
+    var bestTextScore = 0.0
+
+    for (pos in singableIndices.indices) {
+        val idx = singableIndices[pos]
+        val lineNorm = normByIdx[idx].orEmpty()
+        if (lineNorm.isEmpty()) continue
+
+        // Compare against this line alone AND the 2-line boundary (previous + current),
+        // because a 6-second clip often spans the end of the previous line into this line.
+        val singleScore = textRecallScore(heardNorm, heardBigrams, lineNorm)
+        val joinedScore = if (pos > 0) {
+            val prevNorm = normByIdx[singableIndices[pos - 1]].orEmpty()
+            if (prevNorm.isNotEmpty()) {
+                textRecallScore(heardNorm, heardBigrams, prevNorm + lineNorm) * 0.94
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+        val textScore = maxOf(singleScore, joinedScore)
+
+        val suggestionBonus = when {
+            validSuggestion == null -> 0.0
+            idx == validSuggestion -> 0.30
+            abs(idx - validSuggestion) == 1 -> 0.14
+            else -> 0.0
+        }
+        val proximityBonus = if (expectedLineIndex >= 0) {
+            0.09 * exp(-abs(idx - expectedLineIndex).toDouble() / 12.0)
+        } else {
+            0.0
+        }
+        val total = textScore + suggestionBonus + proximityBonus
+        if (total > bestScore) {
+            bestScore = total
+            bestIdx = idx
+            bestTextScore = textScore
         }
     }
 
-    if (isSingableLyricLine(lines[landed])) return landed
-    for (i in (landed + 1)..lastSingable) {
-        if (isSingableLyricLine(lines[i])) return i
-    }
-    for (i in (landed - 1) downTo firstSingable) {
-        if (isSingableLyricLine(lines[i])) return i
-    }
-    return firstSingable
+    // Require either convincing textual similarity OR explicit model agreement.
+    if (bestIdx < 0) return null
+    val confirmed = bestTextScore >= 0.24 || (validSuggestion != null && bestIdx == validSuggestion && bestScore >= 0.36)
+    if (!confirmed) return null
+
+    val confidence = (bestTextScore * 0.75 + if (bestIdx == validSuggestion) 0.25 else 0.0)
+        .toFloat()
+        .coerceIn(0.40f, 0.96f)
+    return MatchedLyricResult(lineIndex = bestIdx, confidence = confidence)
 }
 
 /**
  * Resolves the active lyric line and next upcoming singable line for both
- * synced and unsynced lyrics.
+ * synced and unsynced lyrics (using audio [anchors] when available).
  */
 fun currentAndNextLyricLines(
     lines: List<LyricLine>,
     positionMs: Long,
     durationMs: Long,
+    anchors: List<UnsyncedLyricAnchor> = emptyList(),
 ): LiveLyricPreview? {
     if (lines.isEmpty()) return null
 
@@ -138,7 +316,7 @@ fun currentAndNextLyricLines(
         )
     }
 
-    val estimated = estimateUnsyncedLineIndex(lines, positionMs, durationMs)
+    val estimated = estimateUnsyncedLineIndexWithAnchors(lines, positionMs, durationMs, anchors)
         .takeIf { it >= 0 }
         ?: lines.indexOfFirst(::isSingableLyricLine).takeIf { it >= 0 }
         ?: return null
@@ -150,6 +328,109 @@ fun currentAndNextLyricLines(
         isSynced = false,
         isInstrumental = false,
     )
+}
+
+private fun vocalWindowMs(durationMs: Long): Pair<Long, Long> {
+    val introMs = (durationMs * UNSYNCED_INTRO_FRACTION).toLong()
+        .coerceIn(UNSYNCED_MIN_INTRO_MS, UNSYNCED_MAX_INTRO_MS)
+        .coerceAtMost(durationMs / 4L)
+    val outroMs = (durationMs * UNSYNCED_OUTRO_FRACTION).toLong()
+        .coerceIn(UNSYNCED_MIN_OUTRO_MS, UNSYNCED_MAX_OUTRO_MS)
+        .coerceAtMost(durationMs / 4L)
+    val vocalStartMs = introMs
+    val vocalEndMs = (durationMs - outroMs).coerceAtLeast(vocalStartMs + 1_000L)
+    return vocalStartMs to vocalEndMs
+}
+
+private fun interpolateLineByWeight(
+    lines: List<LyricLine>,
+    fromIndex: Int,
+    toIndex: Int,
+    fraction: Double,
+): Int {
+    val start = fromIndex.coerceIn(0, lines.lastIndex)
+    val end = toIndex.coerceIn(start, lines.lastIndex)
+    if (start == end) return start
+
+    val count = end - start + 1
+    val weights = DoubleArray(count)
+    var totalWeight = 0.0
+    for (offset in 0 until count) {
+        val text = lines[start + offset].text.trim()
+        val weight = when {
+            text.isEmpty() -> UNSYNCED_GAP_WEIGHT
+            isGeniusSectionHeader(text) -> UNSYNCED_HEADER_WEIGHT
+            else -> UNSYNCED_LINE_BASE_WEIGHT + text.length.coerceAtMost(UNSYNCED_MAX_LINE_CHARS)
+        }
+        weights[offset] = weight
+        totalWeight += weight
+    }
+    if (totalWeight <= 0.0) return snapToSingable(lines, start, start, end)
+
+    val targetWeight = fraction.coerceIn(0.0, 1.0) * totalWeight
+    var accumulated = 0.0
+    var landed = end
+    for (offset in 0 until count) {
+        accumulated += weights[offset]
+        if (accumulated >= targetWeight) {
+            landed = start + offset
+            break
+        }
+    }
+    return snapToSingable(lines, landed, start, end)
+}
+
+private fun snapToSingable(lines: List<LyricLine>, index: Int, minIdx: Int, maxIdx: Int): Int {
+    val clamped = index.coerceIn(minIdx, maxIdx)
+    if (isSingableLyricLine(lines[clamped])) return clamped
+    for (i in (clamped + 1)..maxIdx) {
+        if (isSingableLyricLine(lines[i])) return i
+    }
+    for (i in (clamped - 1) downTo minIdx) {
+        if (isSingableLyricLine(lines[i])) return i
+    }
+    return clamped
+}
+
+private fun countSingableLines(lines: List<LyricLine>, fromIndex: Int, toIndex: Int): Int {
+    var count = 0
+    for (i in fromIndex.coerceAtLeast(0)..toIndex.coerceAtMost(lines.lastIndex)) {
+        if (isSingableLyricLine(lines[i])) count++
+    }
+    return count
+}
+
+private fun charBigrams(s: String): Set<String> {
+    if (s.length < 2) return emptySet()
+    val set = HashSet<String>(s.length)
+    for (i in 0 until s.length - 1) {
+        set.add(s.substring(i, i + 2))
+    }
+    return set
+}
+
+private fun textRecallScore(
+    heardNorm: String,
+    heardBigrams: Set<String>,
+    candidateNorm: String,
+): Double {
+    if (candidateNorm.isEmpty() || heardNorm.isEmpty()) return 0.0
+    if (candidateNorm.contains(heardNorm) || heardNorm.contains(candidateNorm)) {
+        val ratio = minOf(heardNorm.length, candidateNorm.length).toDouble() /
+            maxOf(heardNorm.length, candidateNorm.length).toDouble()
+        return (0.65 + 0.35 * ratio).coerceAtMost(1.0)
+    }
+    if (heardBigrams.isEmpty() || candidateNorm.length < 2) return 0.0
+    val candBigrams = charBigrams(candidateNorm)
+    if (candBigrams.isEmpty()) return 0.0
+    var overlap = 0
+    for (bg in heardBigrams) {
+        if (bg in candBigrams) overlap++
+    }
+    if (overlap == 0) return 0.0
+    val dice = (2.0 * overlap) / (heardBigrams.size + candBigrams.size)
+    val maxRecall = overlap.toDouble() / minOf(heardBigrams.size, candBigrams.size).toDouble()
+    return 0.55 * dice + 0.45 * maxRecall
 }
 
 private fun findNextSingableText(lines: List<LyricLine>, afterIndex: Int): String {

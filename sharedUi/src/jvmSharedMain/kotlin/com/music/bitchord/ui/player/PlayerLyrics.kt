@@ -130,7 +130,7 @@ import com.music.bitchord.playback.PlaybackPosition
 import com.music.bitchord.sharedui.resources.*
 import com.music.bitchord.data.LocaleTags
 import com.music.bitchord.data.lyrics.CharGrowth
-import com.music.bitchord.data.lyrics.estimateUnsyncedLineIndex
+import com.music.bitchord.data.lyrics.estimateUnsyncedLineIndexWithAnchors
 import com.music.bitchord.data.lyrics.isGeniusSectionHeader
 import com.music.bitchord.data.lyrics.GrowingWord
 import com.music.bitchord.data.lyrics.LyricAlignment
@@ -1916,13 +1916,32 @@ internal fun LyricsPanel(
     val lyricsBlur by PlayerSettings.lyricsBlur.collectAsStateWithLifecycle()
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     val unsyncedAutoScroll by PlayerSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
+    val allUnsyncedAnchors by PlayerPlatform.host.unsyncedLyricAnchors.collectAsStateWithLifecycle()
+    val trackUnsyncedAnchors = allUnsyncedAnchors[trackKey].orEmpty()
 
-    val unsyncedLine by remember(lines, isSynced, unsyncedAutoScroll, durationMs) {
+    val showUnsyncedAudioListen = active && !isSynced && unsyncedAutoScroll && lines.isNotEmpty()
+    DisposableEffect(showUnsyncedAudioListen) {
+        if (showUnsyncedAudioListen) {
+            PlayerPlatform.host.setUnsyncedLyricsPanelVisible(true)
+        }
+        onDispose {
+            if (showUnsyncedAudioListen) {
+                PlayerPlatform.host.setUnsyncedLyricsPanelVisible(false)
+            }
+        }
+    }
+
+    val unsyncedLine by remember(lines, isSynced, unsyncedAutoScroll, durationMs, trackUnsyncedAnchors) {
         derivedStateOf {
-            if (isSynced || !unsyncedAutoScroll || durationMs <= 0L) {
+            if (isSynced || !unsyncedAutoScroll || (durationMs <= 0L && trackUnsyncedAnchors.isEmpty())) {
                 -1
             } else {
-                estimateUnsyncedLineIndex(lines, clock.longValue.coerceAtLeast(0L), durationMs)
+                estimateUnsyncedLineIndexWithAnchors(
+                    lines = lines,
+                    positionMs = clock.longValue.coerceAtLeast(0L),
+                    durationMs = durationMs,
+                    anchors = trackUnsyncedAnchors,
+                )
             }
         }
     }

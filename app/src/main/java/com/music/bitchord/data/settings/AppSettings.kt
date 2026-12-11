@@ -750,6 +750,9 @@ object AppSettings {
      */
     val playerTheme = MutableStateFlow(PlayerTheme.DEFAULT)
 
+    /** Visual design style for the Now Playing playback seek bar. */
+    val seekBarStyle = MutableStateFlow(SeekBarStyle.CAPSULE)
+
     /** Restores the expanded player to the surface the listener left open. */
     val lastPlayerScreen = MutableStateFlow(LastPlayerScreen.MAIN)
 
@@ -768,11 +771,17 @@ object AppSettings {
     /** Smoothly auto-scrolls unsynced lyrics proportionally to track playback progress. */
     val unsyncedLyricsAutoScroll = MutableStateFlow(true)
 
+    /** Listens to playing audio via AI transcription to anchor unsynced lyrics more accurately. */
+    val unsyncedLyricsAudioSync = MutableStateFlow(true)
+
     /** Displays live lyrics inside BitChord home-screen widgets (all sizes). */
     val widgetLyrics = MutableStateFlow(true)
 
-    /** Publishes live lyrics into lock-screen / AOD media metadata ("♪ ..."). */
-    val lockScreenLyrics = MutableStateFlow(true)
+    /** Scrolls long Title/Artist/Album fields right-to-left for car stereos / Bluetooth AVRCP. */
+    val carMetadataMarquee = MutableStateFlow(true)
+    val carMarqueeMaxChars = MutableStateFlow(16)
+    val carMarqueeSpeedMs = MutableStateFlow(500L)
+    val carMarqueeBluetoothOnly = MutableStateFlow(true)
 
     /** Opens the full Now Playing player sheet immediately when tapping a song on the Home screen. */
     val openPlayerOnHomeSongTap = MutableStateFlow(false)
@@ -1314,6 +1323,9 @@ object AppSettings {
         }.getOrElse {
             if (prefs.getBoolean(KEY_LEGACY_MESH_GRADIENT, false)) PlayerTheme.LEGACY else PlayerTheme.DEFAULT
         }
+        seekBarStyle.value = runCatching {
+            SeekBarStyle.valueOf(prefs.getString(KEY_SEEK_BAR_STYLE, null) ?: SeekBarStyle.CAPSULE.name)
+        }.getOrDefault(SeekBarStyle.CAPSULE)
         lastPlayerScreen.value = runCatching {
             LastPlayerScreen.valueOf(
                 prefs.getString(KEY_LAST_PLAYER_SCREEN, null) ?: LastPlayerScreen.MAIN.name,
@@ -1322,8 +1334,12 @@ object AppSettings {
         syncedLyrics.value = prefs.getBoolean(KEY_SYNCED_LYRICS, true)
         keepLyricsControlsVisible.value = prefs.getBoolean(KEY_KEEP_LYRICS_CONTROLS_VISIBLE, false)
         unsyncedLyricsAutoScroll.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, true)
+        unsyncedLyricsAudioSync.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUDIO_SYNC, true)
         widgetLyrics.value = prefs.getBoolean(KEY_WIDGET_LYRICS, true)
-        lockScreenLyrics.value = prefs.getBoolean(KEY_LOCK_SCREEN_LYRICS, true)
+        carMetadataMarquee.value = prefs.getBoolean(KEY_CAR_METADATA_MARQUEE, true)
+        carMarqueeMaxChars.value = prefs.getInt(KEY_CAR_MARQUEE_MAX_CHARS, 16).coerceIn(8, 32)
+        carMarqueeSpeedMs.value = prefs.getLong(KEY_CAR_MARQUEE_SPEED_MS, 500L).coerceIn(250L, 1_000L)
+        carMarqueeBluetoothOnly.value = prefs.getBoolean(KEY_CAR_MARQUEE_BLUETOOTH_ONLY, true)
         openPlayerOnHomeSongTap.value = prefs.getBoolean(KEY_OPEN_PLAYER_ON_HOME_SONG_TAP, false)
         carPlayServerEnabled.value = prefs.getBoolean(KEY_CARPLAY_SERVER_ENABLED, true)
         lyricsSources.value = readLyricsSources()
@@ -2029,6 +2045,11 @@ object AppSettings {
         setPrioritizeSyllableSync(false)
     }
 
+    fun setSeekBarStyle(value: SeekBarStyle) {
+        seekBarStyle.value = value
+        prefs.edit().putString(KEY_SEEK_BAR_STYLE, value.name).apply()
+    }
+
     fun setKeepLyricsControlsVisible(value: Boolean) {
         keepLyricsControlsVisible.value = value
         prefs.edit().putBoolean(KEY_KEEP_LYRICS_CONTROLS_VISIBLE, value).apply()
@@ -2039,14 +2060,36 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, value).apply()
     }
 
+    fun setUnsyncedLyricsAudioSync(value: Boolean) {
+        unsyncedLyricsAudioSync.value = value
+        prefs.edit().putBoolean(KEY_UNSYNCED_LYRICS_AUDIO_SYNC, value).apply()
+    }
+
     fun setWidgetLyrics(value: Boolean) {
         widgetLyrics.value = value
         prefs.edit().putBoolean(KEY_WIDGET_LYRICS, value).apply()
     }
 
-    fun setLockScreenLyrics(value: Boolean) {
-        lockScreenLyrics.value = value
-        prefs.edit().putBoolean(KEY_LOCK_SCREEN_LYRICS, value).apply()
+    fun setCarMetadataMarquee(value: Boolean) {
+        carMetadataMarquee.value = value
+        prefs.edit().putBoolean(KEY_CAR_METADATA_MARQUEE, value).apply()
+    }
+
+    fun setCarMarqueeMaxChars(value: Int) {
+        val clamped = value.coerceIn(8, 32)
+        carMarqueeMaxChars.value = clamped
+        prefs.edit().putInt(KEY_CAR_MARQUEE_MAX_CHARS, clamped).apply()
+    }
+
+    fun setCarMarqueeSpeedMs(value: Long) {
+        val clamped = value.coerceIn(250L, 1_000L)
+        carMarqueeSpeedMs.value = clamped
+        prefs.edit().putLong(KEY_CAR_MARQUEE_SPEED_MS, clamped).apply()
+    }
+
+    fun setCarMarqueeBluetoothOnly(value: Boolean) {
+        carMarqueeBluetoothOnly.value = value
+        prefs.edit().putBoolean(KEY_CAR_MARQUEE_BLUETOOTH_ONLY, value).apply()
     }
 
     fun setOpenPlayerOnHomeSongTap(value: Boolean) {
@@ -2864,13 +2907,18 @@ object AppSettings {
     private const val KEY_FULL_BLEED_DETAIL_ARTWORK = "full_bleed_detail_artwork"
     private const val KEY_SHOW_TOTAL_DURATION = "show_total_duration"
     private const val KEY_PLAYER_THEME = "player_theme"
+    private const val KEY_SEEK_BAR_STYLE = "seek_bar_style"
     private const val KEY_LEGACY_MESH_GRADIENT = "legacy_mesh_gradient"
     private const val KEY_LAST_PLAYER_SCREEN = "last_player_screen"
     private const val KEY_SYNCED_LYRICS = "synced_lyrics"
     private const val KEY_KEEP_LYRICS_CONTROLS_VISIBLE = "keep_lyrics_controls_visible"
     private const val KEY_UNSYNCED_LYRICS_AUTO_SCROLL = "unsynced_lyrics_auto_scroll"
+    private const val KEY_UNSYNCED_LYRICS_AUDIO_SYNC = "unsynced_lyrics_audio_sync"
     private const val KEY_WIDGET_LYRICS = "widget_lyrics"
-    private const val KEY_LOCK_SCREEN_LYRICS = "lock_screen_lyrics"
+    private const val KEY_CAR_METADATA_MARQUEE = "car_metadata_marquee"
+    private const val KEY_CAR_MARQUEE_MAX_CHARS = "car_marquee_max_chars"
+    private const val KEY_CAR_MARQUEE_SPEED_MS = "car_marquee_speed_ms"
+    private const val KEY_CAR_MARQUEE_BLUETOOTH_ONLY = "car_marquee_bluetooth_only"
     private const val KEY_OPEN_PLAYER_ON_HOME_SONG_TAP = "open_player_on_home_song_tap"
     private const val KEY_CARPLAY_SERVER_ENABLED = "carplay_server_enabled"
     private const val KEY_LYRICS_SOURCES = "lyrics_sources"
