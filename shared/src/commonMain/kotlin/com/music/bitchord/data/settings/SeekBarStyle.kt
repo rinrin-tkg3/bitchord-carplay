@@ -12,8 +12,20 @@ enum class SeekBarStyle(val label: String, val subtitle: String) {
         subtitle = "Apple Music 風のスリムなカプセルバー",
     ),
     WAVY(
-        label = "ウェーブ (なみなみ)",
-        subtitle = "再生済み部分が音楽に合わせて波打つ Pixel 風デザイン",
+        label = "Material 3 ウェーブ (なみなみ)",
+        subtitle = "Material 3 Expressive 公式ウェーブ＋縦ピルハンドル",
+    ),
+    MULTI_WAVE(
+        label = "マルチウェーブ (重なり波)",
+        subtitle = "2層の半透明ウェーブが位相をずらして揺らぐ立体デザイン",
+    ),
+    DASHED(
+        label = "破線カプセル (ダッシュ)",
+        subtitle = "再生済みカプセル＋縦バー、未再生部分が整列した破線になるスタイル",
+    ),
+    DOTTED_ARROW(
+        label = "アロー＆ドット (矢印)",
+        subtitle = "先端が矢印(→)になり、未再生部分がドットで連なるデザイン",
     ),
     WAVEFORM(
         label = "波形バー (Waveform)",

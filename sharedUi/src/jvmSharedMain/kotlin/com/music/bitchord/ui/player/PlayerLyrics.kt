@@ -130,6 +130,7 @@ import com.music.bitchord.playback.PlaybackPosition
 import com.music.bitchord.sharedui.resources.*
 import com.music.bitchord.data.LocaleTags
 import com.music.bitchord.data.lyrics.CharGrowth
+import com.music.bitchord.data.lyrics.advanceSingableLines
 import com.music.bitchord.data.lyrics.estimateUnsyncedLineIndexWithAnchors
 import com.music.bitchord.data.lyrics.isGeniusSectionHeader
 import com.music.bitchord.data.lyrics.GrowingWord
@@ -441,9 +442,14 @@ private val GAP_DOT_GAP = 5.dp
 private const val GAP_DOT_REST = 0.25f
 private const val GAP_REST_SCALE = 0.76f
 
-/** How long the panel takes to settle on a new line, and how far ahead it starts. */
-private const val SCROLL_LEAD_MIN_MS = 350L
-private const val SCROLL_LEAD_MAX_MS = 500L
+/** How far ahead of the next line the panel starts moving, so the words settle before onset. */
+private const val SCROLL_LEAD_MIN_MS = 650L
+private const val SCROLL_LEAD_MAX_MS = 950L
+/** Anticipatory lead for the 1-line lyric strip so its slide-up finishes on the downbeat. */
+private const val STRIP_SWITCH_LEAD_MS = 240L
+/** Forward lookahead for unsynced auto-scroll so current + upcoming lines stay ahead of vocals. */
+private const val UNSYNCED_SCROLL_LEAD_MS = 2_200L
+private const val UNSYNCED_STRIP_LEAD_MS = 1_800L
 
 /**
  * The curve every handover runs on: away quickly, in slowly and softly.
@@ -613,7 +619,7 @@ internal fun CurrentLyricStrip(
     if (isSynced) {
         val clock = rememberLyricClock(trackKey, playhead, isPlaying)
         val index by remember(lines) {
-            derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue } }
+            derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue + STRIP_SWITCH_LEAD_MS } }
         }
         val current = lines.getOrNull(index)
         val instrumental = current == null || current.isGap
@@ -1881,7 +1887,7 @@ internal fun LyricsPanel(
                 -1
             } else {
                 val now = clock.longValue
-                activeLyricRows(lines, now + scrollLead(lines, now)).firstOrNull() ?: -1
+                syncedScrollFocusLine(lines, now, scrollLead(lines, now))
             }
         }
     }
@@ -1889,6 +1895,22 @@ internal fun LyricsPanel(
     // as the panel leaves it rather than when its last word ends, so the dim,
     // the blur and the movement are one gesture.
     val focusLine = if (leadLine >= 0) leadLine else scrollLine
+    // Next upcoming singable line after the latest active row — kept sharp and
+    // bright so the reader can effortlessly read 1 line ahead.
+    val nextUpcomingSyncedLine by remember(lines, isSynced) {
+        derivedStateOf {
+            if (!isSynced) {
+                -1
+            } else {
+                val anchor = activeRows.lastOrNull() ?: focusLine
+                if (anchor < 0) {
+                    -1
+                } else {
+                    lines.indices.firstOrNull { it > anchor && !lines[it].isGap } ?: -1
+                }
+            }
+        }
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }.collect(onScrollingChange)
@@ -1941,9 +1963,19 @@ internal fun LyricsPanel(
                     positionMs = clock.longValue.coerceAtLeast(0L),
                     durationMs = durationMs,
                     anchors = trackUnsyncedAnchors,
+                    leadMs = UNSYNCED_SCROLL_LEAD_MS,
                 )
             }
         }
+    }
+    val nextUnsyncedLine = remember(lines, unsyncedLine, isSynced) {
+        if (isSynced || unsyncedLine < 0) -1 else advanceSingableLines(lines, unsyncedLine, 1)
+    }
+    val nextTwoUnsyncedLine = remember(lines, unsyncedLine, isSynced) {
+        if (isSynced || unsyncedLine < 0) -1 else advanceSingableLines(lines, unsyncedLine, 2)
+    }
+    val prevUnsyncedLine = remember(lines, unsyncedLine, isSynced) {
+        if (isSynced || unsyncedLine < 0) -1 else advanceSingableLines(lines, unsyncedLine, -1)
     }
 
     val glowing = !reduceAnimation && !reduceDynamicBlur && lyricsBlur &&
@@ -2015,10 +2047,13 @@ internal fun LyricsPanel(
             animationSpec = tween(run.spanMs.toInt(), easing = LinearEasing),
         ) { value, _ -> since.floatValue = value }
     }
-    // Keyed to the track, not to [lines]: toggling the translation replaces
-    // every line while the reader's place in the song is unchanged, and a reset
-    // here would snap the panel back to the top mid-read.
-    var placed by remember(trackKey) { mutableStateOf(false) }
+    // Reset initial snap whenever the track changes, synced mode changes, lines
+    // finish loading, or the panel is closed and reopened later in the song.
+    var placed by remember(trackKey, isSynced, lines.isNotEmpty()) { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (!active) placed = false
+    }
+    val density = LocalDensity.current
     // Unsynced text has no line to hold anywhere, and centred it would only
     // open with half a screen of nothing above the first verse.
     val centered = centerFocus && isSynced
@@ -2033,15 +2068,11 @@ internal fun LyricsPanel(
             (info.viewportStartOffset + info.viewportEndOffset) / 2 - size / 2
         }
     }
-    // Nothing resets [browsing] off [controlsOpen] any more. It used to, so
-    // that tapping the controls back resumed following — but the controls now
-    // also come back by scrolling up, and clearing the flag there handed the
-    // panel straight back to the song mid-gesture, scrolling the reader away
-    // from the line they had gone looking for. The two timers below end a
-    // browse on their own terms.
     // A newer line replaces an unfinished automatic scroll. Only a user's
     // browsing gesture should suspend following, not our own animation.
-    LaunchedEffect(focusLine, browsing, controlsOpen, active) {
+    // Note: [controlsOpen] is intentionally excluded from this effect's keys so
+    // revealing/hiding the player deck never cancels an in-flight line glide.
+    LaunchedEffect(focusLine, browsing, active) {
         if (active && isSynced && !browsing &&
             focusLine >= 0 && focusLine in lines.indices
         ) {
@@ -2051,7 +2082,6 @@ internal fun LyricsPanel(
             snapshotFlow { listState.layoutInfo }.first {
                 it.viewportSize.height > 0 && (!centered || it.beforeContentPadding > 0)
             }
-            // Keep the same anchor whether the playback controls are visible or hidden.
             val visible = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == focusLine }
             when {
                 !placed -> {
@@ -2065,30 +2095,33 @@ internal fun LyricsPanel(
                     }
                     placed = true
                 }
-                // Already on screen, which is the ordinary case of handing over
-                // to the next line: its distance is known, so the move can be
-                // given the run-up's own duration and curve instead of the
-                // list's default spring.
+                // Already on screen: glide briskly so the incoming line settles
+                // cleanly before vocal onset.
                 visible != null -> {
-                    val span = scrollLead(lines, clock.longValue).toInt()
+                    val span = syncedScrollDurationMs(scrollLead(lines, clock.longValue))
                     val distance = (visible.offset - focusOffset(visible.size)).toFloat()
-                    run = ScrollRun(run.id + 1, distance, span)
-                    // The same curve the rows catch up on. Two different
-                    // curves and a row with no delay at all still trails the
-                    // list it is sitting in, which is most of the way to
-                    // looking like the panel cannot keep up with itself.
-                    listState.animateScrollBy(
-                        value = distance,
-                        animationSpec = tween(durationMillis = span, easing = LYRIC_EASING),
-                    )
+                    if (abs(distance) > 2f) {
+                        run = ScrollRun(run.id + 1, distance, span)
+                        listState.animateScrollBy(
+                            value = distance,
+                            animationSpec = tween(durationMillis = span, easing = LYRIC_EASING),
+                        )
+                    }
                 }
-                // Somewhere off screen — after a seek, or a long instrumental
-                // scrolled past. How far is not known without laying the rows
-                // out, so this hands back to the list's own staged scroll.
+                // Somewhere off screen — after a seek or reopening mid-song.
+                // Snap close when far away so rapid consecutive lines can't stall
+                // an animated crawl across dozens of offscreen rows.
                 else -> {
+                    val firstVis = listState.firstVisibleItemIndex
+                    if (abs(focusLine - firstVis) > 5) {
+                        val preTarget = if (focusLine > firstVis) {
+                            (focusLine - 2).coerceAtLeast(0)
+                        } else {
+                            (focusLine + 2).coerceAtMost(lines.lastIndex)
+                        }
+                        listState.scrollToItem(preTarget, scrollOffset = -focusOffset(0))
+                    }
                     listState.animateScrollToItem(focusLine, scrollOffset = -focusOffset(0))
-                    // That lands the row's top on the middle; the last half
-                    // line is settled once its height is known.
                     if (centered) {
                         listState.layoutInfo.visibleItemsInfo
                             .firstOrNull { it.index == focusLine }
@@ -2104,16 +2137,60 @@ internal fun LyricsPanel(
         }
     }
 
-    // Proportional gentle auto-scroll for unsynced lyrics so the listener doesn't
-    // have to manually drag through the whole song. Pauses immediately on user
-    // drag or line picking, and keeps the estimated region in the upper third.
+    // Bottom visibility safety guard: when the player controls are open (or a tall
+    // wrapped/translated row pushes the latest active line or the next upcoming
+    // line down into the floating pills / bottom fade), nudge up just enough so
+    // the active vocal and the start of the next line remain clearly visible.
+    LaunchedEffect(activeRows, nextUpcomingSyncedLine, controlsOpen, viewportHeight, browsing, active) {
+        if (!active || !isSynced || browsing || !placed || centered) return@LaunchedEffect
+        val latestActive = activeRows.lastOrNull() ?: focusLine
+        if (latestActive !in lines.indices) return@LaunchedEffect
+        // Let the primary focus glide run first so we only nudge if still occluded.
+        delay(120L)
+        val info = listState.layoutInfo
+        if (info.viewportSize.height <= 0) return@LaunchedEffect
+        val bottomGuardPx = with(density) { (if (controlsOpen) 78.dp else 32.dp).roundToPx() }
+        val safeBottom = info.viewportEndOffset - bottomGuardPx
+        val activeItem = info.visibleItemsInfo.firstOrNull { it.index == latestActive }
+        val nudgePx = when {
+            activeItem == null -> 0f
+            activeItem.offset + activeItem.size > safeBottom -> {
+                // Bring the active row fully above the bottom guard without pushing its top off-screen.
+                val overflow = (activeItem.offset + activeItem.size - safeBottom).toFloat()
+                overflow.coerceAtMost(activeItem.offset.coerceAtLeast(0).toFloat())
+            }
+            nextUpcomingSyncedLine in lines.indices && nextUpcomingSyncedLine != latestActive -> {
+                val nextItem = info.visibleItemsInfo.firstOrNull { it.index == nextUpcomingSyncedLine }
+                val peekHeight = with(density) { 44.dp.roundToPx() }
+                if (nextItem != null && nextItem.offset + minOf(nextItem.size, peekHeight) > safeBottom) {
+                    val needed = (nextItem.offset + minOf(nextItem.size, peekHeight) - safeBottom).toFloat()
+                    // Only nudge if the active line itself stays comfortably visible at the top.
+                    val maxSafeShift = activeItem.offset.coerceAtLeast(0).toFloat()
+                    needed.coerceAtMost(maxSafeShift)
+                } else {
+                    0f
+                }
+            }
+            else -> 0f
+        }
+        if (nudgePx > 8f) {
+            listState.animateScrollBy(
+                value = nudgePx,
+                animationSpec = tween(durationMillis = 240, easing = LYRIC_EASING),
+            )
+        }
+    }
+
+    // Proactive auto-scroll for unsynced lyrics: anchors the estimated line near
+    // the top (~10% down) with forward lookahead so 1 preceding line AND the next
+    // 3–5 upcoming lines stay cleanly readable even while controls are open.
     LaunchedEffect(unsyncedLine, browsing, active, isSynced, unsyncedAutoScroll, durationMs) {
         if (active && !isSynced && unsyncedAutoScroll && !browsing &&
             unsyncedLine >= 0 && unsyncedLine in lines.indices
         ) {
             snapshotFlow { listState.layoutInfo }.first { it.viewportSize.height > 0 }
             val info = listState.layoutInfo
-            val targetOffset = (info.viewportSize.height * 0.28f).toInt()
+            val targetOffset = (info.viewportSize.height * 0.10f).toInt()
             val visible = info.visibleItemsInfo.firstOrNull { it.index == unsyncedLine }
             when {
                 !placed -> {
@@ -2125,11 +2202,20 @@ internal fun LyricsPanel(
                     if (abs(distance) > 4f) {
                         listState.animateScrollBy(
                             value = distance,
-                            animationSpec = tween(durationMillis = 850, easing = LYRIC_EASING),
+                            animationSpec = tween(durationMillis = 480, easing = LYRIC_EASING),
                         )
                     }
                 }
                 else -> {
+                    val firstVis = listState.firstVisibleItemIndex
+                    if (abs(unsyncedLine - firstVis) > 6) {
+                        val preTarget = if (unsyncedLine > firstVis) {
+                            (unsyncedLine - 2).coerceAtLeast(0)
+                        } else {
+                            (unsyncedLine + 2).coerceAtMost(lines.lastIndex)
+                        }
+                        listState.scrollToItem(preTarget, scrollOffset = -targetOffset)
+                    }
                     listState.animateScrollToItem(unsyncedLine, scrollOffset = -targetOffset)
                 }
             }
@@ -2225,15 +2311,12 @@ internal fun LyricsPanel(
             val offset = if (scrollLine < 0) 0 else index - scrollLine
             val distance = abs(offset)
             val isActive = isSynced && index in activeRows
-            // Symmetric either side of the playing line, and shallow: the two
-            // rows around it stay readable so you can follow back over what was
-            // just sung as well as ahead, and everything past that recedes to
-            // the same floor rather than fading to nothing.
+            val isNextUpcoming = isSynced && index == nextUpcomingSyncedLine
             val falloff = if (centerFocus) LINE_FALLOFF_ALPHA else LINE_FALLOFF_ALPHA_PHONE
             val step = distance.coerceAtMost(falloff.lastIndex)
             val blur by animateDpAsState(
                 targetValue = when {
-                    !isSynced || reduceDynamicBlur || !lyricsBlur || browsing || isActive -> 0.dp
+                    !isSynced || reduceDynamicBlur || !lyricsBlur || browsing || isActive || isNextUpcoming -> 0.dp
                     else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
                 },
                 animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
@@ -2241,11 +2324,18 @@ internal fun LyricsPanel(
             )
             val lineAlpha by animateFloatAsState(
                 targetValue = when {
-                    !isSynced -> 0.95f
+                    !isSynced -> when {
+                        !unsyncedAutoScroll || browsing || unsyncedLine < 0 -> 0.94f
+                        index == unsyncedLine || index == nextUnsyncedLine -> 1f
+                        index == prevUnsyncedLine || index == nextTwoUnsyncedLine -> 0.78f
+                        else -> 0.58f
+                    }
                     isActive -> 1f
                     // Reading by hand is not following along: the stack flattens
                     // to one brightness so no row is being pointed at.
                     browsing -> BROWSING_ALPHA
+                    // Keep the immediate upcoming line crisp and readable 1 line ahead.
+                    isNextUpcoming -> if (centerFocus) 0.88f else 0.86f
                     else -> falloff[step]
                 },
                 animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
@@ -2925,6 +3015,28 @@ private fun CurrentLyricLine(
         ),
     )
     if (!isSynced) {
+        val unsyncedAutoScroll by PlayerSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
+        val allAnchors by PlayerPlatform.host.unsyncedLyricAnchors.collectAsStateWithLifecycle()
+        val trackAnchors = allAnchors[trackKey.toString()].orEmpty()
+        val unsyncedClock = rememberLyricClock(trackKey, playhead, isPlaying, active = unsyncedAutoScroll)
+        val estimatedIdx by remember(lines, unsyncedAutoScroll, durationMs, trackAnchors) {
+            derivedStateOf {
+                if (!unsyncedAutoScroll || (durationMs <= 0L && trackAnchors.isEmpty())) {
+                    -1
+                } else {
+                    estimateUnsyncedLineIndexWithAnchors(
+                        lines = lines,
+                        positionMs = unsyncedClock.longValue.coerceAtLeast(0L),
+                        durationMs = durationMs,
+                        anchors = trackAnchors,
+                        leadMs = UNSYNCED_STRIP_LEAD_MS,
+                    )
+                }
+            }
+        }
+        val stripText = lines.getOrNull(estimatedIdx)?.text?.trim().orEmpty()
+        val fallbackOpen = stringResource(Res.string.open_lyrics)
+        val displayLabel = stripText.ifEmpty { fallbackOpen }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = modifier
@@ -2935,14 +3047,14 @@ private fun CurrentLyricLine(
             Icon(
                 imageVector = BitChordIcons.Instrumental,
                 contentDescription = null,
-                tint = Color.White,
+                tint = Color.White.copy(alpha = if (stripText.isNotEmpty()) 0.72f else 1f),
                 modifier = Modifier.size(16.dp),
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = stringResource(Res.string.open_lyrics),
+                text = displayLabel,
                 style = stripStyle,
-                color = Color.White,
+                color = Color.White.copy(alpha = if (stripText.isNotEmpty()) 0.90f else 1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -2961,7 +3073,7 @@ private fun CurrentLyricLine(
     val clock = rememberLyricClock(trackKey, playhead, isPlaying)
 
     val index by remember(lines) {
-        derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue } }
+        derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue + STRIP_SWITCH_LEAD_MS } }
     }
     val current = lines.getOrNull(index)
     // Before the first line, and through instrumental breaks, show the note.

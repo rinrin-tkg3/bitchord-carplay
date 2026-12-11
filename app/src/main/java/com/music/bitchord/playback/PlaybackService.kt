@@ -9180,7 +9180,7 @@ class PlaybackService : MediaLibraryService() {
         lyricsTickerJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 updateLiveLyrics()
-                delay(150L)
+                delay(100L)
             }
         }
     }
@@ -9209,7 +9209,16 @@ class PlaybackService : MediaLibraryService() {
 
         val anchors = currentSong?.let { UnsyncedLyricsAudioAligner.anchorsFor(it.videoId) }.orEmpty()
         val preview = if (!lines.isNullOrEmpty()) {
-            currentAndNextLyricLines(lines, adjustedPos, durationMs, anchors)
+            // Anticipate the widget's ~290ms slide-up animation + 100ms ticker cadence
+            // so synced lines settle right on the beat, and keep unsynced lines slightly ahead.
+            currentAndNextLyricLines(
+                lines = lines,
+                positionMs = adjustedPos,
+                durationMs = durationMs,
+                anchors = anchors,
+                syncedLeadMs = 350L,
+                unsyncedLeadMs = 1_500L,
+            )
         } else {
             null
         }

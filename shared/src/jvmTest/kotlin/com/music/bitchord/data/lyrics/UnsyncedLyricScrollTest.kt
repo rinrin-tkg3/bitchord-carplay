@@ -177,4 +177,51 @@ class UnsyncedLyricScrollTest {
         assertEquals(2, mergedLaterConflict[0].lineIndex)
         assertEquals(8, mergedLaterConflict[1].lineIndex)
     }
+
+    @Test
+    fun `advanceSingableLines skips blank spacers and section headers in both directions`() {
+        val lines = listOf(
+            LyricLine(0L, "[Intro]"),
+            LyricLine(0L, "First verse line"),
+            LyricLine(0L, ""),
+            LyricLine(0L, "[Chorus]"),
+            LyricLine(0L, "Chorus line one"),
+            LyricLine(0L, "Chorus line two"),
+        )
+        assertEquals(4, advanceSingableLines(lines, fromIndex = 1, delta = 1))
+        assertEquals(5, advanceSingableLines(lines, fromIndex = 1, delta = 2))
+        assertEquals(5, advanceSingableLines(lines, fromIndex = 1, delta = 99))
+        assertEquals(1, advanceSingableLines(lines, fromIndex = 4, delta = -1))
+        assertEquals(1, advanceSingableLines(lines, fromIndex = 4, delta = -10))
+    }
+
+    @Test
+    fun `anticipatory lead advances synced widget previews and unsynced anchor tracking proactively`() {
+        val synced = listOf(
+            LyricLine(10_000L, "Line A"),
+            LyricLine(14_000L, "Line B"),
+            LyricLine(18_000L, "Line C"),
+        )
+        // 250ms before Line B starts: without lead still on Line A; with 350ms widget lead transitions to Line B.
+        val noLead = currentAndNextLyricLines(synced, positionMs = 13_750L, durationMs = 60_000L)
+        assertEquals("Line A", noLead?.current)
+        val withLead = currentAndNextLyricLines(
+            synced,
+            positionMs = 13_750L,
+            durationMs = 60_000L,
+            syncedLeadMs = 350L,
+        )
+        assertEquals("Line B", withLead?.current)
+        assertEquals("Line C", withLead?.next)
+
+        // Unsynced leadMs shifts anchor extrapolation forward so scrolling never falls behind.
+        val unsynced = (0..12).map { i -> LyricLine(0L, "Unsynced lyric line $i") }
+        val anchors = listOf(UnsyncedLyricAnchor(lineIndex = 2, positionMs = 20_000L))
+        val atZeroLead = estimateUnsyncedLineIndexWithAnchors(unsynced, 20_500L, 120_000L, anchors, leadMs = 0L)
+        val atProactiveLead = estimateUnsyncedLineIndexWithAnchors(unsynced, 20_500L, 120_000L, anchors, leadMs = 4_500L)
+        assertTrue(
+            atProactiveLead >= atZeroLead,
+            "Expected proactive lead ($atProactiveLead) >= zero lead ($atZeroLead)",
+        )
+    }
 }

@@ -260,6 +260,7 @@ internal fun PlayerScrubber(
             style = seekBarStyle,
             isPlaying = isPlaying,
             reduceAnimation = reduceAnimation,
+            durationMs = durationMs,
         )
         Box(
             modifier = Modifier

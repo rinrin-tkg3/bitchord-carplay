@@ -68,16 +68,26 @@ object UnsyncedLyricsAudioAligner {
     private const val TARGET_SAMPLE_RATE = 8_000
     private const val RING_SECONDS = 12
     private const val RING_CAPACITY = TARGET_SAMPLE_RATE * RING_SECONDS
-    private const val CLIP_SECONDS = 6
+    private const val CLIP_SECONDS = 5
     private const val CLIP_SAMPLES = TARGET_SAMPLE_RATE * CLIP_SECONDS
+    private const val MIN_CLIP_SECONDS = 3
+    private const val MIN_CLIP_SAMPLES = TARGET_SAMPLE_RATE * MIN_CLIP_SECONDS
     private const val MIN_CLIP_RMS = 0.010f
-    private const val INITIAL_LISTEN_DELAY_MS = 6_200L
-    private const val PERIODIC_LISTEN_INTERVAL_MS = 9_500L
-    private const val SEEK_LISTEN_DELAY_MS = 6_000L
+    private const val INITIAL_LISTEN_DELAY_MS = 3_400L
+    private const val WARM_PANEL_LISTEN_DELAY_MS = 400L
+    private const val PERIODIC_LISTEN_INTERVAL_MS = 6_000L
+    private const val SEEK_LISTEN_DELAY_MS = 3_400L
     private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
     private const val CACHE_FILE_NAME = "unsynced_audio_anchors.json"
     private const val MAX_CACHED_TRACKS = 400
-    private const val ANCHOR_COVERAGE_RADIUS_MS = 13_000L
+    private const val ANCHOR_COVERAGE_RADIUS_MS = 7_500L
+    /**
+     * Gemini listens to a rolling 5-second clip and matches the phrase sung in
+     * the final ~2–3 seconds. Compensating the vocal midpoint (~1.8s before
+     * clipEndPosMs) prevents stored anchors from sitting 1–2 lines behind live
+     * vocals once network latency is factored in.
+     */
+    private const val CLIP_ANCHOR_LEAD_COMPENSATION_MS = 1_800L
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -238,7 +248,7 @@ object UnsyncedLyricsAudioAligner {
 
     fun onPlaybackSeekOrReset() {
         clearRingBuffer()
-        if (tapEnabled) {
+        if (shouldRunAlignment()) {
             restartLoop(initialDelayMs = SEEK_LISTEN_DELAY_MS)
         }
     }
@@ -246,7 +256,13 @@ object UnsyncedLyricsAudioAligner {
     fun setLyricsPanelVisible(visible: Boolean) {
         if (lyricsPanelVisible == visible) return
         lyricsPanelVisible = visible
-        refreshRunningState(initialDelayMs = if (visible) 2_500L else INITIAL_LISTEN_DELAY_MS)
+        val bufferWarm = synchronized(ringLock) { ringFilled >= MIN_CLIP_SAMPLES }
+        val delayMs = when {
+            visible && bufferWarm -> WARM_PANEL_LISTEN_DELAY_MS
+            visible -> 1_600L
+            else -> INITIAL_LISTEN_DELAY_MS
+        }
+        refreshRunningState(initialDelayMs = delayMs)
     }
 
     private fun clearRingBuffer() {
@@ -266,14 +282,22 @@ object UnsyncedLyricsAudioAligner {
         return BuildConfig.GEMINI_API_KEY.trim()
     }
 
-    private fun shouldRunAlignment(): Boolean {
+    /**
+     * Keeps the lightweight 192 KB PCM ring buffer passively warm whenever an
+     * unsynced track plays (zero network/API calls until a lyrics surface is open),
+     * so opening the lyrics panel mid-song locks on within ~1–2s instead of 10s+.
+     */
+    private fun shouldTapAudio(): Boolean {
         if (!AppSettings.syncedLyrics.value) return false
         if (!AppSettings.unsyncedLyricsAutoScroll.value) return false
         if (!AppSettings.unsyncedLyricsAudioSync.value) return false
         if (!playing || activeTrack == null) return false
-        if (effectiveGeminiKey().isBlank()) return false
-        val wantsLyrics = lyricsPanelVisible || (AppSettings.widgetLyrics.value && hasPlacedWidgets())
-        return wantsLyrics
+        return effectiveGeminiKey().isNotBlank()
+    }
+
+    private fun shouldRunAlignment(): Boolean {
+        if (!shouldTapAudio()) return false
+        return lyricsPanelVisible || (AppSettings.widgetLyrics.value && hasPlacedWidgets())
     }
 
     private fun hasPlacedWidgets(): Boolean {
@@ -287,8 +311,8 @@ object UnsyncedLyricsAudioAligner {
     }
 
     private fun refreshRunningState(initialDelayMs: Long) {
+        tapEnabled = shouldTapAudio()
         val active = shouldRunAlignment()
-        tapEnabled = active
         if (!active) {
             listenJob?.cancel()
             listenJob = null
@@ -312,7 +336,7 @@ object UnsyncedLyricsAudioAligner {
                 }
                 delay(PERIODIC_LISTEN_INTERVAL_MS)
             }
-            tapEnabled = shouldRunAlignment()
+            tapEnabled = shouldTapAudio()
         }
     }
 
@@ -326,8 +350,9 @@ object UnsyncedLyricsAudioAligner {
         if (clipEndPosMs < 0L) return
 
         // Skip if we already have a persisted/live anchor covering this region of the song.
+        val anchorPosMs = (clipEndPosMs - CLIP_ANCHOR_LEAD_COMPENSATION_MS).coerceAtLeast(0L)
         val existing = anchorsFor(track.trackId)
-        if (existing.any { abs(it.positionMs - clipEndPosMs) < ANCHOR_COVERAGE_RADIUS_MS }) {
+        if (existing.any { abs(it.positionMs - anchorPosMs) < ANCHOR_COVERAGE_RADIUS_MS }) {
             return
         }
 
@@ -367,7 +392,7 @@ object UnsyncedLyricsAudioAligner {
             .coerceIn(0.40f, 0.96f)
         val anchor = UnsyncedLyricAnchor(
             lineIndex = matched.lineIndex,
-            positionMs = clipEndPosMs,
+            positionMs = anchorPosMs,
             confidence = combinedConfidence,
         )
         val updatedList = mergeUnsyncedAnchors(anchorsFor(track.trackId), anchor)
@@ -377,14 +402,13 @@ object UnsyncedLyricsAudioAligner {
         persistCacheAsync(updatedMap)
         Log.d(
             TAG,
-            "Anchored ${track.title} @ ${clipEndPosMs}ms -> line ${matched.lineIndex} (heard=\"${heard.take(24)}\", conf=$combinedConfidence)",
+            "Anchored ${track.title} @ ${anchorPosMs}ms (clipEnd=${clipEndPosMs}ms) -> line ${matched.lineIndex} (heard=\"${heard.take(24)}\", conf=$combinedConfidence)",
         )
     }
 
     private fun snapshotLatestClip(): Pair<ShortArray, Long>? {
         synchronized(ringLock) {
-            val minSamples = TARGET_SAMPLE_RATE * 4 // need at least 4s of audio
-            if (ringFilled < minSamples || ringLastTrackPosMs < 0L) return null
+            if (ringFilled < MIN_CLIP_SAMPLES || ringLastTrackPosMs < 0L) return null
             val take = minOf(ringFilled, CLIP_SAMPLES)
             val out = ShortArray(take)
             val start = (ringWritePos - take + RING_CAPACITY) % RING_CAPACITY
@@ -423,13 +447,13 @@ object UnsyncedLyricsAudioAligner {
             singable.subList(from, to)
         }
         return buildString {
-            appendLine("You listen to a short 6-second audio clip from a song and align it to the provided numbered lyrics.")
+            appendLine("You listen to a short 5-second audio clip from a song and align it to the provided numbered lyrics.")
             appendLine("Track: ${track.title} - ${track.artist}")
             appendLine("Clip ends at: ${clipEndPosMs / 1000}s / ${(track.durationMs / 1000).coerceAtLeast(1)}s")
             appendLine("Instructions:")
             appendLine("1. Listen carefully to the singing vocals (ignore background instruments).")
             appendLine("2. If there are NO clear vocals (purely instrumental/silence), set instrumental=true, heard=\"\", lineIndex=-1.")
-            appendLine("3. Otherwise, transcribe the brief phrase heard in the LAST 2-3 seconds of the clip into \"heard\", and pick the numbered lineIndex that best matches what is being sung at the END of the clip.")
+            appendLine("3. Otherwise, transcribe the words sung in the VERY LAST 1.5–2.5 seconds of the clip into \"heard\", and pick the numbered lineIndex that is being sung RIGHT AT THE END of the clip (prefer the later line when a phrase transitions between two lines).")
             appendLine("4. If a chorus repeats, choose the occurrence consistent with the clip timestamp.")
             appendLine("Return ONLY strict JSON: {\"instrumental\": bool, \"heard\": string, \"lineIndex\": int, \"confidence\": number}")
             appendLine()

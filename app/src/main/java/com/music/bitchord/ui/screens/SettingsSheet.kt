@@ -1341,7 +1341,7 @@ fun SettingsScreen(
                 )
             }
             val seekBarStyleTitle = "シークバーのデザイン"
-            row(seekBarStyleTitle, "seekbar", "scrubber", "slider", "wavy", "waveform", "glow", "シークバー", "波形", "デザイン") {
+            row(seekBarStyleTitle, "seekbar", "scrubber", "slider", "wavy", "waveform", "glow", "material3", "dashed", "arrow", "シークバー", "波形", "破線", "矢印", "デザイン") {
                 SettingsRow(
                     icon = Icons.Rounded.Waves,
                     title = seekBarStyleTitle,
@@ -3619,6 +3619,7 @@ private fun SeekBarStylePickerDialog(
                             onValueChange = { previewPos = it },
                             style = style,
                             isPlaying = true,
+                            durationMs = 215_000L,
                             activeColor = if (isSelected) previewAccent else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                             inactiveColor = previewTrack,
                         )

@@ -16,18 +16,27 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -35,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -48,8 +58,13 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.music.bitchord.data.settings.MixBlend
 import com.music.bitchord.data.settings.SeekBarStyle
 import kotlinx.coroutines.delay
@@ -57,6 +72,9 @@ import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -65,6 +83,7 @@ import kotlin.math.sin
  * Slider can't be shaped like this — it always draws a thumb and a tall
  * track — so this is drawn directly.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ThinSlider(
     value: Float,
@@ -115,12 +134,16 @@ fun ThinSlider(
     vibrant: Boolean = false,
     /** Visual design style for playback seek bars; volume sliders stay [SeekBarStyle.CAPSULE]. */
     style: SeekBarStyle = SeekBarStyle.CAPSULE,
-    /** Drives live wave animation for [SeekBarStyle.WAVY] and spark glow for [SeekBarStyle.GLOW]. */
+    /** Drives live wave animation for wavy styles and spark glow for [SeekBarStyle.GLOW]. */
     isPlaying: Boolean = true,
     /** Disables continuous wave motion when reduced motion is enabled. */
     reduceAnimation: Boolean = false,
+    /** Track duration in ms; when positive, shows a floating timestamp pill while scrubbing. */
+    durationMs: Long = 0L,
 ) {
     var dragging by remember { mutableStateOf(false) }
+    var lastDragFraction by remember { mutableFloatStateOf(value.coerceIn(0f, 1f)) }
+    var sliderWidthPx by remember { mutableIntStateOf(0) }
     val height by animateDpAsState(
         targetValue = if (dragging) activeHeight else idleHeight,
         animationSpec = spring(
@@ -137,21 +160,35 @@ fun ThinSlider(
         ),
         label = "sliderDragProgress",
     )
-    val waveAmplitudeFactor by animateFloatAsState(
-        targetValue = if (style == SeekBarStyle.WAVY && (isPlaying || dragging)) 1f else 0f,
-        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
-        label = "waveAmp",
+    val multiWaveAmplitudeFactor by animateFloatAsState(
+        targetValue = if (style == SeekBarStyle.MULTI_WAVE && (isPlaying || dragging)) 1f else 0f,
+        animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
+        label = "multiWaveAmp",
     )
-    val wavePhase = if (style == SeekBarStyle.WAVY && isPlaying && !reduceAnimation) {
-        val transition = rememberInfiniteTransition(label = "wavySeekPhase")
+    val multiWavePhase1 = if (style == SeekBarStyle.MULTI_WAVE && isPlaying && !reduceAnimation) {
+        val transition = rememberInfiniteTransition(label = "multiWavePhase1")
         transition.animateFloat(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1_100, easing = LinearEasing),
+                animation = tween(durationMillis = 2_600, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart,
             ),
-            label = "wavySeekPhaseValue",
+            label = "multiWavePhase1Value",
+        )
+    } else {
+        null
+    }
+    val multiWavePhase2 = if (style == SeekBarStyle.MULTI_WAVE && isPlaying && !reduceAnimation) {
+        val transition = rememberInfiniteTransition(label = "multiWavePhase2")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3_700, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "multiWavePhase2Value",
         )
     } else {
         null
@@ -198,6 +235,7 @@ fun ThinSlider(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .onSizeChanged { sliderWidthPx = it.width }
             // Generous invisible touch target — the visible bar is only ~7dp.
             .height(activeHeight + 22.dp)
             // One gesture loop for both taps and drags. Two separate detectors
@@ -207,7 +245,9 @@ fun ThinSlider(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     dragging = true
-                    onValueChange((down.position.x / size.width).coerceIn(0f, 1f))
+                    val startFrac = (down.position.x / size.width).coerceIn(0f, 1f)
+                    lastDragFraction = startFrac
+                    onValueChange(startFrac)
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -217,7 +257,9 @@ fun ThinSlider(
                             break
                         }
                         if (pointer.positionChanged()) {
-                            onValueChange((pointer.position.x / size.width).coerceIn(0f, 1f))
+                            val nextFrac = (pointer.position.x / size.width).coerceIn(0f, 1f)
+                            lastDragFraction = nextFrac
+                            onValueChange(nextFrac)
                             pointer.consume()
                         }
                     }
@@ -228,85 +270,236 @@ fun ThinSlider(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val canvasHeight = if (style == SeekBarStyle.CAPSULE) height else (activeHeight + 10.dp)
-        Canvas(
-            Modifier
-                .fillMaxWidth()
-                .height(canvasHeight)
-                .vibrantChrome(vibrant),
-        ) {
+        if (style == SeekBarStyle.WAVY) {
+            val density = LocalDensity.current
             val cover = if (dragging) 0f else mixPulse?.cover ?: 0f
             val base = value.coerceIn(0f, 1f)
             val fraction = base + (1f - base) * cover
             val fillAlpha = if (dragging) activeColor.alpha else mixPulse?.alpha(activeColor.alpha) ?: activeColor.alpha
             val effectiveActive = activeColor.copy(alpha = fillAlpha)
-
-            when (style) {
-                SeekBarStyle.CAPSULE -> {
-                    val radius = CornerRadius(size.height / 2f)
-                    drawRoundRect(color = inactiveColor, cornerRadius = radius)
+            val strokePx = with(density) { (4.0f + 1.4f * dragProgress).dp.toPx() }
+            val indicatorStroke = remember(strokePx) {
+                Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            }
+            val wavyBoxHeight = activeHeight + 12.dp
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(wavyBoxHeight)
+                    .vibrantChrome(vibrant),
+                contentAlignment = Alignment.Center,
+            ) {
+                LinearWavyProgressIndicator(
+                    progress = { (fraction * fillFactor).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(14.dp + (dragProgress * 3f).dp),
+                    color = effectiveActive,
+                    trackColor = inactiveColor,
+                    stroke = indicatorStroke,
+                    trackStroke = indicatorStroke,
+                    gapSize = if (fillFactor > 0.05f) 10.dp else 4.dp,
+                    stopSize = 4.dp,
+                    amplitude = { p ->
+                        if ((isPlaying || dragging) && p > 0.01f && p < 0.995f) 1f else 0f
+                    },
+                    wavelength = 30.dp,
+                    waveSpeed = if (isPlaying && !reduceAnimation) 20.dp else 0.dp,
+                )
+                // Overlay Automix transition window + Material 3 Expressive vertical pill handle.
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(wavyBoxHeight),
+                ) {
+                    val centerY = size.height / 2f
+                    val barH = strokePx
                     drawTransitionWindowOverlay(
                         window = shownWindow,
                         windowAlpha = windowAlpha,
                         markerColor = markerColor,
-                        top = 0f,
-                        trackHeight = size.height,
-                        radius = radius,
+                        top = centerY - barH / 2f,
+                        trackHeight = barH,
+                        radius = CornerRadius(barH / 2f),
                     )
-                    val filled = size.width * fraction * fillFactor
-                    if (filled > 0f) {
+                    if (fillFactor > 0.05f) {
+                        val thumbW = (3.8f + 1.0f * dragProgress).dp.toPx()
+                        val thumbH = (16.5f + 4.5f * dragProgress).dp.toPx().coerceAtMost(size.height)
+                        val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
+                        val thumbX = filledX.coerceIn(
+                            thumbW / 2f,
+                            (size.width - thumbW / 2f).coerceAtLeast(thumbW / 2f),
+                        )
                         drawRoundRect(
-                            color = effectiveActive,
-                            size = Size(
-                                filled.coerceAtLeast(size.height * fillFactor).coerceAtMost(size.width),
-                                size.height,
-                            ),
-                            cornerRadius = radius,
+                            color = effectiveActive.copy(alpha = (effectiveActive.alpha * fillFactor).coerceIn(0f, 1f)),
+                            topLeft = Offset(thumbX - thumbW / 2f, centerY - thumbH / 2f),
+                            size = Size(thumbW, thumbH),
+                            cornerRadius = CornerRadius(thumbW / 2f),
                         )
                     }
                 }
-                SeekBarStyle.WAVY -> drawWavySeekBar(
-                    fraction = fraction,
-                    fillFactor = fillFactor,
-                    dragProgress = dragProgress,
-                    waveAmpFactor = waveAmplitudeFactor,
-                    phaseRad = wavePhase?.value ?: 0f,
-                    activeColor = effectiveActive,
-                    inactiveColor = inactiveColor,
-                    shownWindow = shownWindow,
-                    windowAlpha = windowAlpha,
-                    markerColor = markerColor,
-                )
-                SeekBarStyle.WAVEFORM -> drawWaveformSeekBar(
-                    fraction = fraction,
-                    fillFactor = fillFactor,
-                    dragProgress = dragProgress,
-                    activeColor = effectiveActive,
-                    inactiveColor = inactiveColor,
-                    markerColor = markerColor,
-                    shownWindow = shownWindow,
-                    windowAlpha = windowAlpha,
-                )
-                SeekBarStyle.DOT -> drawDotSeekBar(
-                    fraction = fraction,
-                    fillFactor = fillFactor,
-                    dragProgress = dragProgress,
-                    activeColor = effectiveActive,
-                    inactiveColor = inactiveColor,
-                    shownWindow = shownWindow,
-                    windowAlpha = windowAlpha,
-                    markerColor = markerColor,
-                )
-                SeekBarStyle.GLOW -> drawGlowSeekBar(
-                    fraction = fraction,
-                    fillFactor = fillFactor,
-                    dragProgress = dragProgress,
-                    activeColor = effectiveActive,
-                    inactiveColor = inactiveColor,
-                    shownWindow = shownWindow,
-                    windowAlpha = windowAlpha,
-                    markerColor = markerColor,
-                )
+            }
+        } else {
+            val canvasHeight = when (style) {
+                SeekBarStyle.CAPSULE -> height
+                SeekBarStyle.MULTI_WAVE -> activeHeight + 14.dp
+                else -> activeHeight + 10.dp
+            }
+            Canvas(
+                Modifier
+                    .fillMaxWidth()
+                    .height(canvasHeight)
+                    .vibrantChrome(vibrant),
+            ) {
+                val cover = if (dragging) 0f else mixPulse?.cover ?: 0f
+                val base = value.coerceIn(0f, 1f)
+                val fraction = base + (1f - base) * cover
+                val fillAlpha = if (dragging) activeColor.alpha else mixPulse?.alpha(activeColor.alpha) ?: activeColor.alpha
+                val effectiveActive = activeColor.copy(alpha = fillAlpha)
+
+                when (style) {
+                    SeekBarStyle.CAPSULE -> {
+                        val radius = CornerRadius(size.height / 2f)
+                        drawRoundRect(color = inactiveColor, cornerRadius = radius)
+                        drawTransitionWindowOverlay(
+                            window = shownWindow,
+                            windowAlpha = windowAlpha,
+                            markerColor = markerColor,
+                            top = 0f,
+                            trackHeight = size.height,
+                            radius = radius,
+                        )
+                        val filled = size.width * fraction * fillFactor
+                        if (filled > 0f) {
+                            drawRoundRect(
+                                color = effectiveActive,
+                                size = Size(
+                                    filled.coerceAtLeast(size.height * fillFactor).coerceAtMost(size.width),
+                                    size.height,
+                                ),
+                                cornerRadius = radius,
+                            )
+                        }
+                    }
+                    SeekBarStyle.WAVY -> Unit
+                    SeekBarStyle.MULTI_WAVE -> drawMultiWaveSeekBar(
+                        fraction = fraction,
+                        fillFactor = fillFactor,
+                        dragProgress = dragProgress,
+                        waveAmpFactor = multiWaveAmplitudeFactor,
+                        phase1 = multiWavePhase1?.value ?: 0f,
+                        phase2 = multiWavePhase2?.value ?: 0f,
+                        activeColor = effectiveActive,
+                        inactiveColor = inactiveColor,
+                        shownWindow = shownWindow,
+                        windowAlpha = windowAlpha,
+                        markerColor = markerColor,
+                    )
+                    SeekBarStyle.DASHED -> drawDashedCapsuleSeekBar(
+                        fraction = fraction,
+                        fillFactor = fillFactor,
+                        dragProgress = dragProgress,
+                        activeColor = effectiveActive,
+                        inactiveColor = inactiveColor,
+                        shownWindow = shownWindow,
+                        windowAlpha = windowAlpha,
+                        markerColor = markerColor,
+                    )
+                    SeekBarStyle.DOTTED_ARROW -> drawDottedArrowSeekBar(
+                        fraction = fraction,
+                        fillFactor = fillFactor,
+                        dragProgress = dragProgress,
+                        activeColor = effectiveActive,
+                        inactiveColor = inactiveColor,
+                        shownWindow = shownWindow,
+                        windowAlpha = windowAlpha,
+                        markerColor = markerColor,
+                    )
+                    SeekBarStyle.WAVEFORM -> drawWaveformSeekBar(
+                        fraction = fraction,
+                        fillFactor = fillFactor,
+                        dragProgress = dragProgress,
+                        activeColor = effectiveActive,
+                        inactiveColor = inactiveColor,
+                        markerColor = markerColor,
+                        shownWindow = shownWindow,
+                        windowAlpha = windowAlpha,
+                    )
+                    SeekBarStyle.DOT -> drawDotSeekBar(
+                        fraction = fraction,
+                        fillFactor = fillFactor,
+                        dragProgress = dragProgress,
+                        activeColor = effectiveActive,
+                        inactiveColor = inactiveColor,
+                        shownWindow = shownWindow,
+                        windowAlpha = windowAlpha,
+                        markerColor = markerColor,
+                    )
+                    SeekBarStyle.GLOW -> drawGlowSeekBar(
+                        fraction = fraction,
+                        fillFactor = fillFactor,
+                        dragProgress = dragProgress,
+                        activeColor = effectiveActive,
+                        inactiveColor = inactiveColor,
+                        shownWindow = shownWindow,
+                        windowAlpha = windowAlpha,
+                        markerColor = markerColor,
+                    )
+                }
+            }
+        }
+        // Floating scrub timestamp bubble (inspired by SantopimediaControl3.5):
+        // occupies zero layout space so it never shifts player controls while dragging.
+        if (durationMs > 0L) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+                        layout(0, 0) {
+                            val anchorX = (sliderWidthPx * lastDragFraction).roundToInt() - placeable.width / 2
+                            val maxX = (sliderWidthPx - placeable.width).coerceAtLeast(0)
+                            val clampedX = anchorX.coerceIn(0, maxX)
+                            val yOffset = -placeable.height - 4.dp.roundToPx()
+                            placeable.placeRelative(clampedX, yOffset)
+                        }
+                    },
+            ) {
+                AnimatedVisibility(
+                    visible = dragging,
+                    enter = fadeIn(tween(130)) + scaleIn(
+                        initialScale = 0.84f,
+                        animationSpec = tween(140, easing = FastOutSlowInEasing),
+                        transformOrigin = TransformOrigin(0.5f, 1f),
+                    ),
+                    exit = fadeOut(tween(110)) + scaleOut(
+                        targetScale = 0.84f,
+                        animationSpec = tween(110),
+                        transformOrigin = TransformOrigin(0.5f, 1f),
+                    ),
+                ) {
+                    val scrubMs = (durationMs * lastDragFraction).toLong().coerceIn(0L, durationMs)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.80f))
+                            .border(
+                                width = 0.5.dp,
+                                color = Color.White.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(8.dp),
+                            )
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = formatScrubTime(scrubMs),
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
             }
         }
         // Composed only while switching or mixing. The infinite animation therefore costs no
@@ -370,12 +563,119 @@ private fun DrawScope.drawTransitionWindowOverlay(
     )
 }
 
-private fun DrawScope.drawWavySeekBar(
+private fun formatScrubTime(ms: Long): String {
+    val totalSec = (ms / 1_000L).coerceAtLeast(0L)
+    val h = totalSec / 3_600L
+    val m = (totalSec % 3_600L) / 60L
+    val s = totalSec % 60L
+    return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
+/**
+ * Dual-layer translucent sound waves rising gently above the played capsule bar
+ * (inspired by SantopimediaControl3.5's multi-wave style), flattening smoothly
+ * when paused.
+ */
+private fun DrawScope.drawMultiWaveSeekBar(
     fraction: Float,
     fillFactor: Float,
     dragProgress: Float,
     waveAmpFactor: Float,
-    phaseRad: Float,
+    phase1: Float,
+    phase2: Float,
+    activeColor: Color,
+    inactiveColor: Color,
+    shownWindow: ClosedFloatingPointRange<Float>?,
+    windowAlpha: Float,
+    markerColor: Color,
+) {
+    val trackH = (4.6f + 2.0f * dragProgress).dp.toPx()
+    val r = trackH / 2f
+    // Anchor the baseline slightly below center so the dual waves have headroom above it.
+    val baseY = size.height * 0.66f
+    val topY = baseY - r
+    val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
+
+    // Unplayed track
+    drawRoundRect(
+        color = inactiveColor,
+        topLeft = Offset(0f, topY),
+        size = Size(size.width, trackH),
+        cornerRadius = CornerRadius(r),
+    )
+    drawTransitionWindowOverlay(
+        window = shownWindow,
+        windowAlpha = windowAlpha,
+        markerColor = markerColor,
+        top = topY,
+        trackHeight = trackH,
+        radius = CornerRadius(r),
+    )
+
+    if (filledX > 1f) {
+        val maxAmp = (topY - 1.dp.toPx()).coerceAtLeast(0f)
+        val amp = min(trackH * 1.45f, maxAmp) * waveAmpFactor
+        if (amp > 0.5f && filledX > trackH) {
+            val ramp = min(filledX * 0.45f, trackH * 5.0f).coerceAtLeast(1f)
+            val freq1 = (2.0 * PI / 38.dp.toPx()).toFloat()
+            val freq2 = (2.0 * PI / 54.dp.toPx()).toFloat()
+            val stepPx = 2.dp.toPx().coerceAtLeast(2f)
+
+            fun buildHump(freq: Float, phase: Float, scale: Float): Path {
+                val p = Path()
+                p.moveTo(0f, topY + r * 0.35f)
+                var x = 0f
+                while (x < filledX) {
+                    val env = min(1f, x / ramp) * min(1f, (filledX - x) / ramp)
+                    val wave = 0.5f + 0.5f * sin(x * freq + phase)
+                    val y = topY - amp * scale * wave * env
+                    p.lineTo(x, y)
+                    x += stepPx
+                }
+                p.lineTo(filledX, topY + r * 0.35f)
+                p.close()
+                return p
+            }
+
+            drawPath(
+                path = buildHump(freq1, phase1, 1.0f),
+                color = activeColor.copy(alpha = (activeColor.alpha * 0.52f).coerceIn(0f, 1f)),
+            )
+            drawPath(
+                path = buildHump(freq2, 1.7f - phase2, 0.78f),
+                color = activeColor.copy(alpha = (activeColor.alpha * 0.32f).coerceIn(0f, 1f)),
+            )
+        }
+
+        // Solid played capsule foundation
+        drawRoundRect(
+            color = activeColor,
+            topLeft = Offset(0f, topY),
+            size = Size(max(filledX, trackH * fillFactor).coerceAtMost(size.width), trackH),
+            cornerRadius = CornerRadius(r),
+        )
+
+        // Subtle crisp bead at playhead
+        if (fillFactor > 0.05f) {
+            val dotR = (4.2f + 1.8f * dragProgress).dp.toPx()
+            val dotX = filledX.coerceIn(dotR, (size.width - dotR).coerceAtLeast(dotR))
+            drawCircle(
+                color = activeColor.copy(alpha = (activeColor.alpha * fillFactor).coerceIn(0f, 1f)),
+                radius = dotR,
+                center = Offset(dotX, baseY),
+            )
+        }
+    }
+}
+
+/**
+ * SantopimediaControl3.5's signature capsule + tall vertical marker + fixed-grid
+ * aligned rounded dashes for the unplayed track.
+ */
+private fun DrawScope.drawDashedCapsuleSeekBar(
+    fraction: Float,
+    fillFactor: Float,
+    dragProgress: Float,
     activeColor: Color,
     inactiveColor: Color,
     shownWindow: ClosedFloatingPointRange<Float>?,
@@ -383,71 +683,138 @@ private fun DrawScope.drawWavySeekBar(
     markerColor: Color,
 ) {
     val centerY = size.height / 2f
-    val strokePx = (3.4f + 1.2f * dragProgress).dp.toPx()
-    val thumbW = (3.6f + 1.0f * dragProgress).dp.toPx()
-    val thumbH = (14.5f + 4.0f * dragProgress).dp.toPx().coerceAtMost(size.height)
-    val thumbGap = 4.dp.toPx()
+    val trackH = (4.6f + 2.2f * dragProgress).dp.toPx()
+    val r = trackH / 2f
+    val markerW = (3.4f + 1.1f * dragProgress).dp.toPx()
+    val markerH = (15.0f + 4.0f * dragProgress).dp.toPx().coerceAtMost(size.height)
     val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
 
-    // Unplayed straight track on the right
-    val rightStart = (filledX + thumbGap).coerceAtMost(size.width)
-    if (rightStart < size.width) {
-        drawLine(
-            color = inactiveColor,
-            start = Offset(rightStart, centerY),
-            end = Offset(size.width, centerY),
-            strokeWidth = strokePx,
-            cap = StrokeCap.Round,
-        )
-    }
-    drawTransitionWindowOverlay(
-        window = shownWindow,
-        windowAlpha = windowAlpha,
-        markerColor = markerColor,
-        top = centerY - strokePx / 2f,
-        trackHeight = strokePx,
-        radius = CornerRadius(strokePx / 2f),
-    )
-
-    // Played sinusoidal wave on the left
-    val waveEnd = (filledX - thumbGap).coerceAtLeast(0f)
-    if (waveEnd > 1f) {
-        val wavelength = 22.dp.toPx()
-        val maxAmp = (3.3f + 0.9f * dragProgress).dp.toPx()
-            .coerceAtMost((size.height - strokePx) / 2f)
-        val amp = maxAmp * waveAmpFactor
-        val path = Path()
-        val stepPx = 2.dp.toPx().coerceAtLeast(1.5f)
-        var x = 0f
-        var first = true
-        while (x <= waveEnd) {
-            // Taper gently near the thumb junction so the wave meets the center cleanly
-            val edgeTaper = ((waveEnd - x) / (wavelength * 0.4f)).coerceIn(0f, 1f)
-            val y = centerY + sin((x / wavelength) * (2.0 * PI) - phaseRad).toFloat() * amp * edgeTaper
-            if (first) {
-                path.moveTo(x, y)
-                first = false
+    // Unplayed: fixed-grid aligned rounded dashes (never crawls as progress advances)
+    val dashW = (r * 3.4f).coerceAtLeast(7.dp.toPx())
+    val dashGap = (r * 2.6f).coerceAtLeast(5.5.dp.toPx())
+    val dashH = (trackH * 0.72f).coerceAtLeast(2.6.dp.toPx())
+    val dashR = dashH / 2f
+    val step = dashW + dashGap
+    val unplayedStart = (filledX + markerW * 0.85f).coerceAtMost(size.width)
+    if (unplayedStart < size.width) {
+        val offsetInCell = unplayedStart % step
+        var dashX = if (offsetInCell < 0.5f) unplayedStart else unplayedStart + (step - offsetInCell)
+        while (dashX + dashW <= size.width) {
+            val midFraction = (dashX + dashW * 0.5f) / size.width
+            val inWindow = shownWindow != null && windowAlpha > 0f && midFraction in shownWindow
+            val dashColor = if (inWindow) {
+                markerColor.copy(alpha = (markerColor.alpha * windowAlpha).coerceIn(inactiveColor.alpha, 1f))
             } else {
-                path.lineTo(x, y)
+                inactiveColor.copy(alpha = (inactiveColor.alpha * 1.25f).coerceAtMost(0.55f))
             }
-            x += stepPx
+            drawRoundRect(
+                color = dashColor,
+                topLeft = Offset(dashX, centerY - dashR),
+                size = Size(dashW, dashH),
+                cornerRadius = CornerRadius(dashR),
+            )
+            dashX += step
         }
-        path.lineTo(waveEnd, centerY)
-        drawPath(
-            path = path,
+    }
+
+    // Played capsule bar
+    if (filledX > 0.5f) {
+        drawRoundRect(
             color = activeColor,
-            style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            topLeft = Offset(0f, centerY - r),
+            size = Size(max(filledX, trackH * fillFactor).coerceAtMost(size.width), trackH),
+            cornerRadius = CornerRadius(r),
         )
     }
 
-    // Vertical pill thumb separating wave and straight track
+    // Crisp vertical pill playhead marker
     if (fillFactor > 0.05f) {
-        val thumbX = filledX.coerceIn(thumbW / 2f, (size.width - thumbW / 2f).coerceAtLeast(thumbW / 2f))
+        val markerX = filledX.coerceIn(
+            markerW / 2f,
+            (size.width - markerW / 2f).coerceAtLeast(markerW / 2f),
+        )
         drawRoundRect(
             color = activeColor.copy(alpha = (activeColor.alpha * fillFactor).coerceIn(0f, 1f)),
-            topLeft = Offset(thumbX - thumbW / 2f, centerY - thumbH / 2f),
-            size = Size(thumbW, thumbH),
-            cornerRadius = CornerRadius(thumbW / 2f),
+            topLeft = Offset(markerX - markerW / 2f, centerY - markerH / 2f),
+            size = Size(markerW, markerH),
+            cornerRadius = CornerRadius(markerW / 2f),
+        )
+    }
+}
+
+/**
+ * Forward arrow tip (→) at the playhead with fixed-grid aligned circular dots
+ * across the unplayed track (inspired by SantopimediaControl3.5's dotted + arrow style).
+ */
+private fun DrawScope.drawDottedArrowSeekBar(
+    fraction: Float,
+    fillFactor: Float,
+    dragProgress: Float,
+    activeColor: Color,
+    inactiveColor: Color,
+    shownWindow: ClosedFloatingPointRange<Float>?,
+    windowAlpha: Float,
+    markerColor: Color,
+) {
+    val centerY = size.height / 2f
+    val trackH = (4.2f + 1.8f * dragProgress).dp.toPx()
+    val r = trackH / 2f
+    val filledX = (size.width * fraction * fillFactor).coerceIn(0f, size.width)
+    val arrowSize = (5.4f + 1.5f * dragProgress).dp.toPx()
+    val arrowStroke = (2.6f + 0.8f * dragProgress).dp.toPx()
+
+    // Unplayed: grid-aligned circular dots
+    val dotR = (r * 0.78f).coerceAtLeast(1.7.dp.toPx())
+    val dotStep = (dotR * 4.4f).coerceAtLeast(7.5.dp.toPx())
+    val dotsStart = (filledX + arrowSize * 0.9f).coerceAtMost(size.width)
+    if (dotsStart < size.width - dotR) {
+        val offsetInCell = dotsStart % dotStep
+        var dotX = if (offsetInCell < 0.5f) dotsStart else dotsStart + (dotStep - offsetInCell)
+        while (dotX < size.width - dotR) {
+            val dotFrac = dotX / size.width
+            val inWindow = shownWindow != null && windowAlpha > 0f && dotFrac in shownWindow
+            val dotColor = if (inWindow) {
+                markerColor.copy(alpha = (markerColor.alpha * windowAlpha).coerceIn(inactiveColor.alpha, 1f))
+            } else {
+                inactiveColor.copy(alpha = (inactiveColor.alpha * 1.35f).coerceAtMost(0.60f))
+            }
+            drawCircle(
+                color = dotColor,
+                radius = dotR,
+                center = Offset(dotX, centerY),
+            )
+            dotX += dotStep
+        }
+    }
+
+    // Played solid bar leading cleanly into the arrow shaft
+    val barEnd = (filledX - arrowSize * 0.15f).coerceAtLeast(0f)
+    if (barEnd > 0.5f) {
+        drawRoundRect(
+            color = activeColor,
+            topLeft = Offset(0f, centerY - r),
+            size = Size(barEnd.coerceAtMost(size.width), trackH),
+            cornerRadius = CornerRadius(r),
+        )
+    }
+
+    // Forward-pointing rounded chevron/arrow tip
+    if (fillFactor > 0.05f) {
+        val tipX = filledX.coerceIn(arrowSize, (size.width - arrowStroke * 0.5f).coerceAtLeast(arrowSize))
+        val tipColor = activeColor.copy(alpha = (activeColor.alpha * fillFactor).coerceIn(0f, 1f))
+        drawLine(
+            color = tipColor,
+            start = Offset(tipX - arrowSize * 0.95f, centerY - arrowSize * 0.85f),
+            end = Offset(tipX, centerY),
+            strokeWidth = arrowStroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = tipColor,
+            start = Offset(tipX - arrowSize * 0.95f, centerY + arrowSize * 0.85f),
+            end = Offset(tipX, centerY),
+            strokeWidth = arrowStroke,
+            cap = StrokeCap.Round,
         )
     }
 }

@@ -84,19 +84,53 @@ fun estimateUnsyncedLineIndex(
 }
 
 /**
+ * Advances [fromIndex] forward (`delta > 0`) or backward (`delta < 0`) by [delta]
+ * singable lyric lines, skipping blank spacers and Genius section headers.
+ * Returns `-1` when [lines] contains no singable rows.
+ */
+fun advanceSingableLines(
+    lines: List<LyricLine>,
+    fromIndex: Int,
+    delta: Int,
+): Int {
+    if (lines.isEmpty()) return -1
+    val firstSingable = lines.indexOfFirst(::isSingableLyricLine)
+    if (firstSingable < 0) return -1
+    val lastSingable = lines.indexOfLast(::isSingableLyricLine)
+    var current = snapToSingable(lines, fromIndex, firstSingable, lastSingable)
+    if (delta == 0) return current
+    val step = if (delta > 0) 1 else -1
+    var remaining = abs(delta)
+    var idx = current + step
+    while (idx in firstSingable..lastSingable && remaining > 0) {
+        if (isSingableLyricLine(lines[idx])) {
+            current = idx
+            remaining--
+        }
+        idx += step
+    }
+    return current
+}
+
+/**
  * Estimates the active unsynced line using audio-transcribed [anchors] when
  * available, smoothly interpolating between confirmed anchors and extrapolating
  * gently forward from the most recent recognized verse. Falls back to
  * [estimateUnsyncedLineIndex] when [anchors] is empty.
+ *
+ * [leadMs] shifts evaluation proactively forward so scrolling surfaces stay
+ * ahead of vocal onset instead of lagging behind.
  */
 fun estimateUnsyncedLineIndexWithAnchors(
     lines: List<LyricLine>,
     positionMs: Long,
     durationMs: Long,
     anchors: List<UnsyncedLyricAnchor>,
+    leadMs: Long = 0L,
 ): Int {
     if (lines.isEmpty()) return -1
-    if (anchors.isEmpty()) return estimateUnsyncedLineIndex(lines, positionMs, durationMs)
+    val effectivePosMs = (positionMs + leadMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+    if (anchors.isEmpty()) return estimateUnsyncedLineIndex(lines, effectivePosMs, durationMs)
 
     val firstSingable = lines.indexOfFirst(::isSingableLyricLine)
     if (firstSingable < 0) return -1
@@ -106,10 +140,10 @@ fun estimateUnsyncedLineIndexWithAnchors(
     val valid = anchors
         .filter { it.lineIndex in firstSingable..lastSingable && it.positionMs >= 0L }
         .sortedBy { it.positionMs }
-    if (valid.isEmpty()) return estimateUnsyncedLineIndex(lines, positionMs, durationMs)
+    if (valid.isEmpty()) return estimateUnsyncedLineIndex(lines, effectivePosMs, durationMs)
 
-    val before = valid.lastOrNull { it.positionMs <= positionMs }
-    val after = valid.firstOrNull { it.positionMs > positionMs }
+    val before = valid.lastOrNull { it.positionMs <= effectivePosMs }
+    val after = valid.firstOrNull { it.positionMs > effectivePosMs }
 
     val (_, vocalEndMs) = if (durationMs > 0L) {
         vocalWindowMs(durationMs)
@@ -124,13 +158,13 @@ fun estimateUnsyncedLineIndexWithAnchors(
                 snapToSingable(lines, before.lineIndex, firstSingable, lastSingable)
             } else {
                 val span = (after.positionMs - before.positionMs).coerceAtLeast(1L)
-                val fraction = (positionMs - before.positionMs).toDouble() / span.toDouble()
+                val fraction = (effectivePosMs - before.positionMs).toDouble() / span.toDouble()
                 interpolateLineByWeight(lines, before.lineIndex, after.lineIndex, fraction)
             }
         }
         before != null -> {
-            val elapsedMs = (positionMs - before.positionMs).coerceAtLeast(0L)
-            if (elapsedMs < 800L || before.lineIndex >= lastSingable) {
+            val elapsedMs = (effectivePosMs - before.positionMs).coerceAtLeast(0L)
+            if (elapsedMs <= 0L || before.lineIndex >= lastSingable) {
                 snapToSingable(lines, before.lineIndex, firstSingable, lastSingable)
             } else {
                 // Estimate forward pace from remaining vocal duration, bounded so short
@@ -138,22 +172,22 @@ fun estimateUnsyncedLineIndexWithAnchors(
                 val remainingSingable = countSingableLines(lines, before.lineIndex, lastSingable)
                     .coerceAtLeast(1)
                 val naturalDurationMs = (vocalEndMs - before.positionMs)
-                    .coerceIn(remainingSingable * 1_600L, remainingSingable * 5_500L)
+                    .coerceIn(remainingSingable * 1_600L, remainingSingable * 5_200L)
                     .coerceAtLeast(2_000L)
                 val fraction = (elapsedMs.toDouble() / naturalDurationMs.toDouble()).coerceIn(0.0, 1.0)
                 interpolateLineByWeight(lines, before.lineIndex, lastSingable, fraction)
             }
         }
         after != null -> {
-            if (positionMs <= vocalStartMs || after.lineIndex <= firstSingable) {
+            if (effectivePosMs <= vocalStartMs || after.lineIndex <= firstSingable) {
                 firstSingable
             } else {
                 val span = (after.positionMs - vocalStartMs).coerceAtLeast(1L)
-                val fraction = ((positionMs - vocalStartMs).toDouble() / span.toDouble()).coerceIn(0.0, 1.0)
+                val fraction = ((effectivePosMs - vocalStartMs).toDouble() / span.toDouble()).coerceIn(0.0, 1.0)
                 interpolateLineByWeight(lines, firstSingable, after.lineIndex, fraction)
             }
         }
-        else -> estimateUnsyncedLineIndex(lines, positionMs, durationMs)
+        else -> estimateUnsyncedLineIndex(lines, effectivePosMs, durationMs)
     }
 }
 
@@ -286,17 +320,24 @@ fun matchTranscribedTextToLyricLine(
 /**
  * Resolves the active lyric line and next upcoming singable line for both
  * synced and unsynced lyrics (using audio [anchors] when available).
+ *
+ * Optional [syncedLeadMs] and [unsyncedLeadMs] allow animated display surfaces
+ * (such as home-screen widgets) to anticipate line handovers so transitions
+ * complete right on the vocal beat rather than lagging behind.
  */
 fun currentAndNextLyricLines(
     lines: List<LyricLine>,
     positionMs: Long,
     durationMs: Long,
     anchors: List<UnsyncedLyricAnchor> = emptyList(),
+    syncedLeadMs: Long = 0L,
+    unsyncedLeadMs: Long = 0L,
 ): LiveLyricPreview? {
     if (lines.isEmpty()) return null
 
     if (isLyricsSynced(lines)) {
-        val index = lines.indexOfLast { it.timeMs <= positionMs }
+        val syncedPos = (positionMs + syncedLeadMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+        val index = lines.indexOfLast { it.timeMs <= syncedPos }
         val active = lines.getOrNull(index)
         val upcoming = findNextSingableText(lines, index)
         if (active == null || !isSingableLyricLine(active)) {
@@ -316,7 +357,13 @@ fun currentAndNextLyricLines(
         )
     }
 
-    val estimated = estimateUnsyncedLineIndexWithAnchors(lines, positionMs, durationMs, anchors)
+    val estimated = estimateUnsyncedLineIndexWithAnchors(
+        lines = lines,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        anchors = anchors,
+        leadMs = unsyncedLeadMs,
+    )
         .takeIf { it >= 0 }
         ?: lines.indexOfFirst(::isSingableLyricLine).takeIf { it >= 0 }
         ?: return null
