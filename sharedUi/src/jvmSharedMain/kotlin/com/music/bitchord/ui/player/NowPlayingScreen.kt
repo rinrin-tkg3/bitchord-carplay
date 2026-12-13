@@ -3526,10 +3526,12 @@ fun NowPlayingScreen(
                         fun artStart(): Dp = lerp((maxWidth - fullArt) / 2, 0.dp, p())
                         // Keep the artwork stationary while letting only the credits row
                         // shift upward when the lyric strip temporarily expands to 2 lines.
+                        val baseTitleTop = groupTop + fullArt + ART_TITLE_GAP
                         val titleExpandedTop = minOf(
-                            groupTop + fullArt + ART_TITLE_GAP,
+                            baseTitleTop,
                             (maxHeight - HEADER_HEIGHT).coerceAtLeast(0.dp),
                         )
+                        val titleShiftUp = (baseTitleTop - titleExpandedTop).coerceAtLeast(0.dp)
                         fun regularTitleTop(): Dp = lerp(titleExpandedTop, 0.dp, p())
                         // Once Spotify's control deck has left, keep the only remaining
                         // player chrome against the bottom edge instead of stranding it
@@ -4131,11 +4133,11 @@ fun NowPlayingScreen(
                                             // card's foot (the banner dissolving there,
                                             // or a Canvas to the screen's edges), so
                                             // the foot sits lower, nearer the title.
-                                            translationY = BANNER_FOOT_DROP.toPx() * if (spotifyCanvasPresentation) {
+                                            translationY = BANNER_FOOT_DROP.toPx() * (if (spotifyCanvasPresentation) {
                                                 1f - p()
                                             } else {
                                                 bannerShown()
-                                            }
+                                            }) - titleShiftUp.toPx() * (1f - p())
                                         },
                                     // Under the stats, or in their place with them off.
                                     bestPart = { BestPartPill(song, position, playerHaze, onSeek, overlayOpen = { overlayOpen.value }) },
