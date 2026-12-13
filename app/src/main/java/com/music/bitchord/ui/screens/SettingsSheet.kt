@@ -3893,10 +3893,10 @@ private fun LyricStripFontSizePanel(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = "夜明けの街を歩いていく",
+                        text = "夜明けの街を歩いていく、まだ見ぬ明日へ",
                         style = primaryStyle,
                         color = Color.White.copy(alpha = 0.92f),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (showNextLine) {
@@ -3904,7 +3904,7 @@ private fun LyricStripFontSizePanel(
                         Text(
                             text = "小さな光が照らす先へ",
                             style = nextStyle,
-                            color = Color.White.copy(alpha = 0.56f),
+                            color = Color.White.copy(alpha = 0.54f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

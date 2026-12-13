@@ -62,6 +62,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -1052,16 +1053,16 @@ fun NowPlayingScreen(
     val stripMetrics = remember(lyricStripFontScale, lyricStripShowNextLine) {
         lyricStripMetrics(fontScale = lyricStripFontScale, showNextLine = lyricStripShowNextLine)
     }
-    // The lyric slot above the scrubber: expands upward into the open space above
-    // the deck as the user scales the inline lyric font, while staying fixed
-    // across track transitions and loading/status swaps so the artwork sleeve and
-    // controls never jump.
+    // The lyric slot above the scrubber: reserves space for up to 2 wrapped
+    // primary lines (plus the dimmed next line when enabled) so wrapping never
+    // shakes the artwork sleeve or overlaps credits, while allowing occasional
+    // tall chorus combinations to breathe upward without clipping.
     val lyricSlotHeight = with(density) {
         val oneLineDp = MaterialTheme.typography.titleMedium.lineHeight
             .takeIf { it.isSpecified }?.toDp() ?: 24.dp
         val minStatusSlotDp = oneLineDp + 8.dp
         if (syncedLyricsEnabled && !hideLyricsPreview) {
-            val stripHeight = stripMetrics.primaryLineHeightSp.sp.toDp() +
+            val stripHeight = stripMetrics.primaryLineHeightSp.sp.toDp() * 2f +
                 (if (lyricStripShowNextLine) {
                     stripMetrics.nextLineHeightSp.sp.toDp() + stripMetrics.lineGapDp.dp
                 } else {
@@ -4660,6 +4661,10 @@ fun NowPlayingScreen(
                             onClick = openLyrics,
                             showNextLine = lyricStripShowNextLine,
                             fontScale = lyricStripFontScale,
+                            modifier = Modifier.wrapContentHeight(
+                                align = Alignment.Bottom,
+                                unbounded = true,
+                            ),
                         )
                     }
                     if (!lyricsOpen && !syncedLyricsEnabled) {

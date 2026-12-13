@@ -16,35 +16,50 @@ internal fun activeLyricRows(lines: List<LyricLine>, positionMs: Long): List<Int
 }
 
 /**
- * Picks the scroll anchor row for synced lyrics with proactive anticipation.
+ * Picks the scroll anchor row for synced lyrics.
  *
- * Keeping the scroll pinned to an old overlapping row whose lead vocal is already
- * winding down (or across 3+ overlapping rows) pushes the currently sung row and
- * the next upcoming line down into the bottom fade or behind player controls.
- * Advancing focus to the leading active row once the earlier vocal is trailing off
- * keeps both the current line and the upcoming line cleanly visible.
+ * When the earliest currently sung row overlaps a later row (i.e. the next
+ * vocal starts before this row finishes singing), hold focus on this row until
+ * it finishes completely so the reader isn't scrolled past unfinished words.
+ * For non-overlapping rows, anticipate by [leadMs] so the incoming line settles
+ * in place before vocal onset (without prematurely leaving a still-singing row
+ * for an instrumental gap).
  */
 internal fun syncedScrollFocusLine(
     lines: List<LyricLine>,
     positionMs: Long,
     leadMs: Long,
 ): Int {
+    val currentRows = activeLyricRows(lines, positionMs)
+    val firstCurrent = currentRows.firstOrNull()
+    val stillSingingCurrent = if (firstCurrent != null) {
+        val line = lines[firstCurrent]
+        val hasEnd = line.hasKnownEnd || line.background?.hasKnownEnd == true
+        !line.isGap && hasEnd && positionMs < line.endMs
+    } else {
+        false
+    }
+    if (firstCurrent != null && stillSingingCurrent) {
+        val line = lines[firstCurrent]
+        val nextSung = ((firstCurrent + 1) until lines.size)
+            .firstOrNull { !lines[it].isGap }
+            ?.let { lines[it] }
+        val overlapsNext = nextSung != null && nextSung.timeMs < line.endMs
+        if (overlapsNext || currentRows.size >= 2) {
+            return firstCurrent
+        }
+    }
+
     val leadPos = positionMs + leadMs.coerceAtLeast(0L)
     val leadRows = activeLyricRows(lines, leadPos)
-    if (leadRows.isEmpty()) return activeLyricRows(lines, positionMs).lastOrNull() ?: -1
-    if (leadRows.size == 1) return leadRows[0]
-    if (leadRows.size >= 3) return leadRows[leadRows.size - 2]
+    if (leadRows.isEmpty()) return firstCurrent ?: -1
 
-    val firstIdx = leadRows[0]
-    val secondIdx = leadRows[1]
-    val first = lines[firstIdx]
-    val second = lines[secondIdx]
-    val firstLeadEnd = first.sungUntilMs
-    val firstLeadFinished = first.background != null &&
-        firstLeadEnd != null &&
-        leadPos >= firstLeadEnd
-    val secondEstablished = leadPos >= second.timeMs + OVERLAP_HANDOVER_MS
-    return if (firstLeadFinished || secondEstablished) secondIdx else firstIdx
+    val leadFirst = leadRows.first()
+    // Don't leave a still-singing line early just to land on an instrumental gap.
+    if (firstCurrent != null && stillSingingCurrent && lines[leadFirst].isGap) {
+        return firstCurrent
+    }
+    return leadFirst
 }
 
 /**
@@ -102,12 +117,16 @@ data class LyricStripMetrics(
     val scale: Float,
     val primaryFontSp: Float,
     val primaryLineHeightSp: Float,
+    val backingFontSp: Float,
+    val backingLineHeightSp: Float,
     val nextFontSp: Float,
     val nextLineHeightSp: Float,
     val lineGapDp: Float,
     val verticalPaddingDp: Float,
     val noteIconDp: Float,
     val chevronIconDp: Float,
+    val gapDotSizeDp: Float,
+    val gapDotGapDp: Float,
     val slotExtraHeadroomDp: Float,
 )
 
@@ -115,26 +134,33 @@ fun lyricStripMetrics(fontScale: Float, showNextLine: Boolean): LyricStripMetric
     val s = clampLyricStripFontScale(fontScale)
     val primaryFont = 16f * s
     val primaryLineHeight = 21f * s
+    val backingFont = 13.5f * s
+    val backingLineHeight = 17.5f * s
     val nextFont = 13f * s
     val nextLineHeight = 17.5f * s
     val lineGap = 2.5f * s
     val verticalPadding = if (showNextLine) 3f else 4f
     val noteIcon = (16f * s).coerceIn(13f, 22f)
     val chevronIcon = (14f * (0.72f + 0.28f * s)).coerceIn(12f, 18f)
+    val gapDotSize = (8f * s).coerceIn(6.5f, 13.5f)
+    val gapDotGap = (3.5f * s).coerceIn(3f, 6f)
     return LyricStripMetrics(
         scale = s,
         primaryFontSp = primaryFont,
         primaryLineHeightSp = primaryLineHeight,
+        backingFontSp = backingFont,
+        backingLineHeightSp = backingLineHeight,
         nextFontSp = nextFont,
         nextLineHeightSp = nextLineHeight,
         lineGapDp = lineGap,
         verticalPaddingDp = verticalPadding,
         noteIconDp = noteIcon,
         chevronIconDp = chevronIcon,
+        gapDotSizeDp = gapDotSize,
+        gapDotGapDp = gapDotGap,
         slotExtraHeadroomDp = 4f,
     )
 }
 
-private const val OVERLAP_HANDOVER_MS = 450L
 private const val SCROLL_ANIM_MIN_MS = 280
 private const val SCROLL_ANIM_MAX_MS = 400

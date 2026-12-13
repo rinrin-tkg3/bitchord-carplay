@@ -108,7 +108,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import org.jetbrains.compose.resources.Font
-import org.jetbrains.compose.resources.stringArrayResource
 import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -611,37 +610,33 @@ internal fun CurrentLyricStrip(
     onClick: () -> Unit,
     showNextLine: Boolean = true,
     fontScale: Float = LYRIC_STRIP_FONT_SCALE_DEFAULT,
+    modifier: Modifier = Modifier,
 ) {
     // Compute the active lyric text so we can determine RTL direction at the
     // strip level.  This lets us override the parent Column's forced
     // CenterHorizontally alignment and flush RTL lines to the right edge.
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
     var stripRtl by remember { mutableStateOf(false) }
-    var activeText by remember { mutableStateOf("") }
     if (isSynced) {
         val clock = rememberLyricClock(trackKey, playhead, isPlaying)
         val index by remember(lines) {
-            derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue + STRIP_SWITCH_LEAD_MS } }
+            derivedStateOf { syncedScrollFocusLine(lines, clock.longValue, STRIP_SWITCH_LEAD_MS) }
         }
         val current = lines.getOrNull(index)
         val instrumental = current == null || current.isGap
-        val firstSung = remember(lines) { lines.indexOfFirst { !it.isGap } }
-        val intro = instrumental && firstSung >= 0 && index < firstSung
-        val introLines = stringArrayResource(Res.array.lyrics_intro_lines)
-        val introLine = remember(trackKey) { introLines.random() }
-        activeText = when {
-            intro -> introLine
-            instrumental -> stringResource(Res.string.instrumental)
-            else -> current.text
+        val rtlProbe = if (instrumental) {
+            nextStripLyricText(lines, index, isSynced = true)
+        } else {
+            current.text
         }
-        stripRtl = isRtl(activeText)
+        stripRtl = isRtl(rtlProbe)
     }
 
-    val align: Alignment = if (stripRtl) Alignment.CenterStart else Alignment.CenterStart
+    val align: Alignment = Alignment.BottomStart
 
     CompositionLocalProvider(LocalLayoutDirection provides if (stripRtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
         Box(
-            modifier = Modifier
+            modifier = modifier
                 .fillMaxWidth()
                 // The slider's touch target reaches ~13dp above the drawn bar, so
                 // the strip reads as further off it than it is. Nudged down into
@@ -2156,20 +2151,21 @@ internal fun LyricsPanel(
         val bottomGuardPx = with(density) { (if (controlsOpen) 78.dp else 32.dp).roundToPx() }
         val safeBottom = info.viewportEndOffset - bottomGuardPx
         val activeItem = info.visibleItemsInfo.firstOrNull { it.index == latestActive }
+        val anchorItem = info.visibleItemsInfo.firstOrNull { it.index == focusLine }
+        // Never nudge past the currently-anchored overlapping vocal so it finishes
+        // singing in full view before the panel scrolls away from it.
+        val maxSafeShift = (anchorItem?.offset ?: activeItem?.offset ?: 0).coerceAtLeast(0).toFloat()
         val nudgePx = when {
             activeItem == null -> 0f
             activeItem.offset + activeItem.size > safeBottom -> {
-                // Bring the active row fully above the bottom guard without pushing its top off-screen.
                 val overflow = (activeItem.offset + activeItem.size - safeBottom).toFloat()
-                overflow.coerceAtMost(activeItem.offset.coerceAtLeast(0).toFloat())
+                overflow.coerceAtMost(maxSafeShift)
             }
             nextUpcomingSyncedLine in lines.indices && nextUpcomingSyncedLine != latestActive -> {
                 val nextItem = info.visibleItemsInfo.firstOrNull { it.index == nextUpcomingSyncedLine }
                 val peekHeight = with(density) { 44.dp.roundToPx() }
                 if (nextItem != null && nextItem.offset + minOf(nextItem.size, peekHeight) > safeBottom) {
                     val needed = (nextItem.offset + minOf(nextItem.size, peekHeight) - safeBottom).toFloat()
-                    // Only nudge if the active line itself stays comfortably visible at the top.
-                    val maxSafeShift = activeItem.offset.coerceAtLeast(0).toFloat()
                     needed.coerceAtMost(maxSafeShift)
                 } else {
                     0f
@@ -2983,18 +2979,22 @@ private fun LyricLine.withoutBracketPunctuation(): LyricLine = copy(
 private fun String.stripParens(): String = replace("(", "").replace(")", "").trim()
 
 /** How much of a line's own length it spends fading out at the end, clamped to this range. */
-private const val LYRIC_FADE_FRACTION = 0.28f
-private const val LYRIC_FADE_MIN_MS = 160f
-private const val LYRIC_FADE_MAX_MS = 700f
+private const val LYRIC_FADE_FRACTION = 0.14f
+private const val LYRIC_FADE_MIN_MS = 140f
+private const val LYRIC_FADE_MAX_MS = 320f
+
+private sealed interface StripPrimaryState
+private data class StripGapState(val startMs: Long, val untilMs: Long) : StripPrimaryState
+private data class StripVocalState(val index: Int, val line: LyricLine) : StripPrimaryState
 
 /**
- * The inline lyric preview directly above the scrubber — showing the active
- * line and, when [showNextLine] is enabled, the upcoming line softly dimmed
- * beneath it.
+ * The inline lyric preview directly above the scrubber — mirroring the full
+ * lyrics tab with up to 2-line wrapping, backing/chorus vocal display, 3-dot
+ * progressive countdown during intros and instrumental breaks, and optional
+ * upcoming next-line preview underneath.
  *
- * The active line fades out as it nears its end, and the next one slides up in
- * its place — [AnimatedContent] carries the slide, respecting
- * [PlayerSettings.reduceAnimation].
+ * The active line slides cleanly out as the next one takes its place —
+ * [AnimatedContent] carries the slide, respecting [PlayerSettings.reduceAnimation].
  */
 @Composable
 private fun CurrentLyricLine(
@@ -3013,7 +3013,7 @@ private fun CurrentLyricLine(
     val metrics = remember(fontScale, showNextLine) {
         lyricStripMetrics(fontScale = fontScale, showNextLine = showNextLine)
     }
-    // One fixed line box per scale whatever the script: left to the font, a
+    // Fixed line boxes per scale whatever the script: left to the font, a
     // Devanagari or Gurmukhi line is taller than a Latin one and the credits and
     // artwork above this strip shift up and down as lines change language.
     val stripStyle = MaterialTheme.typography.titleMedium.copy(
@@ -3024,6 +3024,15 @@ private fun CurrentLyricLine(
             MaterialTheme.typography.titleMedium.fontWeight
         },
         lineHeight = metrics.primaryLineHeightSp.sp,
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.None,
+        ),
+    )
+    val backingStripStyle = MaterialTheme.typography.bodyMedium.copy(
+        fontSize = metrics.backingFontSp.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = metrics.backingLineHeightSp.sp,
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
             trim = LineHeightStyle.Trim.None,
@@ -3088,13 +3097,17 @@ private fun CurrentLyricLine(
                         targetState = displayLabel,
                         transitionSpec = {
                             if (reduceAnimation) {
-                                fadeIn(snap()) togetherWith fadeOut(snap())
+                                (fadeIn(snap()) togetherWith fadeOut(snap())).using(
+                                    SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> snap() }),
+                                )
                             } else {
                                 (fadeIn(tween(260, easing = FastOutSlowInEasing)) +
                                     slideInVertically(tween(280, easing = FastOutSlowInEasing)) { (it * 0.35f).toInt() })
                                     .togetherWith(
                                         fadeOut(tween(200, easing = FastOutSlowInEasing)) +
                                             slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { -(it * 0.35f).toInt() },
+                                    ).using(
+                                        SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> tween(260, easing = FastOutSlowInEasing) }),
                                     )
                             }
                         },
@@ -3105,7 +3118,7 @@ private fun CurrentLyricLine(
                             text = label,
                             style = stripStyle,
                             color = Color.White.copy(alpha = if (stripText.isNotEmpty()) 0.92f else 1f),
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -3131,7 +3144,7 @@ private fun CurrentLyricLine(
                         Text(
                             text = upcoming.ifEmpty { "\u00A0" },
                             style = nextStripStyle,
-                            color = Color.White.copy(alpha = if (upcoming.isNotEmpty()) 0.56f else 0f),
+                            color = Color.White.copy(alpha = if (upcoming.isNotEmpty()) 0.54f else 0f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(start = (metrics.noteIconDp + 6f).dp),
@@ -3153,28 +3166,28 @@ private fun CurrentLyricLine(
     val clock = rememberLyricClock(trackKey, playhead, isPlaying)
 
     val index by remember(lines) {
-        derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue + STRIP_SWITCH_LEAD_MS } }
+        derivedStateOf { syncedScrollFocusLine(lines, clock.longValue, STRIP_SWITCH_LEAD_MS) }
     }
     val current = lines.getOrNull(index)
     val nextText = remember(lines, index, showNextLine) {
         if (!showNextLine) "" else nextStripLyricText(lines, index, isSynced = true)
     }
-    // Before the first line, and through instrumental breaks, show the note.
     val instrumental = current == null || current.isGap
-    // Everything ahead of the first sung line is the intro — LRC files open on a
-    // bare [00:00.00] gap, so that stretch is gap lines rather than nothing.
-    val firstSung = remember(lines) { lines.indexOfFirst { !it.isGap } }
-    val intro = instrumental && firstSung >= 0 && index < firstSung
-    // The intro gets one of the slang lines; mid-song breaks stay plain.
-    val introLines = stringArrayResource(Res.array.lyrics_intro_lines)
-    // `stringArrayResource` may return a new array on every recomposition.
-    // Keying this selection to that array made the intro copy change whenever
-    // the playback clock recomposed the strip. Pick it once for this track.
-    val introLine = remember(trackKey) { introLines.random() }
-    val text = when {
-        intro -> introLine
-        instrumental -> stringResource(Res.string.instrumental)
-        else -> current.text
+    val gapStartMs = current?.timeMs ?: 0L
+    val nextSungIndex = remember(lines, index) {
+        val start = (index + 1).coerceAtLeast(0)
+        (start until lines.size).firstOrNull { !lines[it].isGap && lines[it].text.isNotBlank() } ?: -1
+    }
+    val gapUntilMs = when {
+        nextSungIndex in lines.indices -> lines[nextSungIndex].timeMs
+        current != null && current.endMs > current.timeMs -> current.endMs
+        durationMs > gapStartMs -> durationMs
+        else -> gapStartMs + 4_000L
+    }
+    val primaryState: StripPrimaryState = if (instrumental) {
+        StripGapState(startMs = gapStartMs, untilMs = gapUntilMs)
+    } else {
+        StripVocalState(index = index, line = current)
     }
 
     // Content-based RTL: drive the row's layout direction from the active lyric's
@@ -3190,7 +3203,9 @@ private fun CurrentLyricLine(
         animationSpec = tween(durationMillis = 420),
         label = "stripLyricGlow",
     )
-    val stripRtl = isRtl(text)
+    val stripRtl = isRtl(if (instrumental) nextText else current.text)
+    val density = LocalDensity.current
+    val instrumentalDesc = stringResource(Res.string.instrumental)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -3204,91 +3219,187 @@ private fun CurrentLyricLine(
             horizontalAlignment = if (stripRtl) Alignment.End else Alignment.Start,
             modifier = Modifier.weight(1f, fill = false),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = if (stripRtl) Arrangement.End else Arrangement.Start,
-            ) {
-                if (instrumental) {
-                    Icon(
-                        imageVector = BitChordIcons.Instrumental,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(metrics.noteIconDp.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                }
-                AnimatedContent(
-                    targetState = Triple(index, current, text),
-                    transitionSpec = {
-                        val duration = if (reduceAnimation) 0 else 340
-                        if (reduceAnimation) {
-                            (fadeIn(snap()) togetherWith fadeOut(snap())).using(
-                                SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> snap() })
+            AnimatedContent(
+                targetState = primaryState,
+                transitionSpec = {
+                    val duration = if (reduceAnimation) 0 else 340
+                    if (reduceAnimation) {
+                        (fadeIn(snap()) togetherWith fadeOut(snap())).using(
+                            SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> snap() }),
+                        )
+                    } else {
+                        slideInVertically(animationSpec = tween(duration, easing = FastOutSlowInEasing)) { height -> (height * 0.35f).toInt() }
+                            .togetherWith(
+                                fadeOut(animationSpec = tween(duration, easing = FastOutSlowInEasing)) +
+                                    slideOutVertically(animationSpec = tween(duration, easing = FastOutSlowInEasing)) { height -> -(height * 0.35f).toInt() },
+                            ).using(
+                                SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> tween(duration, easing = FastOutSlowInEasing) }),
                             )
+                    }
+                },
+                label = "currentLyricTransition",
+            ) { state ->
+                when (state) {
+                    is StripGapState -> {
+                        val dotSize = metrics.gapDotSizeDp.dp
+                        val dotGap = metrics.gapDotGapDp.dp
+                        val lineHeightDp = with(density) { metrics.primaryLineHeightSp.sp.toDp() }
+                        val gapFill = remember(state.startMs, state.untilMs, clock) {
+                            derivedStateOf(structuralEqualityPolicy()) {
+                                val now = clock.longValue
+                                when {
+                                    now <= state.startMs -> 0f
+                                    now >= state.untilMs -> 1f
+                                    else -> GAP_RUNNING
+                                }
+                            }
+                        }
+                        Box(
+                            contentAlignment = if (stripRtl) Alignment.CenterEnd else Alignment.CenterStart,
+                            modifier = Modifier
+                                .height(lineHeightDp)
+                                .semantics { contentDescription = instrumentalDesc },
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(
+                                        width = dotSize * GAP_DOTS + dotGap * (GAP_DOTS - 1),
+                                        height = dotSize,
+                                    )
+                                    .drawBehind {
+                                        val span = (state.untilMs - state.startMs).coerceAtLeast(1L)
+                                        val through = gapFill.value.takeUnless { it == GAP_RUNNING }
+                                            ?: ((clock.longValue - state.startMs).toFloat() / span).coerceIn(0f, 1f)
+                                        val radius = dotSize.toPx() / 2f
+                                        val stride = (dotSize + dotGap).toPx()
+                                        repeat(GAP_DOTS) { dot ->
+                                            val lit = (through * GAP_DOTS - dot).coerceIn(0f, 1f)
+                                            drawCircle(
+                                                color = Color.White.copy(
+                                                    alpha = GAP_DOT_REST + (1f - GAP_DOT_REST) * lit,
+                                                ),
+                                                radius = radius,
+                                                center = Offset(radius + dot * stride, size.height / 2f),
+                                            )
+                                        }
+                                    },
+                            )
+                        }
+                    }
+
+                    is StripVocalState -> {
+                        val itemIndex = state.index
+                        val lineItem = state.line
+                        val lineText = lineItem.text
+                        val swept = lineItem.takeIf { it.isWordSynced }
+                        val lineAlpha: () -> Float = {
+                            val start = lineItem.timeMs
+                            val nextStart = lines.getOrNull(itemIndex + 1)?.timeMs
+                            val hasEnd = lineItem.hasKnownEnd || lineItem.background?.hasKnownEnd == true
+                            val knownEnd = if (hasEnd) lineItem.endMs else 0L
+                            val end = when {
+                                nextStart != null -> maxOf(nextStart, knownEnd).takeIf { it > start }
+                                else -> durationMs.takeIf { it > start } ?: knownEnd.takeIf { it > start }
+                            } ?: (start + 4_000L)
+                            val fade = ((end - start) * LYRIC_FADE_FRACTION)
+                                .coerceIn(LYRIC_FADE_MIN_MS, LYRIC_FADE_MAX_MS)
+                            val remaining = (end - clock.longValue).toFloat()
+                            0.92f * (remaining / fade).coerceIn(0f, 1f)
+                        }
+                        val fading = if (swept != null && itemIndex == index && glow > 0.01f) {
+                            Modifier.alphaLayerWithOutset(alpha = lineAlpha, outset = GLOW_ROOM)
                         } else {
-                            // The arriving line is not faded in: each line's own dynamic
-                            // fade (see the content below) has already taken the old line
-                            // out, so the new one slides straight up at full strength.
-                            slideInVertically(animationSpec = tween(duration, easing = FastOutSlowInEasing)) { height -> (height * 0.35f).toInt() }
-                                .togetherWith(
-                                    fadeOut(animationSpec = tween(duration, easing = FastOutSlowInEasing)) +
-                                        slideOutVertically(animationSpec = tween(duration, easing = FastOutSlowInEasing)) { height -> -(height * 0.35f).toInt() }
-                                ).using(
-                                    SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> tween(duration, easing = FastOutSlowInEasing) })
+                            Modifier.graphicsLayer {
+                                alpha = lineAlpha()
+                            }
+                        }
+                        Column(
+                            horizontalAlignment = if (stripRtl) Alignment.End else Alignment.Start,
+                        ) {
+                            if (swept != null) {
+                                SweptLyricLine(
+                                    line = swept,
+                                    clock = clock,
+                                    style = voiceStyle(stripStyle, lineText, alignEnd = false, laneLocked = false),
+                                    dimAlpha = UNSUNG_ALPHA_STRIP,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    glowAlpha = if (itemIndex == index) glow else 0f,
+                                    glowLayerOutset = GLOW_ROOM,
+                                    feather = itemIndex == index,
+                                    rise = false,
+                                    modifier = fading,
                                 )
+                            } else {
+                                Text(
+                                    modifier = fading,
+                                    text = lineText,
+                                    style = voiceStyle(
+                                        stripStyle.copy(color = Color.White),
+                                        lineText,
+                                        alignEnd = false,
+                                        laneLocked = false,
+                                    ),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            lineItem.background?.let { backing ->
+                                val cleanedBacking = remember(backing) { backing.withoutBracketPunctuation() }
+                                if (cleanedBacking.text.isNotBlank()) {
+                                    val due by remember(backing, clock) {
+                                        derivedStateOf {
+                                            val now = clock.longValue
+                                            now >= backing.timeMs - BACKING_LEAD_MS && now < backing.endMs
+                                        }
+                                    }
+                                    val wanted = if (backing.hasKnownEnd) due else true
+                                    val backingOpen = animateFloatAsState(
+                                        targetValue = if (wanted) 1f else 0f,
+                                        animationSpec = when {
+                                            reduceAnimation -> tween(0)
+                                            wanted -> tween(BACKING_OPEN_MS, easing = LYRIC_EASING)
+                                            else -> tween(BACKING_CLOSE_MS, easing = FastOutSlowInEasing)
+                                        },
+                                        label = "stripBackingOpen",
+                                    )
+                                    val backingStyle = voiceStyle(
+                                        backingStripStyle,
+                                        cleanedBacking.text,
+                                        alignEnd = false,
+                                        laneLocked = false,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .revealBacking(backingOpen, alignEnd = stripRtl)
+                                            .padding(top = 1.dp)
+                                            .graphicsLayer { alpha = BACKING_ALPHA },
+                                    ) {
+                                        if (cleanedBacking.isWordSynced) {
+                                            SweptLyricLine(
+                                                line = cleanedBacking,
+                                                clock = clock,
+                                                style = backingStyle,
+                                                dimAlpha = UNSUNG_ALPHA_STRIP,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                glowAlpha = 0f,
+                                                feather = itemIndex == index,
+                                                rise = false,
+                                            )
+                                        } else {
+                                            Text(
+                                                text = cleanedBacking.text,
+                                                style = backingStyle.copy(color = Color.White),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    },
-                    label = "currentLyricTransition",
-                    modifier = Modifier.weight(1f, fill = false),
-                ) { (itemIndex, lineItem, lineText) ->
-                    val itemInstrumental = lineItem == null || lineItem.isGap
-                    val swept = lineItem?.takeIf { !itemInstrumental && it.isWordSynced }
-                    val lineAlpha: () -> Float = {
-                        val start = lines.getOrNull(itemIndex)?.timeMs ?: 0L
-                        val end = lines.getOrNull(itemIndex + 1)?.timeMs
-                            ?: durationMs.takeIf { it > start }
-                            ?: (start + 4_000L)
-                        val fade = ((end - start) * LYRIC_FADE_FRACTION)
-                            .coerceIn(LYRIC_FADE_MIN_MS, LYRIC_FADE_MAX_MS)
-                        val remaining = (end - clock.longValue).toFloat()
-                        0.78f * (remaining / fade).coerceIn(0f, 1f)
-                    }
-                    val fading = if (!itemInstrumental && swept != null && itemIndex == index && glow > 0.01f) {
-                        Modifier.alphaLayerWithOutset(alpha = lineAlpha, outset = GLOW_ROOM)
-                    } else {
-                        Modifier.graphicsLayer {
-                            if (!itemInstrumental) alpha = lineAlpha()
-                        }
-                    }
-                    if (swept != null) {
-                        SweptLyricLine(
-                            line = swept,
-                            clock = clock,
-                            style = voiceStyle(stripStyle, lineText, alignEnd = false, laneLocked = false),
-                            dimAlpha = UNSUNG_ALPHA_STRIP,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            glowAlpha = if (itemIndex == index) glow else 0f,
-                            glowLayerOutset = GLOW_ROOM,
-                            feather = itemIndex == index,
-                            rise = false,
-                            modifier = fading,
-                        )
-                    } else {
-                        Text(
-                            modifier = fading,
-                            text = lineText,
-                            style = voiceStyle(
-                                stripStyle.copy(
-                                    color = if (itemInstrumental) Color.White.copy(alpha = 0.5f) else Color.White
-                                ),
-                                lineText,
-                                alignEnd = false,
-                                laneLocked = false,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
             }
@@ -3316,7 +3427,7 @@ private fun CurrentLyricLine(
                         text = displayUpcoming,
                         style = voiceStyle(
                             nextStripStyle.copy(
-                                color = Color.White.copy(alpha = if (upcoming.isNotEmpty()) 0.56f else 0f),
+                                color = Color.White.copy(alpha = if (upcoming.isNotEmpty()) 0.54f else 0f),
                             ),
                             displayUpcoming,
                             alignEnd = false,

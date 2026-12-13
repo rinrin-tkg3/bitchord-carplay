@@ -57,19 +57,25 @@ class LyricFocusTest {
         assertEquals(emptyList<Int>(), activeLyricRows(overlap, 500))
     }
 
-    @Test fun syncedScrollFocusLineAnticipatesNextLineAndReleasesTrailingOverlap() {
+    @Test fun syncedScrollFocusLineAnticipatesNonOverlappingAndHoldsOverlappingUntilFinished() {
         val plain = listOf(
             LyricLine(1_000, "first"),
             LyricLine(4_000, "second"),
             LyricLine(7_000, "third"),
         )
-        // 600ms before "second" starts, a 650ms lead already shifts focus to row 1.
+        // Non-overlapping plain LRC: 600ms before "second" starts, a 650ms lead shifts focus to row 1.
         assertEquals(1, syncedScrollFocusLine(plain, positionMs = 3_400, leadMs = 650))
 
-        // When 3 vocals overlap, scroll focus advances past row 0 so the newer active lines stay visible.
-        assertEquals(1, syncedScrollFocusLine(overlap, positionMs = 3_200, leadMs = 300))
+        // Overlapping vocals: stay on row 0 until row 0 finishes singing at 4_000ms, even with 3 overlapping rows.
+        assertEquals(0, syncedScrollFocusLine(overlap, positionMs = 1_800, leadMs = 650))
+        assertEquals(0, syncedScrollFocusLine(overlap, positionMs = 3_200, leadMs = 650))
+        assertEquals(0, syncedScrollFocusLine(overlap, positionMs = 3_950, leadMs = 650))
+        // Once row 0 finishes singing (4_000ms), scroll advances to row 1 and holds row 1 until 5_000ms.
+        assertEquals(1, syncedScrollFocusLine(overlap, positionMs = 4_000, leadMs = 650))
+        assertEquals(1, syncedScrollFocusLine(overlap, positionMs = 4_900, leadMs = 650))
+        assertEquals(2, syncedScrollFocusLine(overlap, positionMs = 5_000, leadMs = 650))
 
-        // Once row 0's lead vocal finishes and only its backing echo trails behind row 1, focus moves to row 1.
+        // Overlapping lead + backing chorus: hold row 0 until its backing vocal finishes at 3_800ms.
         val trailingBacking = listOf(
             LyricLine(
                 1_000, "lead", sungUntilMs = 1_900,
@@ -77,7 +83,18 @@ class LyricFocusTest {
             ),
             LyricLine(2_000, "next", sungUntilMs = 4_500),
         )
-        assertEquals(1, syncedScrollFocusLine(trailingBacking, positionMs = 2_100, leadMs = 650))
+        assertEquals(0, syncedScrollFocusLine(trailingBacking, positionMs = 2_500, leadMs = 650))
+        assertEquals(0, syncedScrollFocusLine(trailingBacking, positionMs = 3_750, leadMs = 650))
+        assertEquals(1, syncedScrollFocusLine(trailingBacking, positionMs = 3_800, leadMs = 650))
+
+        // Still-singing line followed by an instrumental gap: do not jump onto the gap before singing ends.
+        val beforeGap = listOf(
+            LyricLine(1_000, "verse", sungUntilMs = 4_000),
+            LyricLine(4_000, ""),
+            LyricLine(10_000, "chorus", sungUntilMs = 13_000),
+        )
+        assertEquals(0, syncedScrollFocusLine(beforeGap, positionMs = 3_700, leadMs = 650))
+        assertEquals(1, syncedScrollFocusLine(beforeGap, positionMs = 4_000, leadMs = 650))
 
         // Scroll duration stays briskly shorter than the lead so the line settles before onset.
         val lead = 700L
@@ -133,10 +150,14 @@ class LyricFocusTest {
 
         for (m in listOf(small, normal, large)) {
             assertTrue("primary line height must exceed font size", m.primaryLineHeightSp > m.primaryFontSp)
+            assertTrue("backing line height must exceed font size", m.backingLineHeightSp > m.backingFontSp)
             assertTrue("next line height must exceed font size", m.nextLineHeightSp > m.nextFontSp)
+            assertTrue("primary text must remain larger than backing line", m.primaryFontSp > m.backingFontSp)
             assertTrue("primary text must remain larger than next line", m.primaryFontSp > m.nextFontSp)
             assertTrue("note icon clamped to safe range", m.noteIconDp in 13f..22f)
             assertTrue("chevron icon clamped to safe range", m.chevronIconDp in 12f..18f)
+            assertTrue("gap dot size clamped to safe range", m.gapDotSizeDp in 6.5f..13.5f)
+            assertTrue("gap dot gap clamped to safe range", m.gapDotGapDp in 3f..6f)
         }
     }
 }
