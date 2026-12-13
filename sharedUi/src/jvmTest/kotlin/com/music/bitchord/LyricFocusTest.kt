@@ -2,6 +2,7 @@ package com.music.bitchord
 
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.ui.player.activeLyricRows
+import com.music.bitchord.ui.player.nextStripLyricText
 import com.music.bitchord.ui.player.syncedScrollDurationMs
 import com.music.bitchord.ui.player.syncedScrollFocusLine
 import org.junit.Assert.assertEquals
@@ -76,5 +77,37 @@ class LyricFocusTest {
         // Scroll duration stays briskly shorter than the lead so the line settles before onset.
         val lead = 700L
         assertTrue(syncedScrollDurationMs(lead) < lead)
+    }
+
+    @Test fun nextStripLyricTextResolvesUpcomingLineForSyncedAndUnsyncedTracks() {
+        val synced = listOf(
+            LyricLine(0, ""),
+            LyricLine(5_000, "First sung line"),
+            LyricLine(9_000, ""),
+            LyricLine(14_000, "After interlude"),
+            LyricLine(18_000, "Final line"),
+        )
+        // Before first vocal (intro -1 or opening gap 0) previews the first sung line.
+        assertEquals("First sung line", nextStripLyricText(synced, currentIndex = -1, isSynced = true))
+        assertEquals("First sung line", nextStripLyricText(synced, currentIndex = 0, isSynced = true))
+        // Skips instrumental gap line and previews the next vocal line.
+        assertEquals("After interlude", nextStripLyricText(synced, currentIndex = 1, isSynced = true))
+        assertEquals("After interlude", nextStripLyricText(synced, currentIndex = 2, isSynced = true))
+        assertEquals("Final line", nextStripLyricText(synced, currentIndex = 3, isSynced = true))
+        // Final line has no following lyric.
+        assertEquals("", nextStripLyricText(synced, currentIndex = 4, isSynced = true))
+
+        val unsynced = listOf(
+            LyricLine(0, "[Verse 1]"),
+            LyricLine(0, "Opening line"),
+            LyricLine(0, ""),
+            LyricLine(0, "[Chorus]"),
+            LyricLine(0, "Chorus hook"),
+            LyricLine(0, "Closing line"),
+        )
+        // Skips blank and [Chorus] section header.
+        assertEquals("Chorus hook", nextStripLyricText(unsynced, currentIndex = 1, isSynced = false))
+        assertEquals("Closing line", nextStripLyricText(unsynced, currentIndex = 4, isSynced = false))
+        assertEquals("", nextStripLyricText(unsynced, currentIndex = 5, isSynced = false))
     }
 }

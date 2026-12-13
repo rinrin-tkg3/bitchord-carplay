@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.advanceSingableLines
 
 /** Keep every unfinished vocal visible, including overlaps spanning more than two rows. */
 internal fun activeLyricRows(lines: List<LyricLine>, positionMs: Long): List<Int> {
@@ -52,6 +53,39 @@ internal fun syncedScrollFocusLine(
  */
 internal fun syncedScrollDurationMs(leadMs: Long): Int =
     (leadMs * 0.55).toInt().coerceIn(SCROLL_ANIM_MIN_MS, SCROLL_ANIM_MAX_MS)
+
+/**
+ * Resolves the next upcoming singable lyric line to show as the secondary line
+ * in the inline strip above the seek bar.
+ *
+ * - For synced lyrics: returns the first non-gap, non-blank line strictly after
+ *   [currentIndex] (so intros and instrumental breaks preview the first incoming vocal).
+ * - For unsynced lyrics: advances by one singable line via [advanceSingableLines],
+ *   skipping blank spacers and section headers, returning empty on the final line.
+ */
+internal fun nextStripLyricText(
+    lines: List<LyricLine>,
+    currentIndex: Int,
+    isSynced: Boolean,
+): String {
+    if (lines.isEmpty()) return ""
+    if (isSynced) {
+        val start = (currentIndex + 1).coerceAtLeast(0)
+        for (i in start until lines.size) {
+            val line = lines[i]
+            val trimmed = line.text.trim()
+            if (!line.isGap && trimmed.isNotEmpty()) return trimmed
+        }
+        return ""
+    }
+    if (currentIndex < 0) return ""
+    val nextIdx = advanceSingableLines(lines, currentIndex, delta = 1)
+    return if (nextIdx > currentIndex && nextIdx in lines.indices) {
+        lines[nextIdx].text.trim()
+    } else {
+        ""
+    }
+}
 
 private const val OVERLAP_HANDOVER_MS = 450L
 private const val SCROLL_ANIM_MIN_MS = 280

@@ -771,6 +771,9 @@ object AppSettings {
     /** Smoothly auto-scrolls unsynced lyrics proportionally to track playback progress. */
     val unsyncedLyricsAutoScroll = MutableStateFlow(true)
 
+    /** Shows the next upcoming lyric line underneath the active line above the seek bar. */
+    val lyricStripShowNextLine = MutableStateFlow(true)
+
     /** Listens to playing audio via AI transcription to anchor unsynced lyrics more accurately. */
     val unsyncedLyricsAudioSync = MutableStateFlow(true)
 
@@ -1334,6 +1337,7 @@ object AppSettings {
         syncedLyrics.value = prefs.getBoolean(KEY_SYNCED_LYRICS, true)
         keepLyricsControlsVisible.value = prefs.getBoolean(KEY_KEEP_LYRICS_CONTROLS_VISIBLE, false)
         unsyncedLyricsAutoScroll.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, true)
+        lyricStripShowNextLine.value = prefs.getBoolean(KEY_LYRIC_STRIP_SHOW_NEXT_LINE, true)
         unsyncedLyricsAudioSync.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUDIO_SYNC, true)
         widgetLyrics.value = prefs.getBoolean(KEY_WIDGET_LYRICS, true)
         carMetadataMarquee.value = prefs.getBoolean(KEY_CAR_METADATA_MARQUEE, true)
@@ -2058,6 +2062,11 @@ object AppSettings {
     fun setUnsyncedLyricsAutoScroll(value: Boolean) {
         unsyncedLyricsAutoScroll.value = value
         prefs.edit().putBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, value).apply()
+    }
+
+    fun setLyricStripShowNextLine(value: Boolean) {
+        lyricStripShowNextLine.value = value
+        prefs.edit().putBoolean(KEY_LYRIC_STRIP_SHOW_NEXT_LINE, value).apply()
     }
 
     fun setUnsyncedLyricsAudioSync(value: Boolean) {
@@ -2913,6 +2922,7 @@ object AppSettings {
     private const val KEY_SYNCED_LYRICS = "synced_lyrics"
     private const val KEY_KEEP_LYRICS_CONTROLS_VISIBLE = "keep_lyrics_controls_visible"
     private const val KEY_UNSYNCED_LYRICS_AUTO_SCROLL = "unsynced_lyrics_auto_scroll"
+    private const val KEY_LYRIC_STRIP_SHOW_NEXT_LINE = "lyric_strip_show_next_line"
     private const val KEY_UNSYNCED_LYRICS_AUDIO_SYNC = "unsynced_lyrics_audio_sync"
     private const val KEY_WIDGET_LYRICS = "widget_lyrics"
     private const val KEY_CAR_METADATA_MARQUEE = "car_metadata_marquee"

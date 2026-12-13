@@ -1047,11 +1047,18 @@ fun NowPlayingScreen(
     }
     val hideVolumeBar by PlayerSettings.hideVolumeBar.collectAsStateWithLifecycle()
     val disableBlendEffects by PlayerSettings.disableBlendEffects.collectAsStateWithLifecycle()
-    // The lyric slot above the scrubber: the tallest line it holds — titleMedium's
-    // own line box — and the 4dp each of them is padded by above and below.
+    val lyricStripShowNextLine by PlayerSettings.lyricStripShowNextLine.collectAsStateWithLifecycle()
+    // The lyric slot above the scrubber: fixed height so track transitions and
+    // loading/status swaps never grow the deck or shrink the artwork sleeve.
     val lyricSlotHeight = with(density) {
-        MaterialTheme.typography.titleMedium.lineHeight.takeIf { it.isSpecified }?.toDp() ?: 24.dp
-    } + 8.dp
+        val primaryLineDp = MaterialTheme.typography.titleMedium.lineHeight
+            .takeIf { it.isSpecified }?.toDp() ?: 24.dp
+        if (lyricStripShowNextLine && syncedLyricsEnabled && !hideLyricsPreview) {
+            primaryLineDp + 24.dp
+        } else {
+            primaryLineDp + 8.dp
+        }
+    }
     val hideSongStatus by PlayerSettings.hideSongStatus.collectAsStateWithLifecycle()
 
     // Animated cover art: the looping video some labels publish alongside a
@@ -2578,6 +2585,7 @@ fun NowPlayingScreen(
                                         lyricsUnavailable = lyricsUnavailable,
                                         loadingText = lyricsLoadingText,
                                         onClick = openLyrics,
+                                        showNextLine = lyricStripShowNextLine,
                                     )
                                 }
                             } else {
@@ -4619,7 +4627,7 @@ fun NowPlayingScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(lyricSlotHeight),
-                        contentAlignment = Alignment.CenterStart,
+                        contentAlignment = Alignment.BottomStart,
                     ) {
                     if (!lyricsOpen && syncedLyricsEnabled && !hideLyricsPreview) {
                         CurrentLyricStrip(
@@ -4635,6 +4643,7 @@ fun NowPlayingScreen(
                             // the queue behind it the same way the "Up next" glyph
                             // closes lyrics behind the queue.
                             onClick = openLyrics,
+                            showNextLine = lyricStripShowNextLine,
                         )
                     }
                     if (!lyricsOpen && !syncedLyricsEnabled) {

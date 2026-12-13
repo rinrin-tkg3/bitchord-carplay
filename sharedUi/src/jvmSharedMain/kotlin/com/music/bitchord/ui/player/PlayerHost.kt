@@ -394,6 +394,7 @@ interface PlayerSettingsSource {
     val syncedLyrics: StateFlow<Boolean>
     val keepLyricsControlsVisible: StateFlow<Boolean> get() = kotlinx.coroutines.flow.MutableStateFlow(false)
     val unsyncedLyricsAutoScroll: StateFlow<Boolean> get() = DefaultTrueState
+    val lyricStripShowNextLine: StateFlow<Boolean> get() = DefaultTrueState
     val translationLanguage: StateFlow<String>
     val versionAlignmentInProgress: StateFlow<Boolean>
 

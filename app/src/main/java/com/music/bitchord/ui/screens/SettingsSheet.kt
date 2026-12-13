@@ -278,6 +278,7 @@ fun SettingsScreen(
     val keepLyricsControlsVisible by AppSettings.keepLyricsControlsVisible.collectAsStateWithLifecycle()
     val unsyncedLyricsAutoScroll by AppSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
     val unsyncedLyricsAudioSync by AppSettings.unsyncedLyricsAudioSync.collectAsStateWithLifecycle()
+    val lyricStripShowNextLine by AppSettings.lyricStripShowNextLine.collectAsStateWithLifecycle()
     val widgetLyrics by AppSettings.widgetLyrics.collectAsStateWithLifecycle()
     val carMetadataMarquee by AppSettings.carMetadataMarquee.collectAsStateWithLifecycle()
     val carMarqueeMaxChars by AppSettings.carMarqueeMaxChars.collectAsStateWithLifecycle()
@@ -1481,6 +1482,23 @@ fun SettingsScreen(
             // sources are third-party services being reached on the user's
             // connection — which is the part worth being able to narrow.
             if (syncedLyrics) {
+                if (!hideLyricsPreview) {
+                    val stripNextLineTitle = "シークバー上に次の行の歌詞も表示"
+                    row(stripNextLineTitle, "lyrics", "next", "preview", "strip", "two", "line", "歌詞", "次の行", "2行", "シークバー") {
+                        SettingsRow(
+                            icon = Icons.AutoMirrored.Rounded.Notes,
+                            title = stripNextLineTitle,
+                            subtitle = "再生画面のシークバー上プレビューに現在の歌詞と次の1行をあわせて表示します",
+                            trailing = {
+                                IosSwitch(
+                                    checked = lyricStripShowNextLine,
+                                    onCheckedChange = AppSettings::setLyricStripShowNextLine,
+                                )
+                            },
+                            onClick = { AppSettings.setLyricStripShowNextLine(!lyricStripShowNextLine) },
+                        )
+                    }
+                }
                 val keepLyricsControlsTitle = "歌詞表示中にコントロールを隠さない"
                 row(keepLyricsControlsTitle, "lyrics", "controls", "歌詞", "コントロール", "ボタン", "player") {
                     SettingsRow(
