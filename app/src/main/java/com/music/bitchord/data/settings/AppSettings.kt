@@ -774,6 +774,9 @@ object AppSettings {
     /** Shows the next upcoming lyric line underneath the active line above the seek bar. */
     val lyricStripShowNextLine = MutableStateFlow(true)
 
+    /** Font scale multiplier (0.75f..1.75f) for the inline lyric strip above the seek bar. */
+    val lyricStripFontScale = MutableStateFlow(1.0f)
+
     /** Listens to playing audio via AI transcription to anchor unsynced lyrics more accurately. */
     val unsyncedLyricsAudioSync = MutableStateFlow(true)
 
@@ -1338,6 +1341,7 @@ object AppSettings {
         keepLyricsControlsVisible.value = prefs.getBoolean(KEY_KEEP_LYRICS_CONTROLS_VISIBLE, false)
         unsyncedLyricsAutoScroll.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUTO_SCROLL, true)
         lyricStripShowNextLine.value = prefs.getBoolean(KEY_LYRIC_STRIP_SHOW_NEXT_LINE, true)
+        lyricStripFontScale.value = prefs.getFloat(KEY_LYRIC_STRIP_FONT_SCALE, 1.0f).coerceIn(0.75f, 1.75f)
         unsyncedLyricsAudioSync.value = prefs.getBoolean(KEY_UNSYNCED_LYRICS_AUDIO_SYNC, true)
         widgetLyrics.value = prefs.getBoolean(KEY_WIDGET_LYRICS, true)
         carMetadataMarquee.value = prefs.getBoolean(KEY_CAR_METADATA_MARQUEE, true)
@@ -2067,6 +2071,12 @@ object AppSettings {
     fun setLyricStripShowNextLine(value: Boolean) {
         lyricStripShowNextLine.value = value
         prefs.edit().putBoolean(KEY_LYRIC_STRIP_SHOW_NEXT_LINE, value).apply()
+    }
+
+    fun setLyricStripFontScale(value: Float) {
+        val clamped = value.coerceIn(0.75f, 1.75f)
+        lyricStripFontScale.value = clamped
+        prefs.edit().putFloat(KEY_LYRIC_STRIP_FONT_SCALE, clamped).apply()
     }
 
     fun setUnsyncedLyricsAudioSync(value: Boolean) {
@@ -2923,6 +2933,7 @@ object AppSettings {
     private const val KEY_KEEP_LYRICS_CONTROLS_VISIBLE = "keep_lyrics_controls_visible"
     private const val KEY_UNSYNCED_LYRICS_AUTO_SCROLL = "unsynced_lyrics_auto_scroll"
     private const val KEY_LYRIC_STRIP_SHOW_NEXT_LINE = "lyric_strip_show_next_line"
+    private const val KEY_LYRIC_STRIP_FONT_SCALE = "lyric_strip_font_scale"
     private const val KEY_UNSYNCED_LYRICS_AUDIO_SYNC = "unsynced_lyrics_audio_sync"
     private const val KEY_WIDGET_LYRICS = "widget_lyrics"
     private const val KEY_CAR_METADATA_MARQUEE = "car_metadata_marquee"

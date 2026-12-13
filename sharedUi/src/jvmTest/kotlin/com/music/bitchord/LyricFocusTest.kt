@@ -1,7 +1,12 @@
 package com.music.bitchord
 
 import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.ui.player.LYRIC_STRIP_FONT_SCALE_DEFAULT
+import com.music.bitchord.ui.player.LYRIC_STRIP_FONT_SCALE_MAX
+import com.music.bitchord.ui.player.LYRIC_STRIP_FONT_SCALE_MIN
 import com.music.bitchord.ui.player.activeLyricRows
+import com.music.bitchord.ui.player.clampLyricStripFontScale
+import com.music.bitchord.ui.player.lyricStripMetrics
 import com.music.bitchord.ui.player.nextStripLyricText
 import com.music.bitchord.ui.player.syncedScrollDurationMs
 import com.music.bitchord.ui.player.syncedScrollFocusLine
@@ -109,5 +114,29 @@ class LyricFocusTest {
         assertEquals("Chorus hook", nextStripLyricText(unsynced, currentIndex = 1, isSynced = false))
         assertEquals("Closing line", nextStripLyricText(unsynced, currentIndex = 4, isSynced = false))
         assertEquals("", nextStripLyricText(unsynced, currentIndex = 5, isSynced = false))
+    }
+
+    @Test fun lyricStripMetricsClampsScaleAndScalesMonotonicallyWithoutClipping() {
+        assertEquals(LYRIC_STRIP_FONT_SCALE_MIN, clampLyricStripFontScale(0.2f), 1e-4f)
+        assertEquals(LYRIC_STRIP_FONT_SCALE_MAX, clampLyricStripFontScale(3.5f), 1e-4f)
+        assertEquals(LYRIC_STRIP_FONT_SCALE_DEFAULT, clampLyricStripFontScale(1.0f), 1e-4f)
+
+        val small = lyricStripMetrics(fontScale = LYRIC_STRIP_FONT_SCALE_MIN, showNextLine = true)
+        val normal = lyricStripMetrics(fontScale = LYRIC_STRIP_FONT_SCALE_DEFAULT, showNextLine = true)
+        val large = lyricStripMetrics(fontScale = LYRIC_STRIP_FONT_SCALE_MAX, showNextLine = true)
+
+        assertTrue(small.primaryFontSp < normal.primaryFontSp)
+        assertTrue(normal.primaryFontSp < large.primaryFontSp)
+        assertTrue(small.nextFontSp < normal.nextFontSp)
+        assertTrue(normal.nextFontSp < large.nextFontSp)
+        assertTrue(small.lineGapDp < large.lineGapDp)
+
+        for (m in listOf(small, normal, large)) {
+            assertTrue("primary line height must exceed font size", m.primaryLineHeightSp > m.primaryFontSp)
+            assertTrue("next line height must exceed font size", m.nextLineHeightSp > m.nextFontSp)
+            assertTrue("primary text must remain larger than next line", m.primaryFontSp > m.nextFontSp)
+            assertTrue("note icon clamped to safe range", m.noteIconDp in 13f..22f)
+            assertTrue("chevron icon clamped to safe range", m.chevronIconDp in 12f..18f)
+        }
     }
 }

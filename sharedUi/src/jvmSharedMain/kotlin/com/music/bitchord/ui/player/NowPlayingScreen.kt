@@ -1048,15 +1048,29 @@ fun NowPlayingScreen(
     val hideVolumeBar by PlayerSettings.hideVolumeBar.collectAsStateWithLifecycle()
     val disableBlendEffects by PlayerSettings.disableBlendEffects.collectAsStateWithLifecycle()
     val lyricStripShowNextLine by PlayerSettings.lyricStripShowNextLine.collectAsStateWithLifecycle()
-    // The lyric slot above the scrubber: fixed height so track transitions and
-    // loading/status swaps never grow the deck or shrink the artwork sleeve.
+    val lyricStripFontScale by PlayerSettings.lyricStripFontScale.collectAsStateWithLifecycle()
+    val stripMetrics = remember(lyricStripFontScale, lyricStripShowNextLine) {
+        lyricStripMetrics(fontScale = lyricStripFontScale, showNextLine = lyricStripShowNextLine)
+    }
+    // The lyric slot above the scrubber: expands upward into the open space above
+    // the deck as the user scales the inline lyric font, while staying fixed
+    // across track transitions and loading/status swaps so the artwork sleeve and
+    // controls never jump.
     val lyricSlotHeight = with(density) {
-        val primaryLineDp = MaterialTheme.typography.titleMedium.lineHeight
+        val oneLineDp = MaterialTheme.typography.titleMedium.lineHeight
             .takeIf { it.isSpecified }?.toDp() ?: 24.dp
-        if (lyricStripShowNextLine && syncedLyricsEnabled && !hideLyricsPreview) {
-            primaryLineDp + 24.dp
+        val minStatusSlotDp = oneLineDp + 8.dp
+        if (syncedLyricsEnabled && !hideLyricsPreview) {
+            val stripHeight = stripMetrics.primaryLineHeightSp.sp.toDp() +
+                (if (lyricStripShowNextLine) {
+                    stripMetrics.nextLineHeightSp.sp.toDp() + stripMetrics.lineGapDp.dp
+                } else {
+                    0.dp
+                }) +
+                (stripMetrics.verticalPaddingDp * 2f + stripMetrics.slotExtraHeadroomDp).dp
+            maxOf(stripHeight, minStatusSlotDp)
         } else {
-            primaryLineDp + 8.dp
+            minStatusSlotDp
         }
     }
     val hideSongStatus by PlayerSettings.hideSongStatus.collectAsStateWithLifecycle()
@@ -2586,6 +2600,7 @@ fun NowPlayingScreen(
                                         loadingText = lyricsLoadingText,
                                         onClick = openLyrics,
                                         showNextLine = lyricStripShowNextLine,
+                                        fontScale = lyricStripFontScale,
                                     )
                                 }
                             } else {
@@ -4644,6 +4659,7 @@ fun NowPlayingScreen(
                             // closes lyrics behind the queue.
                             onClick = openLyrics,
                             showNextLine = lyricStripShowNextLine,
+                            fontScale = lyricStripFontScale,
                         )
                     }
                     if (!lyricsOpen && !syncedLyricsEnabled) {

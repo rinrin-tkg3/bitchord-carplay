@@ -133,6 +133,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val keepLyricsControlsVisible get() = AppSettings.keepLyricsControlsVisible
         override val unsyncedLyricsAutoScroll get() = AppSettings.unsyncedLyricsAutoScroll
         override val lyricStripShowNextLine get() = AppSettings.lyricStripShowNextLine
+        override val lyricStripFontScale get() = AppSettings.lyricStripFontScale
         override val translationLanguage get() = AppSettings.translationLanguage
         override val versionAlignmentInProgress get() = AppSettings.versionAlignmentInProgress
 

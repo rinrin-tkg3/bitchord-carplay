@@ -87,6 +87,54 @@ internal fun nextStripLyricText(
     }
 }
 
+const val LYRIC_STRIP_FONT_SCALE_MIN = 0.75f
+const val LYRIC_STRIP_FONT_SCALE_MAX = 1.75f
+const val LYRIC_STRIP_FONT_SCALE_DEFAULT = 1.0f
+
+fun clampLyricStripFontScale(scale: Float): Float =
+    scale.coerceIn(LYRIC_STRIP_FONT_SCALE_MIN, LYRIC_STRIP_FONT_SCALE_MAX)
+
+/**
+ * Scaled typography and spacing metrics for the inline lyric strip above the
+ * seek bar, computed cleanly from a user-chosen [fontScale] (`0.75f..1.75f`).
+ */
+data class LyricStripMetrics(
+    val scale: Float,
+    val primaryFontSp: Float,
+    val primaryLineHeightSp: Float,
+    val nextFontSp: Float,
+    val nextLineHeightSp: Float,
+    val lineGapDp: Float,
+    val verticalPaddingDp: Float,
+    val noteIconDp: Float,
+    val chevronIconDp: Float,
+    val slotExtraHeadroomDp: Float,
+)
+
+fun lyricStripMetrics(fontScale: Float, showNextLine: Boolean): LyricStripMetrics {
+    val s = clampLyricStripFontScale(fontScale)
+    val primaryFont = 16f * s
+    val primaryLineHeight = 21f * s
+    val nextFont = 13f * s
+    val nextLineHeight = 17.5f * s
+    val lineGap = 2.5f * s
+    val verticalPadding = if (showNextLine) 3f else 4f
+    val noteIcon = (16f * s).coerceIn(13f, 22f)
+    val chevronIcon = (14f * (0.72f + 0.28f * s)).coerceIn(12f, 18f)
+    return LyricStripMetrics(
+        scale = s,
+        primaryFontSp = primaryFont,
+        primaryLineHeightSp = primaryLineHeight,
+        nextFontSp = nextFont,
+        nextLineHeightSp = nextLineHeight,
+        lineGapDp = lineGap,
+        verticalPaddingDp = verticalPadding,
+        noteIconDp = noteIcon,
+        chevronIconDp = chevronIcon,
+        slotExtraHeadroomDp = 4f,
+    )
+}
+
 private const val OVERLAP_HANDOVER_MS = 450L
 private const val SCROLL_ANIM_MIN_MS = 280
 private const val SCROLL_ANIM_MAX_MS = 400

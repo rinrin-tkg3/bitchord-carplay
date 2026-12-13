@@ -395,6 +395,7 @@ interface PlayerSettingsSource {
     val keepLyricsControlsVisible: StateFlow<Boolean> get() = kotlinx.coroutines.flow.MutableStateFlow(false)
     val unsyncedLyricsAutoScroll: StateFlow<Boolean> get() = DefaultTrueState
     val lyricStripShowNextLine: StateFlow<Boolean> get() = DefaultTrueState
+    val lyricStripFontScale: StateFlow<Float> get() = DefaultOneFloatState
     val translationLanguage: StateFlow<String>
     val versionAlignmentInProgress: StateFlow<Boolean>
 
@@ -411,6 +412,7 @@ internal val PlayerSettings: PlayerSettingsSource
 private val defaultAutoMixArtwork: StateFlow<AutoMixArtworkPreferences> = MutableStateFlow(AutoMixArtworkPreferences())
 private val NullStringState: StateFlow<String?> = MutableStateFlow(null)
 private val DefaultTrueState: StateFlow<Boolean> = MutableStateFlow(true)
+private val DefaultOneFloatState: StateFlow<Float> = MutableStateFlow(1.0f)
 private val DefaultSeekBarStyle: StateFlow<SeekBarStyle> = MutableStateFlow(SeekBarStyle.CAPSULE)
 
 /** The lyric offset sheet's range, in milliseconds either way. */

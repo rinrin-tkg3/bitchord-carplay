@@ -88,7 +88,11 @@ import androidx.appcompat.app.AppCompatDelegate
 import com.music.bitchord.data.lyrics.translationLanguageName
 import com.music.bitchord.data.settings.SeekBarStyle
 import com.music.bitchord.playback.MetadataMarquee
+import com.music.bitchord.ui.player.LYRIC_STRIP_FONT_SCALE_DEFAULT
+import com.music.bitchord.ui.player.LYRIC_STRIP_FONT_SCALE_MAX
+import com.music.bitchord.ui.player.LYRIC_STRIP_FONT_SCALE_MIN
 import com.music.bitchord.ui.player.ThinSlider
+import com.music.bitchord.ui.player.lyricStripMetrics
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -142,12 +146,14 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
@@ -279,6 +285,7 @@ fun SettingsScreen(
     val unsyncedLyricsAutoScroll by AppSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
     val unsyncedLyricsAudioSync by AppSettings.unsyncedLyricsAudioSync.collectAsStateWithLifecycle()
     val lyricStripShowNextLine by AppSettings.lyricStripShowNextLine.collectAsStateWithLifecycle()
+    val lyricStripFontScale by AppSettings.lyricStripFontScale.collectAsStateWithLifecycle()
     val widgetLyrics by AppSettings.widgetLyrics.collectAsStateWithLifecycle()
     val carMetadataMarquee by AppSettings.carMetadataMarquee.collectAsStateWithLifecycle()
     val carMarqueeMaxChars by AppSettings.carMarqueeMaxChars.collectAsStateWithLifecycle()
@@ -1496,6 +1503,18 @@ fun SettingsScreen(
                                 )
                             },
                             onClick = { AppSettings.setLyricStripShowNextLine(!lyricStripShowNextLine) },
+                        )
+                    }
+                    val stripFontSizeTitle = "シークバー上歌詞の文字サイズ"
+                    row(
+                        stripFontSizeTitle,
+                        "lyrics", "font", "size", "scale", "strip", "preview",
+                        "歌詞", "文字", "サイズ", "大きさ", "フォント", "シークバー",
+                    ) {
+                        LyricStripFontSizePanel(
+                            fontScale = lyricStripFontScale,
+                            showNextLine = lyricStripShowNextLine,
+                            onFontScaleChange = AppSettings::setLyricStripFontScale,
                         )
                     }
                 }
@@ -3774,6 +3793,181 @@ private fun CarMarqueeConfigPanel(
             IosSwitch(
                 checked = bluetoothOnly,
                 onCheckedChange = onBluetoothOnlyChange,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LyricStripFontSizePanel(
+    fontScale: Float,
+    showNextLine: Boolean,
+    onFontScaleChange: (Float) -> Unit,
+) {
+    val metrics = remember(fontScale, showNextLine) {
+        lyricStripMetrics(fontScale = fontScale, showNextLine = showNextLine)
+    }
+    val percent = (metrics.scale * 100f).roundToInt()
+    val isModified = abs(metrics.scale - LYRIC_STRIP_FONT_SCALE_DEFAULT) > 0.01f
+    val primaryStyle = MaterialTheme.typography.titleMedium.copy(
+        fontSize = metrics.primaryFontSp.sp,
+        fontWeight = if (metrics.scale >= 1.2f) {
+            FontWeight.Bold
+        } else {
+            MaterialTheme.typography.titleMedium.fontWeight
+        },
+        lineHeight = metrics.primaryLineHeightSp.sp,
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.None,
+        ),
+    )
+    val nextStyle = MaterialTheme.typography.bodyMedium.copy(
+        fontSize = metrics.nextFontSp.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = metrics.nextLineHeightSp.sp,
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.None,
+        ),
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = ROW_INSET, end = ROW_INSET, top = 12.dp, bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "シークバー上歌詞の文字サイズ",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "上方向の余白を使ってプレビュー歌詞を大きく表示できます",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "$percent%",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (isModified) {
+                TextButton(
+                    onClick = { onFontScaleChange(LYRIC_STRIP_FONT_SCALE_DEFAULT) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "標準",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
+
+        // Live preview styled like the Now Playing strip directly above the scrubber
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF141824))
+                .border(
+                    width = 1.dp,
+                    color = Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "夜明けの街を歩いていく",
+                        style = primaryStyle,
+                        color = Color.White.copy(alpha = 0.92f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (showNextLine) {
+                        Spacer(Modifier.height(metrics.lineGapDp.dp))
+                        Text(
+                            text = "小さな光が照らす先へ",
+                            style = nextStyle,
+                            color = Color.White.copy(alpha = 0.56f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.5f),
+                    modifier = Modifier.size(metrics.chevronIconDp.dp),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            // Subtle mock seek bar below the preview so proportions are obvious
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.22f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.42f)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.85f)),
+                )
+            }
+        }
+
+        Slider(
+            value = metrics.scale,
+            onValueChange = { raw ->
+                val snapped = (raw * 20f).roundToInt() / 20f
+                onFontScaleChange(snapped)
+            },
+            valueRange = LYRIC_STRIP_FONT_SCALE_MIN..LYRIC_STRIP_FONT_SCALE_MAX,
+            steps = 19,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.primary,
+                activeTrackColor = MaterialTheme.colorScheme.primary,
+            ),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "小 (75%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "標準 (100%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "大 (175%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

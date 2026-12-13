@@ -610,6 +610,7 @@ internal fun CurrentLyricStrip(
     loadingText: String,
     onClick: () -> Unit,
     showNextLine: Boolean = true,
+    fontScale: Float = LYRIC_STRIP_FONT_SCALE_DEFAULT,
 ) {
     // Compute the active lyric text so we can determine RTL direction at the
     // strip level.  This lets us override the parent Column's forced
@@ -646,7 +647,7 @@ internal fun CurrentLyricStrip(
                 // the strip reads as further off it than it is. Nudged down into
                 // that dead space, the same way the timestamps below are pulled
                 // back up into it.
-                .offset(y = if (showNextLine) 4.dp else 6.dp),
+                .offset(y = if (showNextLine || fontScale > 1.15f) 4.dp else 6.dp),
         ) {
             if (lines.isNotEmpty()) {
                 CurrentLyricLine(
@@ -657,6 +658,7 @@ internal fun CurrentLyricStrip(
                     durationMs = durationMs,
                     onClick = onClick,
                     showNextLine = showNextLine,
+                    fontScale = fontScale,
                     modifier = Modifier
                         .align(align),
                 )
@@ -2980,10 +2982,6 @@ private fun LyricLine.withoutBracketPunctuation(): LyricLine = copy(
 
 private fun String.stripParens(): String = replace("(", "").replace(")", "").trim()
 
-/** The strip's fixed line boxes — keeps the deck height steady across scripts. */
-private val STRIP_LINE_HEIGHT = 20.sp
-private val STRIP_NEXT_LINE_HEIGHT = 17.sp
-
 /** How much of a line's own length it spends fading out at the end, clamped to this range. */
 private const val LYRIC_FADE_FRACTION = 0.28f
 private const val LYRIC_FADE_MIN_MS = 160f
@@ -3007,24 +3005,34 @@ private fun CurrentLyricLine(
     durationMs: Long,
     onClick: () -> Unit,
     showNextLine: Boolean = true,
+    fontScale: Float = LYRIC_STRIP_FONT_SCALE_DEFAULT,
     modifier: Modifier = Modifier,
 ) {
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
-    // One line box whatever the script: left to the font, a Devanagari or
-    // Gurmukhi line is taller than a Latin one and the credits and artwork
-    // above this strip shift up and down as lines change language.
+    val metrics = remember(fontScale, showNextLine) {
+        lyricStripMetrics(fontScale = fontScale, showNextLine = showNextLine)
+    }
+    // One fixed line box per scale whatever the script: left to the font, a
+    // Devanagari or Gurmukhi line is taller than a Latin one and the credits and
+    // artwork above this strip shift up and down as lines change language.
     val stripStyle = MaterialTheme.typography.titleMedium.copy(
-        lineHeight = STRIP_LINE_HEIGHT,
+        fontSize = metrics.primaryFontSp.sp,
+        fontWeight = if (metrics.scale >= 1.2f) {
+            FontWeight.Bold
+        } else {
+            MaterialTheme.typography.titleMedium.fontWeight
+        },
+        lineHeight = metrics.primaryLineHeightSp.sp,
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
             trim = LineHeightStyle.Trim.None,
         ),
     )
     val nextStripStyle = MaterialTheme.typography.bodyMedium.copy(
-        fontSize = 13.sp,
+        fontSize = metrics.nextFontSp.sp,
         fontWeight = FontWeight.Medium,
-        lineHeight = STRIP_NEXT_LINE_HEIGHT,
+        lineHeight = metrics.nextLineHeightSp.sp,
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
             trim = LineHeightStyle.Trim.None,
@@ -3065,7 +3073,7 @@ private fun CurrentLyricLine(
             modifier = modifier
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(onClick = onClick)
-                .padding(vertical = if (showNextLine) 3.dp else 4.dp),
+                .padding(vertical = metrics.verticalPaddingDp.dp),
         ) {
             Column(modifier = Modifier.weight(1f, fill = false)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3073,7 +3081,7 @@ private fun CurrentLyricLine(
                         imageVector = BitChordIcons.Instrumental,
                         contentDescription = null,
                         tint = Color.White.copy(alpha = if (stripText.isNotEmpty()) 0.72f else 1f),
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(metrics.noteIconDp.dp),
                     )
                     Spacer(Modifier.width(6.dp))
                     AnimatedContent(
@@ -3103,7 +3111,7 @@ private fun CurrentLyricLine(
                     }
                 }
                 if (showNextLine && stripText.isNotEmpty()) {
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(metrics.lineGapDp.dp))
                     AnimatedContent(
                         targetState = nextUnsyncedText,
                         transitionSpec = {
@@ -3126,7 +3134,7 @@ private fun CurrentLyricLine(
                             color = Color.White.copy(alpha = if (upcoming.isNotEmpty()) 0.56f else 0f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = 22.dp),
+                            modifier = Modifier.padding(start = (metrics.noteIconDp + 6f).dp),
                         )
                     }
                 }
@@ -3136,7 +3144,7 @@ private fun CurrentLyricLine(
                 imageVector = BitChordIcons.ChevronRight,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.5f),
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(metrics.chevronIconDp.dp),
             )
         }
         return
@@ -3190,7 +3198,7 @@ private fun CurrentLyricLine(
         modifier = modifier
             .then(if (glow > 0.01f) Modifier else Modifier.clip(RoundedCornerShape(8.dp)))
             .clickable(onClick = onClick)
-            .padding(vertical = if (showNextLine) 3.dp else 4.dp),
+            .padding(vertical = metrics.verticalPaddingDp.dp),
     ) {
         Column(
             horizontalAlignment = if (stripRtl) Alignment.End else Alignment.Start,
@@ -3205,7 +3213,7 @@ private fun CurrentLyricLine(
                         imageVector = BitChordIcons.Instrumental,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(metrics.noteIconDp.dp),
                     )
                     Spacer(Modifier.width(6.dp))
                 }
@@ -3285,7 +3293,7 @@ private fun CurrentLyricLine(
                 }
             }
             if (showNextLine) {
-                Spacer(Modifier.height(2.dp))
+                Spacer(Modifier.height(metrics.lineGapDp.dp))
                 AnimatedContent(
                     targetState = nextText,
                     transitionSpec = {
@@ -3328,7 +3336,7 @@ private fun CurrentLyricLine(
                 imageVector = BitChordIcons.ChevronRight,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.5f),
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(metrics.chevronIconDp.dp),
             )
         } else {
             Spacer(Modifier.width(6.dp))
@@ -3337,7 +3345,7 @@ private fun CurrentLyricLine(
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.5f),
                 modifier = Modifier
-                    .size(14.dp)
+                    .size(metrics.chevronIconDp.dp)
                     .graphicsLayer { scaleX = -1f },
             )
         }
