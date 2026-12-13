@@ -87,6 +87,22 @@ class LyricFocusTest {
         assertEquals(0, syncedScrollFocusLine(trailingBacking, positionMs = 3_750, leadMs = 650))
         assertEquals(1, syncedScrollFocusLine(trailingBacking, positionMs = 3_800, leadMs = 650))
 
+        // Fast back-to-back word-synced lines (e.g. Movin'On(Movin'On) -> next line 50ms later):
+        // never scroll past the active line while it is still being sung, even when leadMs crosses
+        // into the next line. Once it finishes singing, advance immediately.
+        val fastBackToBack = listOf(
+            LyricLine(12_000, "Movin'On(Movin'On)", sungUntilMs = 14_200),
+            LyricLine(14_250, "Next line right after", sungUntilMs = 16_000),
+            LyricLine(18_000, "After pause", sungUntilMs = 20_000),
+        )
+        assertEquals(0, syncedScrollFocusLine(fastBackToBack, positionMs = 13_650, leadMs = 650))
+        assertEquals(0, syncedScrollFocusLine(fastBackToBack, positionMs = 14_199, leadMs = 650))
+        assertEquals(1, syncedScrollFocusLine(fastBackToBack, positionMs = 14_200, leadMs = 650))
+        // After row 1 finishes singing (16_000) with a 2s pause before row 2 (18_000),
+        // anticipation still kicks in 650ms before row 2 starts.
+        assertEquals(1, syncedScrollFocusLine(fastBackToBack, positionMs = 17_000, leadMs = 650))
+        assertEquals(2, syncedScrollFocusLine(fastBackToBack, positionMs = 17_400, leadMs = 650))
+
         // Still-singing line followed by an instrumental gap: do not jump onto the gap before singing ends.
         val beforeGap = listOf(
             LyricLine(1_000, "verse", sungUntilMs = 4_000),

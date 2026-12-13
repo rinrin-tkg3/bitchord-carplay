@@ -18,12 +18,12 @@ internal fun activeLyricRows(lines: List<LyricLine>, positionMs: Long): List<Int
 /**
  * Picks the scroll anchor row for synced lyrics.
  *
- * When the earliest currently sung row overlaps a later row (i.e. the next
- * vocal starts before this row finishes singing), hold focus on this row until
- * it finishes completely so the reader isn't scrolled past unfinished words.
- * For non-overlapping rows, anticipate by [leadMs] so the incoming line settles
- * in place before vocal onset (without prematurely leaving a still-singing row
- * for an instrumental gap).
+ * Never scrolls past a line whose vocals (including its backing chorus) are
+ * still being sung (`positionMs < line.endMs`): both overlapping rows and fast
+ * back-to-back rows stay anchored until they finish completely, while any
+ * concurrent next row below already highlights live via [activeLyricRows].
+ * Once the active row finishes singing — or on plain LRC lines with no known
+ * end — anticipate the upcoming row by [leadMs] so it settles before onset.
  */
 internal fun syncedScrollFocusLine(
     lines: List<LyricLine>,
@@ -32,20 +32,10 @@ internal fun syncedScrollFocusLine(
 ): Int {
     val currentRows = activeLyricRows(lines, positionMs)
     val firstCurrent = currentRows.firstOrNull()
-    val stillSingingCurrent = if (firstCurrent != null) {
+    if (firstCurrent != null) {
         val line = lines[firstCurrent]
         val hasEnd = line.hasKnownEnd || line.background?.hasKnownEnd == true
-        !line.isGap && hasEnd && positionMs < line.endMs
-    } else {
-        false
-    }
-    if (firstCurrent != null && stillSingingCurrent) {
-        val line = lines[firstCurrent]
-        val nextSung = ((firstCurrent + 1) until lines.size)
-            .firstOrNull { !lines[it].isGap }
-            ?.let { lines[it] }
-        val overlapsNext = nextSung != null && nextSung.timeMs < line.endMs
-        if (overlapsNext || currentRows.size >= 2) {
+        if (!line.isGap && hasEnd && positionMs < line.endMs) {
             return firstCurrent
         }
     }
@@ -53,13 +43,7 @@ internal fun syncedScrollFocusLine(
     val leadPos = positionMs + leadMs.coerceAtLeast(0L)
     val leadRows = activeLyricRows(lines, leadPos)
     if (leadRows.isEmpty()) return firstCurrent ?: -1
-
-    val leadFirst = leadRows.first()
-    // Don't leave a still-singing line early just to land on an instrumental gap.
-    if (firstCurrent != null && stillSingingCurrent && lines[leadFirst].isGap) {
-        return firstCurrent
-    }
-    return leadFirst
+    return leadRows.first()
 }
 
 /**

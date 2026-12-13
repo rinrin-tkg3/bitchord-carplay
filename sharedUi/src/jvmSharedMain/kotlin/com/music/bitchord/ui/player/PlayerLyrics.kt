@@ -3297,14 +3297,20 @@ private fun CurrentLyricLine(
                             val nextStart = lines.getOrNull(itemIndex + 1)?.timeMs
                             val hasEnd = lineItem.hasKnownEnd || lineItem.background?.hasKnownEnd == true
                             val knownEnd = if (hasEnd) lineItem.endMs else 0L
-                            val end = when {
-                                nextStart != null -> maxOf(nextStart, knownEnd).takeIf { it > start }
-                                else -> durationMs.takeIf { it > start } ?: knownEnd.takeIf { it > start }
-                            } ?: (start + 4_000L)
-                            val fade = ((end - start) * LYRIC_FADE_FRACTION)
-                                .coerceIn(LYRIC_FADE_MIN_MS, LYRIC_FADE_MAX_MS)
-                            val remaining = (end - clock.longValue).toFloat()
-                            0.92f * (remaining / fade).coerceIn(0f, 1f)
+                            val now = clock.longValue
+                            if (hasEnd && now < knownEnd) {
+                                // Keep the active line at full strength until it finishes singing.
+                                0.95f
+                            } else {
+                                val end = when {
+                                    nextStart != null -> maxOf(nextStart, knownEnd).takeIf { it > start }
+                                    else -> durationMs.takeIf { it > start } ?: knownEnd.takeIf { it > start }
+                                } ?: (start + 4_000L)
+                                val fade = ((end - start) * LYRIC_FADE_FRACTION)
+                                    .coerceIn(LYRIC_FADE_MIN_MS, LYRIC_FADE_MAX_MS)
+                                val remaining = (end - now).toFloat()
+                                0.95f * (remaining / fade).coerceIn(0f, 1f)
+                            }
                         }
                         val fading = if (swept != null && itemIndex == index && glow > 0.01f) {
                             Modifier.alphaLayerWithOutset(alpha = lineAlpha, outset = GLOW_ROOM)

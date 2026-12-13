@@ -29,6 +29,7 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -1053,23 +1054,24 @@ fun NowPlayingScreen(
     val stripMetrics = remember(lyricStripFontScale, lyricStripShowNextLine) {
         lyricStripMetrics(fontScale = lyricStripFontScale, showNextLine = lyricStripShowNextLine)
     }
-    // The lyric slot above the scrubber: reserves space for up to 2 wrapped
-    // primary lines (plus the dimmed next line when enabled) so wrapping never
-    // shakes the artwork sleeve or overlaps credits, while allowing occasional
-    // tall chorus combinations to breathe upward without clipping.
-    val lyricSlotHeight = with(density) {
+    val minStatusSlotDp = with(density) {
         val oneLineDp = MaterialTheme.typography.titleMedium.lineHeight
             .takeIf { it.isSpecified }?.toDp() ?: 24.dp
-        val minStatusSlotDp = oneLineDp + 8.dp
+        oneLineDp + 8.dp
+    }
+    // Baseline 1-line strip height (plus optional next line) with no dead buffer
+    // above single-line lyrics; expands smoothly upward only when a line actually
+    // wraps to 2 lines or reveals a backing chorus.
+    val baseLyricStripHeight = with(density) {
         if (syncedLyricsEnabled && !hideLyricsPreview) {
-            val stripHeight = stripMetrics.primaryLineHeightSp.sp.toDp() * 2f +
+            val singleLineStripHeight = stripMetrics.primaryLineHeightSp.sp.toDp() +
                 (if (lyricStripShowNextLine) {
                     stripMetrics.nextLineHeightSp.sp.toDp() + stripMetrics.lineGapDp.dp
                 } else {
                     0.dp
                 }) +
-                (stripMetrics.verticalPaddingDp * 2f + stripMetrics.slotExtraHeadroomDp).dp
-            maxOf(stripHeight, minStatusSlotDp)
+                (stripMetrics.verticalPaddingDp * 2f).dp
+            maxOf(singleLineStripHeight, minStatusSlotDp)
         } else {
             minStatusSlotDp
         }
@@ -1224,6 +1226,32 @@ fun NowPlayingScreen(
     }
     var lyricsOpen by remember {
         mutableStateOf(restoredPlayerScreen == LastPlayerScreen.LYRICS)
+    }
+    var measuredStripHeight by remember(
+        song.videoId,
+        lyricsOpen,
+        lyricStripShowNextLine,
+        lyricStripFontScale,
+    ) {
+        mutableStateOf(0.dp)
+    }
+    val targetLyricSlotHeight = if (lyricsOpen || !syncedLyricsEnabled || hideLyricsPreview) {
+        minStatusSlotDp
+    } else {
+        maxOf(baseLyricStripHeight, measuredStripHeight)
+    }
+    val lyricSlotHeight by animateDpAsState(
+        targetValue = targetLyricSlotHeight,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "lyricSlotHeight",
+    )
+    // Temporary extra height when a lyric wraps to 2 lines or reveals a chorus.
+    // Added back into [roomy] below so transport spacing ([controlSpread]) never
+    // bobs up and down while the credits gently make room for wrapped lines.
+    val lyricSlotExtraHeight = if (!lyricsOpen) {
+        (lyricSlotHeight - baseLyricStripHeight).coerceAtLeast(0.dp)
+    } else {
+        0.dp
     }
     val queueSlide = remember { mutableFloatStateOf(0f) }
     // Expensive, song-scoped preparation is deliberately staggered. The small
@@ -3398,7 +3426,7 @@ fun NowPlayingScreen(
                         // or coming back from the lyrics panel, where the strip is
                         // rebuilt from scratch) was pocketed for good. The gaps
                         // ratcheted open a little at a time and the sleeve paid for it.
-                        val roomy = maxHeight + controlSpread
+                        val roomy = maxHeight + controlSpread + lyricSlotExtraHeight
                         // The sleeve is square, so it is bounded by whichever of the
                         // two axes runs out first: the player's width on a phone, or —
                         // on a tablet, where there is width to spare — the height left
@@ -4661,10 +4689,15 @@ fun NowPlayingScreen(
                             onClick = openLyrics,
                             showNextLine = lyricStripShowNextLine,
                             fontScale = lyricStripFontScale,
-                            modifier = Modifier.wrapContentHeight(
-                                align = Alignment.Bottom,
-                                unbounded = true,
-                            ),
+                            modifier = Modifier
+                                .wrapContentHeight(
+                                    align = Alignment.Bottom,
+                                    unbounded = true,
+                                )
+                                .onSizeChanged { size ->
+                                    val h = with(density) { size.height.toDp() }
+                                    if (h != measuredStripHeight) measuredStripHeight = h
+                                },
                         )
                     }
                     if (!lyricsOpen && !syncedLyricsEnabled) {
