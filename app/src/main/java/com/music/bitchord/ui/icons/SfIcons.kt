@@ -184,6 +184,7 @@ object SfIcons {
     val Miscellaneous: ImageVector by lazy { bold(SfSymbols.Monochrome.SFEllipsisCircle) }
     val MotionPhotosOff: ImageVector by lazy { bold(SfSymbols.Monochrome.SFLivephotoSlash) }
     val MusicNote: ImageVector by lazy { bold(SfSymbols.Monochrome.SFMusicNote) }
+    val MusicMicrophone: ImageVector by lazy { bold(SfSymbols.Monochrome.SFMusicMicrophone) }
     val MusicOff: ImageVector by lazy { bold(SfSymbols.Monochrome.SFMusicNoteSlash) }
     val Notes: ImageVector by lazy { bold(SfSymbols.Monochrome.SFTextAlignleft) }
     val LyricsControlsPinned: ImageVector by lazy {
