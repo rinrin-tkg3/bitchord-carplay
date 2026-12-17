@@ -1247,10 +1247,11 @@ fun NowPlayingScreen(
     ) {
         mutableStateOf(0.dp)
     }
-    val targetLyricSlotHeight = if (lyricsOpen || !syncedLyricsEnabled || hideLyricsPreview) {
-        minStatusSlotDp
-    } else {
-        maxOf(baseLyricStripHeight, measuredStripHeight)
+    val lyricsPreviewHidden = hideLyricsPreview || !syncedLyricsEnabled
+    val targetLyricSlotHeight = when {
+        lyricsPreviewHidden && !lyricsOpen -> 0.dp
+        lyricsOpen -> minStatusSlotDp
+        else -> maxOf(baseLyricStripHeight, measuredStripHeight)
     }
     val lyricSlotHeight by animateDpAsState(
         targetValue = targetLyricSlotHeight,
@@ -1260,7 +1261,7 @@ fun NowPlayingScreen(
     // Temporary extra height when a lyric wraps to 2 lines or reveals a chorus.
     // Added back into [roomy] below so transport spacing ([controlSpread]) never
     // bobs up and down while the credits gently make room for wrapped lines.
-    val lyricSlotExtraHeight = if (!lyricsOpen) {
+    val lyricSlotExtraHeight = if (!lyricsOpen && !lyricsPreviewHidden) {
         (lyricSlotHeight - baseLyricStripHeight).coerceAtLeast(0.dp)
     } else {
         0.dp
@@ -4701,6 +4702,10 @@ fun NowPlayingScreen(
                             (!queueOpen || (queueControlsOpen && !queueSelection.active)) &&
                             (!spotifyCanvasPresentation || spotifyCanvasControlsOpen || mixing),
                         reveal = playerDeckReveal,
+                        // Drawn above the sleeve/credits BoxWithConstraints sibling so
+                        // an expanding 2-line lyric strip is never occluded or clipped
+                        // while sliding upward.
+                        modifier = Modifier.zIndex(2f),
                         // Back to the main player from lyrics or the queue with the
                         // deck stood down: the sleeve is about to come back out, so
                         // the deck has to hold its full height from the first frame.
@@ -4744,22 +4749,17 @@ fun NowPlayingScreen(
                     // loading, "not available", status and blank lines titleMedium's
                     // 24sp, taller again in Devanagari or Thai — so every track change
                     // (sung line → loading line) grew the deck and shrank the sleeve.
-                    val lyricsPreviewHidden = hideLyricsPreview || !syncedLyricsEnabled
-                    // Animated, so opening the lyrics panel eases the controls down
-                    // to make room for the source label rather than snapping them.
-                    val lyricSlot by animateDpAsState(
-                        targetValue = if (lyricsPreviewHidden && !lyricsOpen) 0.dp else lyricSlotHeight,
-                        label = "lyricSlot",
-                    )
+                    // One single animated slot height (no chained second animation
+                    // and no clipToBounds during 1-line <-> 2-line expansion, which
+                    // previously sliced off the top of sliding 2-line lyrics).
+                    // Elevated via zIndex(2f) so the strip always renders above both
+                    // the artwork/credits region and the scrubber below.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            // When there is no preview to show, collapse the slot
-                            // rather than leave an empty gap where the line would be.
-                            .height(lyricSlot)
-                            // Clipped only mid-animation: at rest the lines sit low
-                            // and are meant to overhang the slot without clipping bloom.
-                            .then(if (lyricSlot < lyricSlotHeight) Modifier.clipToBounds() else Modifier),
+                            .height(lyricSlotHeight)
+                            .zIndex(2f)
+                            .then(if (lyricsPreviewHidden && !lyricsOpen) Modifier.clipToBounds() else Modifier),
                         contentAlignment = Alignment.BottomStart,
                     ) {
                     if (!lyricsOpen && !lyricsPreviewHidden) {

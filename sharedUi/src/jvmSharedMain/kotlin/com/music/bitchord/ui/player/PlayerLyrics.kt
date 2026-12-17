@@ -3161,8 +3161,11 @@ private fun CurrentLyricLine(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onClick)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick,
+                )
                 .padding(vertical = metrics.verticalPaddingDp.dp),
         ) {
             Column(modifier = Modifier.weight(1f, fill = false)) {
@@ -3176,6 +3179,7 @@ private fun CurrentLyricLine(
                     Spacer(Modifier.width(6.dp))
                     AnimatedContent(
                         targetState = displayLabel,
+                        contentAlignment = Alignment.BottomStart,
                         transitionSpec = {
                             if (reduceAnimation) {
                                 (fadeIn(snap()) togetherWith fadeOut(snap())).using(
@@ -3210,13 +3214,17 @@ private fun CurrentLyricLine(
                         targetState = nextUnsyncedText,
                         transitionSpec = {
                             if (reduceAnimation) {
-                                fadeIn(snap()) togetherWith fadeOut(snap())
+                                (fadeIn(snap()) togetherWith fadeOut(snap())).using(
+                                    SizeTransform(clip = false),
+                                )
                             } else {
                                 (fadeIn(tween(280, easing = FastOutSlowInEasing)) +
                                     slideInVertically(tween(300, easing = FastOutSlowInEasing)) { (it * 0.4f).toInt() })
                                     .togetherWith(
                                         fadeOut(tween(200, easing = FastOutSlowInEasing)) +
                                             slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { -(it * 0.4f).toInt() },
+                                    ).using(
+                                        SizeTransform(clip = false),
                                     )
                             }
                         },
@@ -3292,8 +3300,11 @@ private fun CurrentLyricLine(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (stripRtl) Arrangement.End else Arrangement.Start,
         modifier = modifier
-            .then(if (glow > 0.01f) Modifier else Modifier.clip(RoundedCornerShape(8.dp)))
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
             .padding(vertical = metrics.verticalPaddingDp.dp),
     ) {
         Column(
@@ -3302,6 +3313,7 @@ private fun CurrentLyricLine(
         ) {
             AnimatedContent(
                 targetState = primaryState,
+                contentAlignment = if (stripRtl) Alignment.BottomEnd else Alignment.BottomStart,
                 transitionSpec = {
                     val duration = if (reduceAnimation) 0 else 340
                     if (reduceAnimation) {
@@ -3497,13 +3509,17 @@ private fun CurrentLyricLine(
                     transitionSpec = {
                         val duration = if (reduceAnimation) 0 else 320
                         if (reduceAnimation) {
-                            fadeIn(snap()) togetherWith fadeOut(snap())
+                            (fadeIn(snap()) togetherWith fadeOut(snap())).using(
+                                SizeTransform(clip = false),
+                            )
                         } else {
                             (fadeIn(tween(duration, easing = FastOutSlowInEasing)) +
                                 slideInVertically(tween(duration, easing = FastOutSlowInEasing)) { (it * 0.4f).toInt() })
                                 .togetherWith(
                                     fadeOut(tween((duration * 0.7f).toInt(), easing = FastOutSlowInEasing)) +
                                         slideOutVertically(tween(duration, easing = FastOutSlowInEasing)) { -(it * 0.4f).toInt() },
+                                ).using(
+                                    SizeTransform(clip = false),
                                 )
                         }
                     },

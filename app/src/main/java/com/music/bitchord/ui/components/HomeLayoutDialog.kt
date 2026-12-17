@@ -85,7 +85,9 @@ fun HomeLayoutDialog(
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val saved by AppSettings.homeLayout.collectAsStateWithLifecycle()
-    val editable = remember(saved, sections) { saved.editableSections(sections) }
+    val editable = remember(saved, sections) {
+        saved.editableSections(sections).filterNot { it.key == HomeLayout.FIND_YOUR_MOOD }
+    }
     val shape = RoundedCornerShape(ALERT_CORNER)
 
     Box(

@@ -923,8 +923,6 @@ private fun BitChordApp(
     val hideRecents by AppSettings.hideRecents.collectAsStateWithLifecycle()
     val hideHomeVideos by AppSettings.hideHomeVideos.collectAsStateWithLifecycle()
     val hideTopPicks by AppSettings.hideTopPicks.collectAsStateWithLifecycle()
-    val hideHomeChips by AppSettings.hideHomeChips.collectAsStateWithLifecycle()
-    val hideHomeMoods by AppSettings.hideHomeMoods.collectAsStateWithLifecycle()
     val homeLayout by AppSettings.homeLayout.collectAsStateWithLifecycle()
     // Only what Home draws: Top Picks reads the unfiltered feed from the view model.
     val visibleHomeState = remember(homeState, hideHomeVideos, hideRecents) {
@@ -939,20 +937,6 @@ private fun BitChordApp(
         }
     }
     val homeLoadingMore by viewModel.homeLoadingMore.collectAsStateWithLifecycle()
-    val homeChips by viewModel.homeChips.collectAsStateWithLifecycle()
-    val selectedHomeChip by viewModel.selectedHomeChip.collectAsStateWithLifecycle()
-    // Hiding the chips mid-chip would strand Home on that category with no
-    // chip left to tap back out: back to the whole feed instead.
-    LaunchedEffect(hideHomeChips) {
-        if (hideHomeChips && viewModel.selectedHomeChip.value != null) viewModel.selectHomeChip(null)
-    }
-    val homeChipFeed by viewModel.homeChipFeed.collectAsStateWithLifecycle()
-    val homeChipLoadingMore by viewModel.homeChipLoadingMore.collectAsStateWithLifecycle()
-    // A chip's feed goes through the same video filter as the whole one.
-    val visibleHomeChipFeed = remember(homeChipFeed, hideHomeVideos) {
-        val loaded = homeChipFeed as? UiState.Success
-        if (loaded != null && hideHomeVideos) UiState.Success(loaded.data.withoutVideos()) else homeChipFeed
-    }
     val homeRecentlyPlayedLoading by viewModel.homeRecentlyPlayedLoading.collectAsStateWithLifecycle()
     val topPicks by viewModel.topPicks.collectAsStateWithLifecycle()
     val topPicksLoading by viewModel.topPicksLoading.collectAsStateWithLifecycle()
@@ -3142,6 +3126,10 @@ private fun BitChordApp(
         // Everything a page's menu floats over, and so what [pageBackdrop]
         // takes its still of; the menus themselves are drawn outside it. On the
         // window's background, which the pages don't paint: see `paintBackdrop`.
+        // In a scope of its own, which is also a method of its own: inline as Row
+        // and Box are, this page area inlined into BitChordApp put its bytecode
+        // past the JVM's 64KB method limit ("Method too large") under Kotlin 2.4.
+        Isolated {
         Row(
             Modifier
                 .fillMaxSize()
@@ -3708,7 +3696,7 @@ private fun BitChordApp(
                             )
                         } else when ((destination as? AppDestination.Tab)?.index ?: selectedTab) {
                             TAB_HOME -> HomeScreen(
-                                state = if (selectedHomeChip != null) visibleHomeChipFeed else visibleHomeState,
+                                state = visibleHomeState,
                                 listState = homeListState,
                                 currentSong = player.song,
                                 isPlaying = player.isPlaying,
@@ -3735,22 +3723,16 @@ private fun BitChordApp(
                                     }
                                 },
                                 onItemLongPress = onShelfLongPress,
-                                onRetry = {
-                                    selectedHomeChip?.let(viewModel::selectHomeChip) ?: viewModel.loadHome()
-                                },
+                                onRetry = { viewModel.loadHome() },
                                 refreshing = MainViewModel.Feed.HOME in refreshing,
                                 onRefresh = { viewModel.refresh(MainViewModel.Feed.HOME) },
                                 pullState = homePull,
                                 contentPadding = listPadding,
-                                onLoadMore = if (selectedHomeChip != null) viewModel::loadMoreHomeChip else viewModel::loadMoreHome,
-                                loadingMore = if (selectedHomeChip != null) homeChipLoadingMore else homeLoadingMore,
-                                chips = homeChips,
-                                selectedChip = selectedHomeChip,
-                                onChipSelect = if (hideHomeChips) null else { chip ->
-                                    viewModel.selectHomeChip(chip)
-                                    // The chip row is at the head of the feed; a new feed starts there.
-                                    scope.launch { homeListState.scrollToItem(0) }
-                                },
+                                onLoadMore = viewModel::loadMoreHome,
+                                loadingMore = homeLoadingMore,
+                                chips = emptyList(),
+                                selectedChip = null,
+                                onChipSelect = null,
                                 recentlyPlayedLoading = homeRecentlyPlayedLoading && !hideRecents,
                                 topPicks = topPicks,
                                 topPicksLoading = topPicksLoading,
@@ -3758,7 +3740,7 @@ private fun BitChordApp(
                                 listenerAvatarUrl = account?.thumbnailUrl,
                                 // Neither shelf is drawn without its callback.
                                 onTopPickClick = openTopPick.takeUnless { hideTopPicks },
-                                onMoodClick = playMood.takeUnless { hideHomeMoods },
+                                onMoodClick = null,
                                 onMoodsShowAll = { navigator.push(AppRoute.Moods) },
                                 // Nothing on Home is seen while the greeting covers it.
                                 artworkMotion = artworkMotion,
@@ -4647,6 +4629,7 @@ private fun BitChordApp(
                 }
             }
 
+        }
         }
 
         val playerRaised = showNowPlaying && playerSong != null
@@ -6046,7 +6029,7 @@ private fun BitChordApp(
             HomeLayoutEditorHost(
                 state = visibleHomeState,
                 includeTopPicks = !hideTopPicks,
-                includeMoods = !hideHomeMoods,
+                includeMoods = false,
                 hazeState = hazeState,
                 onDismiss = { showHomeLayoutEditor = false },
             )

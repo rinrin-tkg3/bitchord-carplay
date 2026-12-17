@@ -675,10 +675,10 @@ object AppSettings {
     val homeSpeedDial = MutableStateFlow(false)
 
     /** Home's row of category chips (Podcasts, Romance, Relax…) at the top of the feed. */
-    val hideHomeChips = MutableStateFlow(false)
+    val hideHomeChips = MutableStateFlow(true)
 
     /** Home's Find Your Mood shelf. Explore's moods are a page the listener opened, so they stay. */
-    val hideHomeMoods = MutableStateFlow(false)
+    val hideHomeMoods = MutableStateFlow(true)
 
     /**
      * The listener's own order and visibility for Home's rows. An empty layout
@@ -1456,8 +1456,8 @@ object AppSettings {
         hideTopPicks.value = prefs.getBoolean(KEY_HIDE_TOP_PICKS, false)
         homeSpeedDial.value = prefs.getBoolean(KEY_HOME_SPEED_DIAL, false)
         karaokeFeature.value = prefs.getBoolean(KEY_KARAOKE_FEATURE, false)
-        hideHomeChips.value = prefs.getBoolean(KEY_HIDE_HOME_CHIPS, false)
-        hideHomeMoods.value = prefs.getBoolean(KEY_HIDE_HOME_MOODS, false)
+        hideHomeChips.value = prefs.getBoolean(KEY_HIDE_HOME_CHIPS, true)
+        hideHomeMoods.value = prefs.getBoolean(KEY_HIDE_HOME_MOODS, true)
         homeLayout.value = prefs.getString(KEY_HOME_LAYOUT, null)
             ?.let { stored ->
                 runCatching { homeLayoutJson.decodeFromString(HomeLayout.serializer(), stored) }.getOrNull()
