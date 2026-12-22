@@ -2730,7 +2730,21 @@ fun NowPlayingScreen(
                                         isLoading = isLoading,
                                         modifier = Modifier
                                             .align(Alignment.Center)
-                                            .padding(horizontal = 8.dp),
+                                            .padding(horizontal = 42.dp),
+                                        trailing = if (syncedLyricsEnabled && !lyricsOpen) {
+                                            {
+                                                CompactLyricsTimingPill(
+                                                    lyricsOffsetMs = lyricsOffsetMs,
+                                                    autoLyricsOffsetMs = autoLyricsOffsetMs,
+                                                    onClick = {
+                                                        haptics.play(Haptic.Tap)
+                                                        localLyricsOffsetOpen = true
+                                                    },
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
                                     )
                                 }
                             },
@@ -4832,7 +4846,21 @@ fun NowPlayingScreen(
                             isLoading = isLoading,
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .padding(horizontal = 8.dp),
+                                .padding(horizontal = 42.dp),
+                            trailing = if (syncedLyricsEnabled && !lyricsOpen) {
+                                {
+                                    CompactLyricsTimingPill(
+                                        lyricsOffsetMs = lyricsOffsetMs,
+                                        autoLyricsOffsetMs = autoLyricsOffsetMs,
+                                        onClick = {
+                                            haptics.play(Haptic.Tap)
+                                            localLyricsOffsetOpen = true
+                                        },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                         )
                     }
 
@@ -5002,7 +5030,7 @@ private fun LyricsTimingShortcutPill(
             Icon(
                 imageVector = Icons.Rounded.GraphicEq,
                 contentDescription = "歌詞タイミング調整",
-                tint = if (micUi.measuring || micUi.autoOffsetMs != 0) {
+                tint = if (micUi.measuring || micUi.autoOffsetMs != 0 || (micUi.enabled && micUi.outputConnected)) {
                     Color(0xFF7CE8A0)
                 } else {
                     Color.White.copy(alpha = 0.9f)
@@ -5017,5 +5045,67 @@ private fun LyricsTimingShortcutPill(
                 maxLines = 1,
             )
         }
+    }
+}
+
+/**
+ * Compact version of [LyricsTimingShortcutPill] shown directly on the Now Playing screen
+ * (between the scrubber timestamps alongside the download/quality badge) when the lyrics tab
+ * is closed, so users can check live mic-sync status or open timing controls in one tap
+ * without adding vertical height to the deck.
+ */
+@Composable
+private fun CompactLyricsTimingPill(
+    lyricsOffsetMs: Int,
+    autoLyricsOffsetMs: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val host = PlayerPlatform.host
+    val micUi by host.micCalibrationState.collectAsStateWithLifecycle()
+    val totalOffset = lyricsOffsetMs + autoLyricsOffsetMs
+    val active = micUi.measuring || totalOffset != 0 || micUi.enabled
+    val pillLabel = when {
+        micUi.measuring -> "測定中…"
+        totalOffset != 0 -> if (totalOffset > 0) "+${totalOffset}ms" else "${totalOffset}ms"
+        micUi.enabled -> "自動補正ON"
+        else -> "歌詞同期"
+    }
+    Row(
+        modifier = modifier
+            .wrapContentHeight(unbounded = true)
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                if (active) {
+                    Color.White.copy(alpha = 0.22f)
+                } else {
+                    Color.White.copy(alpha = 0.14f)
+                },
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.GraphicEq,
+            contentDescription = "歌詞タイミング調整",
+            tint = if (micUi.measuring || micUi.autoOffsetMs != 0 || (micUi.enabled && micUi.outputConnected)) {
+                Color(0xFF7CE8A0)
+            } else {
+                Color.White.copy(alpha = 0.9f)
+            },
+            modifier = Modifier.size(12.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = pillLabel,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.5.sp,
+            ),
+            color = Color.White.copy(alpha = 0.94f),
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }

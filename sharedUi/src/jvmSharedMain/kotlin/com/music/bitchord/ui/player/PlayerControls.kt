@@ -375,6 +375,7 @@ internal fun PlaybackQualityLabel(
     song: Song,
     isLoading: Boolean,
     modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val wifiQuality by PlayerSettings.audioQualityWifi.collectAsStateWithLifecycle()
     val cellularQuality by PlayerSettings.audioQualityCellular.collectAsStateWithLifecycle()
@@ -388,10 +389,17 @@ internal fun PlaybackQualityLabel(
     val racingLossless by NerdStats.racingLossless.collectAsStateWithLifecycle()
     val isAutoDownloaded = song.videoId in AppUi.host.autoDownloadedIds() || AppUi.host.isAutoDownloaded(song.videoId)
     val isManuallyDownloaded = !isAutoDownloaded && song.videoId in AppUi.host.downloadedIds()
+    val stillRacing = song.videoId in racingLossless
+    val losslessRequested = effectiveQuality == AudioQuality.LOSSLESS
+    val showQualityBadge = (stillRacing && nerdStats?.isLossless != true) ||
+        (isLoading && losslessRequested && nerdStats == null) ||
+        nerdStats?.isLossless == true ||
+        nerdStats?.isDolbyAtmos == true ||
+        nerdStats?.isHiQuality == true
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         modifier = modifier,
     ) {
         if (isAutoDownloaded || isManuallyDownloaded) {
@@ -408,14 +416,16 @@ internal fun PlaybackQualityLabel(
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
-            Spacer(Modifier.width(6.dp))
         }
-        LosslessOrStats(
-            isLoading = isLoading,
-            stillRacing = song.videoId in racingLossless,
-            losslessRequested = effectiveQuality == AudioQuality.LOSSLESS,
-            nerdStats = nerdStats,
-        )
+        if (showQualityBadge) {
+            LosslessOrStats(
+                isLoading = isLoading,
+                stillRacing = stillRacing,
+                losslessRequested = losslessRequested,
+                nerdStats = nerdStats,
+            )
+        }
+        trailing?.invoke()
     }
 }
 
