@@ -48,6 +48,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -136,8 +137,7 @@ object UnsyncedLyricsAudioAligner {
     @Volatile
     private var playing = false
 
-    @Volatile
-    private var lyricsPanelVisible = false
+    private val visibleLyricsSurfaces = AtomicInteger(0)
 
     @Volatile
     private var hasWidgetsCached = false
@@ -254,15 +254,28 @@ object UnsyncedLyricsAudioAligner {
     }
 
     fun setLyricsPanelVisible(visible: Boolean) {
-        if (lyricsPanelVisible == visible) return
-        lyricsPanelVisible = visible
+        val prev = visibleLyricsSurfaces.get()
+        val next = if (visible) {
+            visibleLyricsSurfaces.incrementAndGet()
+        } else {
+            visibleLyricsSurfaces.updateAndGet { (it - 1).coerceAtLeast(0) }
+        }
+        val wasVisible = prev > 0
+        val nowVisible = next > 0
+        if (wasVisible == nowVisible) return
         val bufferWarm = synchronized(ringLock) { ringFilled >= MIN_CLIP_SAMPLES }
         val delayMs = when {
-            visible && bufferWarm -> WARM_PANEL_LISTEN_DELAY_MS
-            visible -> 1_600L
+            nowVisible && bufferWarm -> WARM_PANEL_LISTEN_DELAY_MS
+            nowVisible -> 1_600L
             else -> INITIAL_LISTEN_DELAY_MS
         }
         refreshRunningState(initialDelayMs = delayMs)
+    }
+
+    internal fun visibleSurfaceCountForTest(): Int = visibleLyricsSurfaces.get()
+
+    internal fun resetVisibleSurfacesForTest() {
+        visibleLyricsSurfaces.set(0)
     }
 
     private fun clearRingBuffer() {
@@ -297,7 +310,7 @@ object UnsyncedLyricsAudioAligner {
 
     private fun shouldRunAlignment(): Boolean {
         if (!shouldTapAudio()) return false
-        return lyricsPanelVisible || (AppSettings.widgetLyrics.value && hasPlacedWidgets())
+        return visibleLyricsSurfaces.get() > 0 || (AppSettings.widgetLyrics.value && hasPlacedWidgets())
     }
 
     private fun hasPlacedWidgets(): Boolean {

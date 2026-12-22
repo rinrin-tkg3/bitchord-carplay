@@ -165,6 +165,7 @@ import com.music.bitchord.ui.theme.stableStatusBarInsets
 import com.music.bitchord.ui.theme.rememberArtworkTopBandLuminance
 import com.music.bitchord.ui.theme.topBandScrimAlpha
 import com.music.bitchord.ui.LyricsProviderState
+import com.music.bitchord.ui.rememberIsForeground
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
 import com.music.bitchord.ui.icons.BitChordIcons
@@ -1054,6 +1055,15 @@ fun NowPlayingScreen(
     // A lambda, not a value: read by the lyric strip and panel in scopes of
     // their own, so a tick recomposes them and not the player around them.
     val lyricsPlayhead = rememberLyricPlayhead(position)
+    // Wake microphone acoustic lyrics sync whenever the Now Playing screen is visible in
+    // the foreground — even without opening the lyrics tab — so Bluetooth / Android Auto
+    // calibration locks immediately without waiting on background silence backoff.
+    val playerForeground = rememberIsForeground()
+    LaunchedEffect(playerForeground, isPlaying, song.videoId) {
+        if (playerForeground && isPlaying) {
+            PlayerPlatform.host.onPlayerScreenVisible()
+        }
+    }
     val seekToLyric: (Long) -> Unit = { lineTimeMs ->
         onSeek(adjustedLyricsSeekTarget(lineTimeMs, lyricsOffsetMs + autoLyricsOffsetMs))
     }

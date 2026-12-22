@@ -215,6 +215,13 @@ interface PlayerHost {
     /** Trigger an immediate one-shot acoustic lag calibration measurement via microphone. */
     fun triggerMicLyricsCalibration() = Unit
 
+    /**
+     * Informs the host that the Now Playing screen is currently visible in the foreground
+     * (even when the full lyrics tab is closed), allowing microphone lyrics sync to wake up
+     * immediately without opening the lyrics tab.
+     */
+    fun onPlayerScreenVisible() = Unit
+
     /** Clear the active automatic Bluetooth lag compensation back to 0 ms. */
     fun clearAutoLyricsOffset() = Unit
 
@@ -248,11 +255,12 @@ data class KnownBluetoothDeviceUi(
     val connectedNow: Boolean = false,
 )
 
-/** Live UI snapshot for Bluetooth microphone lyrics delay compensation. */
+/** Live UI snapshot for Bluetooth / Android Auto microphone lyrics delay compensation. */
 data class MicCalibrationUi(
     val enabled: Boolean = false,
     val measuring: Boolean = false,
     val bluetoothConnected: Boolean = false,
+    val carConnected: Boolean = false,
     val deviceName: String? = null,
     val autoOffsetMs: Int = 0,
     val lastConfidence: Float = 0f,
@@ -260,7 +268,10 @@ data class MicCalibrationUi(
     val hasPermission: Boolean = false,
     val manualOverride: Boolean = false,
     val knownDevices: List<KnownBluetoothDeviceUi> = emptyList(),
-)
+) {
+    /** True when either Android Auto or a Bluetooth audio output is active. */
+    val outputConnected: Boolean get() = carConnected || bluetoothConnected
+}
 
 private val DefaultMicCalibration = MutableStateFlow(MicCalibrationUi())
 private val ZeroIntState = MutableStateFlow(0)

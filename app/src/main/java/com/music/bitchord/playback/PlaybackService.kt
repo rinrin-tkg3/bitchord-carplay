@@ -735,6 +735,7 @@ class PlaybackService : MediaLibraryService() {
             // picker for "go back to following the system", so a stuck choice
             // would be a picker that had quietly broken the obvious behaviour.
             AudioRouting.forget()
+            bluetoothTracker.refreshCurrentDevice()
             resumeAfterBluetoothAudioConnects(addedDevices)
             requestOutputReconfiguration()
         }
@@ -749,6 +750,7 @@ class PlaybackService : MediaLibraryService() {
                 AudioRouting.forget()
             }
             removedDevices.forEach { connectedBluetoothSinks.remove(it.id) }
+            bluetoothTracker.refreshCurrentDevice()
             requestOutputReconfiguration()
         }
     }
@@ -2404,7 +2406,11 @@ class PlaybackService : MediaLibraryService() {
         androidx.core.content.ContextCompat.registerReceiver(
             this,
             carConnectionReceiver,
-            android.content.IntentFilter(CAR_CONNECTION_UPDATED),
+            android.content.IntentFilter().apply {
+                addAction(CAR_CONNECTION_UPDATED)
+                addAction(android.app.UiModeManager.ACTION_ENTER_CAR_MODE)
+                addAction(android.app.UiModeManager.ACTION_EXIT_CAR_MODE)
+            },
             androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
         )
         refreshCarConnection()
@@ -2873,14 +2879,34 @@ class PlaybackService : MediaLibraryService() {
         override fun onReceive(context: Context, intent: Intent) = refreshCarConnection()
     }
 
+    private fun isCarController(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        controller.packageName == ANDROID_AUTO_PACKAGE ||
+            session.isAutoCompanionController(controller) ||
+            session.isAutomotiveController(controller)
+
+    private fun hasConnectedCarController(): Boolean {
+        val session = mediaSession ?: return false
+        return runCatching {
+            session.connectedControllers.any { isCarController(session, it) }
+        }.getOrDefault(false)
+    }
+
     private fun refreshCarConnection() {
         scope.launch(Dispatchers.IO) {
+            val carModeActive = runCatching {
+                getSystemService(android.app.UiModeManager::class.java)?.currentModeType ==
+                    android.content.res.Configuration.UI_MODE_TYPE_CAR
+            }.getOrDefault(false)
+            val providerConnected = runCatching {
+                contentResolver.query(CAR_CONNECTION_URI, arrayOf(CAR_CONNECTION_STATE), null, null, null)
+                    ?.use { it.moveToFirst() && it.getInt(0) != CAR_CONNECTION_NONE }
+            }.getOrNull() == true
             val connected = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_AUTOMOTIVE) ||
-                runCatching {
-                    contentResolver.query(CAR_CONNECTION_URI, arrayOf(CAR_CONNECTION_STATE), null, null, null)
-                        ?.use { it.moveToFirst() && it.getInt(0) != CAR_CONNECTION_NONE }
-                }.getOrNull() == true
+                providerConnected ||
+                carModeActive ||
+                hasConnectedCarController()
             withContext(Dispatchers.Main) {
+                MicLyricsLatencyCalibrator.onCarConnectionChanged(connected)
                 if (connected == inCar) return@withContext
                 inCar = connected
                 // The car's buttons, and the plain artist line in place of lyrics; see updateLyricSubtitle.
@@ -9669,6 +9695,7 @@ class PlaybackService : MediaLibraryService() {
         castPlayback.release()
         closeAudioEffectSession()
         MicLyricsLatencyCalibrator.onLocalPlaybackStateChanged(false)
+        MicLyricsLatencyCalibrator.onCarConnectionChanged(false)
         UnsyncedLyricsAudioAligner.onPlaybackStateChanged(false)
         marqueeTickerJob?.cancel()
         marqueeTickerJob = null
@@ -10969,6 +10996,26 @@ class PlaybackService : MediaLibraryService() {
                 .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
                 .setAvailableSessionCommands(sessionCommands)
                 .build()
+        }
+
+        override fun onPostConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ) {
+            super.onPostConnect(session, controller)
+            if (isCarController(session, controller)) {
+                refreshCarConnection()
+            }
+        }
+
+        override fun onDisconnected(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ) {
+            super.onDisconnected(session, controller)
+            if (isCarController(session, controller)) {
+                refreshCarConnection()
+            }
         }
 
         override fun onCustomCommand(
@@ -12548,6 +12595,7 @@ class PlaybackService : MediaLibraryService() {
         const val CAR_CONNECTION_STATE = "CarConnectionState"
         const val CAR_CONNECTION_NONE = 0
         const val CAR_CONNECTION_UPDATED = "androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"
+        const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
         /** Android Auto's root hint: the pixel size it draws browse artwork at. */
         const val MEDIA_ART_SIZE_HINT = "android.media.extras.MEDIA_ART_SIZE_HINT_PIXELS"
         /** Android Auto's own version of that hint, which is what it actually sends. */

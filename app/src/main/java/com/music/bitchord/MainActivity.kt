@@ -566,6 +566,11 @@ class MainActivity : AppCompatActivity() {
      * running a second tap on the widget does not rebuild anything — it arrives
      * here, and [onCreate] never runs again.
      */
+    override fun onResume() {
+        super.onResume()
+        com.music.bitchord.playback.audio.MicLyricsLatencyCalibrator.onPlayerScreenVisible()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         // Replaces what getIntent() returns, so the extra this consumes is the

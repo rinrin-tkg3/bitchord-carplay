@@ -181,9 +181,10 @@ class BluetoothAudioTracker(private val context: Context) {
             Log.w(TAG, "Failed to bind A2DP profile proxy", e)
         }
 
-        if (a2dpProfile != null) {
-            refreshCurrentDevice()
-        }
+        // Seed immediately from AudioManager (or A2DP proxy if already bound) so
+        // already-connected Bluetooth / BLE devices are detected right away even
+        // before the A2DP proxy callback fires or without BLUETOOTH_CONNECT.
+        refreshCurrentDevice()
     }
 
     /**
@@ -208,34 +209,52 @@ class BluetoothAudioTracker(private val context: Context) {
         _telemetry.value = BluetoothTelemetry()
     }
 
+    private fun isBluetoothAudioSink(device: android.media.AudioDeviceInfo): Boolean {
+        if (!device.isSink) return false
+        return when (device.type) {
+            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> true
+            else -> (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+                device.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    device.type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                    device.type == android.media.AudioDeviceInfo.TYPE_BLE_BROADCAST
+                )) || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                device.type == android.media.AudioDeviceInfo.TYPE_HEARING_AID)
+        }
+    }
+
+    private fun refreshFromAudioManager() {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val outputs = runCatching {
+            audioManager?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+        }.getOrNull()
+        val btDevice = outputs?.firstOrNull { it.isSink && it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+            ?: outputs?.firstOrNull { isBluetoothAudioSink(it) }
+        if (btDevice != null) {
+            val name = btDevice.productName?.toString()?.trim().takeIf { !it.isNullOrBlank() } ?: "Bluetooth Device"
+            val current = _telemetry.value
+            if (!current.isConnected || current.deviceName != name) {
+                _telemetry.value = BluetoothTelemetry(
+                    isConnected = true,
+                    deviceName = name,
+                    codecName = "System Managed",
+                    bitrateLabel = "Not exposed by Android",
+                    isAuthoritative = false,
+                    lastUpdatedMs = SystemClock.elapsedRealtime(),
+                )
+            }
+        } else {
+            _telemetry.value = BluetoothTelemetry()
+        }
+    }
+
     /**
-     * Asynchronously queries the active A2DP device's codec status.
+     * Asynchronously queries the active A2DP/BLE device's codec status.
      * Uses BLUETOOTH_CONNECT permission when granted; falls back safely to AudioManager if not.
      */
     fun refreshCurrentDevice() {
-        val a2dp = a2dpProfile ?: return
-
-        if (!hasBluetoothConnectPermission()) {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-            val btDevice = audioManager?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
-                it.isSink && it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-            }
-            if (btDevice != null) {
-                val name = btDevice.productName?.toString()?.trim().takeIf { !it.isNullOrBlank() } ?: "Bluetooth Device"
-                val current = _telemetry.value
-                if (!current.isConnected) {
-                    _telemetry.value = BluetoothTelemetry(
-                        isConnected = true,
-                        deviceName = name,
-                        codecName = "System Managed",
-                        bitrateLabel = "Not exposed by Android",
-                        isAuthoritative = false,
-                        lastUpdatedMs = SystemClock.elapsedRealtime(),
-                    )
-                }
-            } else {
-                _telemetry.value = BluetoothTelemetry()
-            }
+        val a2dp = a2dpProfile
+        if (a2dp == null || !hasBluetoothConnectPermission()) {
+            refreshFromAudioManager()
             return
         }
 
@@ -244,7 +263,9 @@ class BluetoothAudioTracker(private val context: Context) {
             val connectedDevices = a2dp.connectedDevices
             val activeDevice = connectedDevices.firstOrNull()
             if (activeDevice == null) {
-                _telemetry.value = BluetoothTelemetry()
+                // BLE Audio / Hearing Aid outputs do not appear on the A2DP proxy;
+                // fall back to AudioManager before concluding Bluetooth is disconnected.
+                refreshFromAudioManager()
                 return
             }
 

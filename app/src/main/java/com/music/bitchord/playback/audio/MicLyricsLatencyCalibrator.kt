@@ -2,15 +2,18 @@ package com.music.bitchord.playback.audio
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.UiModeManager
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
@@ -56,14 +59,21 @@ object MicLyricsLatencyCalibrator {
     private const val TAG = "MicLyricsCalibrator"
     private const val PREFS_NAME = "bitchord_mic_calibrator"
     private const val KEY_KNOWN_BT_DEVICES = "known_bt_devices_v1"
+    const val ANDROID_AUTO_DEVICE_KEY = "Android Auto"
+
+    private const val CAR_CONNECTION_URI_STRING = "content://androidx.car.app.connection"
+    private const val CAR_CONNECTION_STATE = "CarConnectionState"
+    private const val CAR_CONNECTION_NONE = 0
 
     private const val CAPTURE_DURATION_MS = 3_500L
     private const val MIN_REF_PREFILL_MS = 5_600L
     private const val TRACK_CHANGE_DELAY_MS = 6_500L
+    private const val FOREGROUND_WAKE_DELAY_MS = 1_500L
     private const val FAST_RETRY_DELAY_MS = 5_000L
     private const val JUMP_CONFIRM_DELAY_MS = 3_000L
     private const val PERIODIC_INTERVAL_MS = 20_000L
     private const val MAX_FAST_RETRIES = 3
+    private const val SILENCED_MIC_RMS_THRESHOLD = 0.0001
 
     private const val MIN_LAG_MS = -150
     private const val MAX_LAG_MS = AppSettings.MAX_AUTO_LYRICS_OFFSET_MS // 5,000 ms
@@ -99,6 +109,12 @@ object MicLyricsLatencyCalibrator {
     @Volatile
     private var bluetoothState = BluetoothTelemetry()
 
+    @Volatile
+    private var carConnected = false
+
+    @Volatile
+    private var carSessionDisabledByUser = false
+
     private val recentSamples = ArrayDeque<Int>(MAX_RECENT_SAMPLES)
     private var pendingJumpMs: Int? = null
     private var trackLocked = false
@@ -115,18 +131,23 @@ object MicLyricsLatencyCalibrator {
         scope.launch {
             AppSettings.micLyricsAutoSync.collect { enabled ->
                 if (!enabled) {
-                    stopPeriodicLoop()
-                    clearSessionMeasurements()
-                    manualOverrideForTrack = false
-                    resetAutoAppliedOffsetIfNeeded()
-                    updateUi(
-                        enabled = false,
-                        measuring = false,
-                        autoOffsetMs = 0,
-                        manualOverride = false,
-                        statusText = "オフ",
-                    )
+                    if (!isActiveDeviceAutoSyncAllowed()) {
+                        stopPeriodicLoop()
+                        clearSessionMeasurements()
+                        manualOverrideForTrack = false
+                        resetAutoAppliedOffsetIfNeeded()
+                        updateUi(
+                            enabled = false,
+                            measuring = false,
+                            autoOffsetMs = 0,
+                            manualOverride = false,
+                            statusText = idleStatusText(),
+                        )
+                    } else {
+                        refreshPermissionAndUi()
+                    }
                 } else {
+                    carSessionDisabledByUser = false
                     clearSessionMeasurements()
                     manualOverrideForTrack = false
                     if (isActiveDeviceAutoSyncAllowed()) {
@@ -151,19 +172,45 @@ object MicLyricsLatencyCalibrator {
         }
     }
 
-    private fun currentDeviceKey(): String? =
-        bluetoothState.deviceName?.trim()?.takeIf { it.isNotBlank() }
-            ?: if (bluetoothState.isConnected) "Bluetooth Audio" else null
+    private fun isOutputConnected(): Boolean = carConnected || bluetoothState.isConnected
+
+    private fun currentDeviceKey(): String? = when {
+        carConnected -> ANDROID_AUTO_DEVICE_KEY
+        bluetoothState.isConnected -> bluetoothState.deviceName?.trim()?.takeIf { it.isNotBlank() } ?: "Bluetooth Audio"
+        else -> null
+    }
 
     private fun isDeviceEnabled(deviceName: String?): Boolean {
         if (deviceName.isNullOrBlank()) return true
         return knownDevices[deviceName] ?: true
     }
 
-    private fun isActiveDeviceAutoSyncAllowed(): Boolean =
-        AppSettings.micLyricsAutoSync.value &&
-            bluetoothState.isConnected &&
-            isDeviceEnabled(currentDeviceKey())
+    private fun isEffectiveAutoSyncEnabled(): Boolean =
+        AppSettings.micLyricsAutoSync.value ||
+            (carConnected && !carSessionDisabledByUser && isDeviceEnabled(ANDROID_AUTO_DEVICE_KEY))
+
+    internal fun evaluateAutoSyncAllowed(
+        masterEnabled: Boolean,
+        carConnected: Boolean,
+        carSessionDisabledByUser: Boolean,
+        bluetoothConnected: Boolean,
+        activeDeviceKey: String?,
+        deviceEnabledLookup: (String?) -> Boolean,
+    ): Boolean {
+        if (carConnected) {
+            return !carSessionDisabledByUser && deviceEnabledLookup(ANDROID_AUTO_DEVICE_KEY)
+        }
+        return masterEnabled && bluetoothConnected && deviceEnabledLookup(activeDeviceKey)
+    }
+
+    internal fun isActiveDeviceAutoSyncAllowed(): Boolean = evaluateAutoSyncAllowed(
+        masterEnabled = AppSettings.micLyricsAutoSync.value,
+        carConnected = carConnected,
+        carSessionDisabledByUser = carSessionDisabledByUser,
+        bluetoothConnected = bluetoothState.isConnected,
+        activeDeviceKey = currentDeviceKey(),
+        deviceEnabledLookup = ::isDeviceEnabled,
+    )
 
     /** Fast lock-free check called on the audio thread in [PrecisionAudioSink]. */
     fun isReferenceTapNeeded(): Boolean =
@@ -217,16 +264,174 @@ object MicLyricsLatencyCalibrator {
         clearSessionMeasurements()
         if (!playing) {
             stopPeriodicLoop()
-        } else if (isActiveDeviceAutoSyncAllowed() && !manualOverrideForTrack) {
-            restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+        } else {
+            appContext?.let { syncBluetoothFromAudioManagerIfNeeded(it) }
+            if (isActiveDeviceAutoSyncAllowed() && !manualOverrideForTrack) {
+                restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+            }
         }
         refreshPermissionAndUi()
     }
 
+    /**
+     * Called when Android Auto / Android Automotive car projection connects or disconnects.
+     * Automatically activates microphone lyrics sync during Android Auto sessions (unless the
+     * user explicitly disabled Android Auto in the device list or switched it off mid-session).
+     */
+    fun onCarConnectionChanged(connected: Boolean) {
+        if (carConnected == connected) {
+            if (connected && isActiveDeviceAutoSyncAllowed() && isLocallyPlaying &&
+                !manualOverrideForTrack && periodicJob?.isActive != true
+            ) {
+                restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+            }
+            refreshPermissionAndUi()
+            return
+        }
+
+        carConnected = connected
+        if (connected) {
+            registerKnownDevice(ANDROID_AUTO_DEVICE_KEY, defaultEnabled = true)
+            carSessionDisabledByUser = false
+            referenceRing.reset()
+            clearSessionMeasurements()
+            manualOverrideForTrack = false
+            resetAutoAppliedOffsetIfNeeded()
+            if (isActiveDeviceAutoSyncAllowed()) {
+                updateUi(
+                    enabled = true,
+                    bluetoothConnected = bluetoothState.isConnected,
+                    carConnected = true,
+                    deviceName = ANDROID_AUTO_DEVICE_KEY,
+                    autoOffsetMs = 0,
+                    manualOverride = false,
+                    statusText = "Android Auto 接続を検知 · 遅延を自動測定します (0〜5000ms対応)",
+                )
+                restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+            } else {
+                stopPeriodicLoop()
+                updateUi(
+                    enabled = isEffectiveAutoSyncEnabled(),
+                    bluetoothConnected = bluetoothState.isConnected,
+                    carConnected = true,
+                    deviceName = ANDROID_AUTO_DEVICE_KEY,
+                    autoOffsetMs = 0,
+                    manualOverride = false,
+                    statusText = idleStatusText(),
+                )
+            }
+            return
+        }
+
+        // Android Auto disconnected: clear session override and fall back cleanly to Bluetooth if connected.
+        carSessionDisabledByUser = false
+        referenceRing.reset()
+        clearSessionMeasurements()
+        manualOverrideForTrack = false
+        resetAutoAppliedOffsetIfNeeded()
+        if (isActiveDeviceAutoSyncAllowed()) {
+            updateUi(
+                enabled = isEffectiveAutoSyncEnabled(),
+                bluetoothConnected = bluetoothState.isConnected,
+                carConnected = false,
+                deviceName = currentDeviceKey(),
+                autoOffsetMs = 0,
+                manualOverride = false,
+                statusText = idleStatusText(),
+            )
+            restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+        } else {
+            stopPeriodicLoop()
+            updateUi(
+                enabled = isEffectiveAutoSyncEnabled(),
+                bluetoothConnected = bluetoothState.isConnected,
+                carConnected = false,
+                deviceName = currentDeviceKey(),
+                autoOffsetMs = 0,
+                manualOverride = false,
+                statusText = idleStatusText(),
+            )
+        }
+    }
+
+    /**
+     * Called when the Now Playing screen becomes visible in the foreground (even without opening
+     * the lyrics tab). Refreshes audio-output/car state and wakes calibration immediately if not
+     * yet locked (for example after Android silenced background mic capture while screen was off).
+     */
+    fun onPlayerScreenVisible() {
+        val ctx = appContext ?: return
+        syncBluetoothFromAudioManagerIfNeeded(ctx)
+        scope.launch {
+            val detectedCar = detectCarConnection(ctx)
+            if (detectedCar && !carConnected) {
+                onCarConnectionChanged(true)
+            }
+            refreshPermissionAndUi()
+            if (!isActiveDeviceAutoSyncAllowed() || !isLocallyPlaying || manualOverrideForTrack) {
+                return@launch
+            }
+            if (!hasRecordPermission(ctx)) return@launch
+            if (!trackLocked || periodicJob?.isActive != true) {
+                val minPrefillFrames = (MIN_REF_PREFILL_MS / AcousticLatencyEngine.FRAME_MS).toInt()
+                val bufferWarm = referenceRing.snapshot().size >= minPrefillFrames
+                val delayMs = if (bufferWarm) FOREGROUND_WAKE_DELAY_MS else TRACK_CHANGE_DELAY_MS
+                restartPeriodicLoop(initialDelayMs = delayMs)
+            }
+        }
+    }
+
+    private fun syncBluetoothFromAudioManagerIfNeeded(context: Context) {
+        if (bluetoothState.isConnected) return
+        val btName = runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val outputs = am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+            val dev = outputs.firstOrNull { it.isSink && it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+                ?: outputs.firstOrNull { isBluetoothAudioOutputDevice(it) }
+            dev?.let { it.productName?.toString()?.trim()?.takeIf { n -> n.isNotBlank() } ?: "Bluetooth Audio" }
+        }.getOrNull()
+        if (btName != null) {
+            onBluetoothChanged(
+                BluetoothTelemetry(
+                    isConnected = true,
+                    deviceName = btName,
+                    codecName = "System Managed",
+                    isAuthoritative = false,
+                ),
+            )
+        }
+    }
+
+    private fun detectCarConnection(context: Context): Boolean {
+        if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)) return true
+        val uiCarMode = runCatching {
+            context.getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_CAR
+        }.getOrDefault(false)
+        if (uiCarMode) return true
+        return runCatching {
+            val uri = Uri.parse(CAR_CONNECTION_URI_STRING) ?: return@runCatching false
+            context.contentResolver.query(uri, arrayOf(CAR_CONNECTION_STATE), null, null, null)
+                ?.use { it.moveToFirst() && it.getInt(0) != CAR_CONNECTION_NONE }
+        }.getOrNull() == true
+    }
+
     fun onBluetoothChanged(telemetry: BluetoothTelemetry) {
         val prevConnected = bluetoothState.isConnected
-        val prevName = currentDeviceKey()
+        val prevName = bluetoothState.deviceName?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (prevConnected) "Bluetooth Audio" else null
         bluetoothState = telemetry
+
+        if (telemetry.isConnected) {
+            val btKey = telemetry.deviceName?.trim()?.takeIf { it.isNotBlank() } ?: "Bluetooth Audio"
+            registerKnownDevice(btKey, defaultEnabled = true)
+        }
+
+        // While Android Auto is active, Bluetooth A2DP frequently connects/disconnects as audio
+        // hands off to car projection; never tear down the active Android Auto calibration session.
+        if (carConnected) {
+            refreshPermissionAndUi()
+            return
+        }
 
         if (!telemetry.isConnected) {
             referenceRing.reset()
@@ -235,7 +440,9 @@ object MicLyricsLatencyCalibrator {
             stopPeriodicLoop()
             resetAutoAppliedOffsetIfNeeded()
             updateUi(
+                enabled = isEffectiveAutoSyncEnabled(),
                 bluetoothConnected = false,
+                carConnected = false,
                 deviceName = null,
                 autoOffsetMs = 0,
                 manualOverride = false,
@@ -245,7 +452,6 @@ object MicLyricsLatencyCalibrator {
         }
 
         val devKey = telemetry.deviceName?.trim()?.takeIf { it.isNotBlank() } ?: "Bluetooth Audio"
-        registerKnownDevice(devKey, defaultEnabled = true)
 
         if (!prevConnected || devKey != prevName) {
             // NEVER restore stale offset from a previous connection — car nav lag varies every session!
@@ -255,7 +461,9 @@ object MicLyricsLatencyCalibrator {
             resetAutoAppliedOffsetIfNeeded()
             if (isActiveDeviceAutoSyncAllowed()) {
                 updateUi(
+                    enabled = isEffectiveAutoSyncEnabled(),
                     bluetoothConnected = true,
+                    carConnected = false,
                     deviceName = devKey,
                     autoOffsetMs = 0,
                     manualOverride = false,
@@ -265,7 +473,9 @@ object MicLyricsLatencyCalibrator {
             } else {
                 stopPeriodicLoop()
                 updateUi(
+                    enabled = isEffectiveAutoSyncEnabled(),
                     bluetoothConnected = true,
+                    carConnected = false,
                     deviceName = devKey,
                     autoOffsetMs = 0,
                     manualOverride = false,
@@ -278,7 +488,23 @@ object MicLyricsLatencyCalibrator {
     }
 
     fun setAutoSyncEnabled(enabled: Boolean) {
+        if (carConnected) {
+            carSessionDisabledByUser = !enabled
+            if (!enabled) {
+                stopPeriodicLoop()
+                clearSessionMeasurements()
+                manualOverrideForTrack = false
+                resetAutoAppliedOffsetIfNeeded()
+            }
+        }
         AppSettings.setMicLyricsAutoSync(enabled)
+        if (carConnected && enabled && isActiveDeviceAutoSyncAllowed()) {
+            clearSessionMeasurements()
+            manualOverrideForTrack = false
+            resetAutoAppliedOffsetIfNeeded()
+            restartPeriodicLoop(initialDelayMs = TRACK_CHANGE_DELAY_MS)
+        }
+        refreshPermissionAndUi()
     }
 
     fun setDeviceAutoSyncEnabled(deviceName: String, enabled: Boolean) {
@@ -287,14 +513,19 @@ object MicLyricsLatencyCalibrator {
         knownDevices[key] = enabled
         persistKnownDevices()
 
-        val isCurrent = bluetoothState.isConnected && currentDeviceKey() == key
+        if (key == ANDROID_AUTO_DEVICE_KEY && enabled) {
+            carSessionDisabledByUser = false
+        }
+
+        val isCurrent = isOutputConnected() && currentDeviceKey() == key
         if (isCurrent) {
-            if (enabled && AppSettings.micLyricsAutoSync.value) {
+            if (enabled && isActiveDeviceAutoSyncAllowed()) {
                 manualOverrideForTrack = false
                 clearSessionMeasurements()
                 referenceRing.reset()
                 resetAutoAppliedOffsetIfNeeded()
                 updateUi(
+                    enabled = isEffectiveAutoSyncEnabled(),
                     manualOverride = false,
                     autoOffsetMs = 0,
                     statusText = "$key の自動補正をオンにしました · 遅延を測定中...",
@@ -306,6 +537,7 @@ object MicLyricsLatencyCalibrator {
                 manualOverrideForTrack = false
                 resetAutoAppliedOffsetIfNeeded()
                 updateUi(
+                    enabled = isEffectiveAutoSyncEnabled(),
                     measuring = false,
                     manualOverride = false,
                     autoOffsetMs = 0,
@@ -320,7 +552,7 @@ object MicLyricsLatencyCalibrator {
     fun removeKnownDevice(deviceName: String) {
         val key = deviceName.trim()
         if (key.isBlank()) return
-        if (bluetoothState.isConnected && currentDeviceKey() == key) return
+        if (isOutputConnected() && currentDeviceKey() == key) return
         knownDevices.remove(key)
         persistKnownDevices()
         refreshPermissionAndUi()
@@ -419,6 +651,11 @@ object MicLyricsLatencyCalibrator {
                         fastRetriesLeft = 0
                         PERIODIC_INTERVAL_MS
                     }
+                    MeasureOutcome.MIC_SILENCED -> {
+                        // Android silences background mic capture when screen is off / app is
+                        // backgrounded; preserve fast retries so foregrounding locks quickly.
+                        PERIODIC_INTERVAL_MS
+                    }
                     MeasureOutcome.NO_LOCK -> {
                         if (!trackLocked && fastRetriesLeft > 0) {
                             fastRetriesLeft--
@@ -441,6 +678,7 @@ object MicLyricsLatencyCalibrator {
     private enum class MeasureOutcome {
         LOCKED,
         NEED_JUMP_CONFIRM,
+        MIC_SILENCED,
         NO_LOCK,
     }
 
@@ -501,6 +739,14 @@ object MicLyricsLatencyCalibrator {
                 energy += s * s
             }
             val rms = sqrt(energy / count.coerceAtLeast(1))
+            if (rms < SILENCED_MIC_RMS_THRESHOLD) {
+                Log.d(TAG, "Mic signal silent (rms=$rms; likely background mic restriction); waiting")
+                updateUi(
+                    measuring = false,
+                    statusText = if (manual) "マイク入力が取得できませんでした（画面を表示した状態で再試行）" else idleStatusText(),
+                )
+                return@withLock MeasureOutcome.MIC_SILENCED
+            }
             if (rms < 0.0025) {
                 Log.d(TAG, "Mic signal too quiet (rms=$rms); skipping calibration")
                 updateUi(
@@ -722,6 +968,17 @@ object MicLyricsLatencyCalibrator {
      * (when permission is already granted) already-paired Bluetooth audio devices
      * so users can configure per-device ON/OFF toggles immediately.
      */
+    private fun isBluetoothAudioOutputDevice(dev: AudioDeviceInfo): Boolean =
+        dev.isSink && (
+            dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                        dev.type == AudioDeviceInfo.TYPE_BLE_BROADCAST
+                    )) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dev.type == AudioDeviceInfo.TYPE_HEARING_AID)
+            )
+
     @SuppressLint("MissingPermission")
     fun discoverKnownBluetoothDevices(context: Context? = appContext) {
         val ctx = context ?: return
@@ -729,14 +986,7 @@ object MicLyricsLatencyCalibrator {
         runCatching {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.forEach { dev ->
-                val isBtAudio = dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
-                        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                            dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
-                            dev.type == AudioDeviceInfo.TYPE_BLE_BROADCAST
-                        )) ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dev.type == AudioDeviceInfo.TYPE_HEARING_AID)
-                if (isBtAudio) {
+                if (isBluetoothAudioOutputDevice(dev)) {
                     val name = dev.productName?.toString()?.trim().orEmpty()
                     if (name.isNotBlank() && knownDevices.putIfAbsent(name, true) == null) {
                         addedAny = true
@@ -788,8 +1038,9 @@ object MicLyricsLatencyCalibrator {
         val hasPerm = ctx != null && hasRecordPermission(ctx)
         val devName = currentDeviceKey()
         updateUi(
-            enabled = AppSettings.micLyricsAutoSync.value,
+            enabled = isEffectiveAutoSyncEnabled(),
             bluetoothConnected = bluetoothState.isConnected,
+            carConnected = carConnected,
             deviceName = devName,
             autoOffsetMs = if (lastAppliedByAuto || manualOverrideForTrack) AppSettings.lyricsOffsetMs.value else 0,
             hasPermission = hasPerm,
@@ -805,13 +1056,15 @@ object MicLyricsLatencyCalibrator {
 
     private fun idleStatusText(): String {
         val ctx = appContext
-        val enabled = AppSettings.micLyricsAutoSync.value
+        val enabled = isEffectiveAutoSyncEnabled()
         val devName = currentDeviceKey()
         val liveOffset = AppSettings.lyricsOffsetMs.value
         return when {
-            !enabled -> "オフ"
+            carConnected && carSessionDisabledByUser -> "オフ（今回のAndroid Auto接続では一時停止中）"
+            carConnected && !isDeviceEnabled(ANDROID_AUTO_DEVICE_KEY) -> "Android Auto は自動補正オフに設定されています"
+            !enabled -> "オフ（Android Auto 接続時は自動でON）"
             ctx != null && !hasRecordPermission(ctx) -> "マイク権限の許可が必要です"
-            !bluetoothState.isConnected -> "Bluetooth 接続時に自動動作します（下の機器別リストでON/OFF選択可）"
+            !isOutputConnected() -> "Bluetooth または Android Auto 接続時に自動動作します（下の機器別リストでON/OFF選択可）"
             !isDeviceEnabled(devName) -> "${devName ?: "接続中の機器"} は自動補正オフに設定されています"
             manualOverrideForTrack -> "手動調整中 (${formatSignedSec(liveOffset)}) · 次の曲または再測定で自動追従を再開"
             trackLocked && liveOffset == 0 -> "遅延なし (0 ms) · 曲切替/20秒ごとに自動再計測"
@@ -825,6 +1078,7 @@ object MicLyricsLatencyCalibrator {
         enabled: Boolean = _uiState.value.enabled,
         measuring: Boolean = _uiState.value.measuring,
         bluetoothConnected: Boolean = _uiState.value.bluetoothConnected,
+        carConnected: Boolean = _uiState.value.carConnected,
         deviceName: String? = _uiState.value.deviceName,
         autoOffsetMs: Int = _uiState.value.autoOffsetMs,
         lastConfidence: Float = _uiState.value.lastConfidence,
@@ -832,17 +1086,19 @@ object MicLyricsLatencyCalibrator {
         hasPermission: Boolean = _uiState.value.hasPermission,
         manualOverride: Boolean = _uiState.value.manualOverride,
     ) {
+        val activeConnected = carConnected || bluetoothConnected
         _uiState.value = MicCalibrationUi(
             enabled = enabled,
             measuring = measuring,
             bluetoothConnected = bluetoothConnected,
+            carConnected = carConnected,
             deviceName = deviceName,
             autoOffsetMs = autoOffsetMs,
             lastConfidence = lastConfidence,
             statusText = statusText,
             hasPermission = hasPermission,
             manualOverride = manualOverride,
-            knownDevices = buildKnownDeviceList(deviceName, bluetoothConnected),
+            knownDevices = buildKnownDeviceList(deviceName, activeConnected),
         )
     }
 

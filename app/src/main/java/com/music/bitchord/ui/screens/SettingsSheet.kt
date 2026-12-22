@@ -1724,26 +1724,27 @@ fun SettingsScreen(
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
-                val micSyncTitle = "Bluetooth遅延の自動補正 (マイク)"
-                row(micSyncTitle, "lyrics", "bluetooth", "lag", "delay", "mic", "カーナビ", "歌詞", "ズレ", "補正") {
+                val micSyncTitle = "Bluetooth / Android Auto 遅延の自動補正 (マイク)"
+                row(micSyncTitle, "lyrics", "bluetooth", "android auto", "auto", "car", "lag", "delay", "mic", "カーナビ", "歌詞", "ズレ", "補正") {
                     val sub = buildString {
-                        append("接続ごと・曲ごとにマイクで自動再計測し、カーナビ等の遅延（0〜5000ms）に自動追従（機器別ON/OFF対応）")
+                        append("再生画面のままマイクで自動計測し、カーナビや Android Auto 接続時の遅延（0〜5000ms）に自動追従（Android Auto 接続時は自動でON・機器別ON/OFF対応）")
                         if (micCalState.autoOffsetMs != 0) {
                             val sign = if (micCalState.autoOffsetMs > 0) "+" else ""
                             append("（現在 $sign${micCalState.autoOffsetMs} ms）")
                         }
                     }
+                    val effectiveMicSync = if (micCalState.carConnected) micCalState.enabled else micLyricsSync
                     SettingsRow(
                         icon = Icons.Rounded.GraphicEq,
                         title = micSyncTitle,
                         subtitle = sub,
                         trailing = {
                             IosSwitch(
-                                checked = micLyricsSync,
+                                checked = effectiveMicSync,
                                 onCheckedChange = toggleMicSync,
                             )
                         },
-                        onClick = { toggleMicSync(!micLyricsSync) },
+                        onClick = { toggleMicSync(!effectiveMicSync) },
                     )
                 }
                 val lyricsSourcesTitle = stringResource(R.string.lyrics_sources)

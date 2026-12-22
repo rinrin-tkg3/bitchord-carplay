@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -241,9 +242,9 @@ internal fun LyricsOffsetSheet(
                         )
                         val modeHint = when {
                             micState.measuring -> "マイクで遅延を測定中..."
-                            micState.manualOverride && micState.enabled && micState.bluetoothConnected ->
+                            micState.manualOverride && micState.enabled && micState.outputConnected ->
                                 "手動調整中 (${formatOffsetMs(offsetMs)})"
-                            micState.enabled && micState.bluetoothConnected && offsetMs != 0 ->
+                            micState.enabled && micState.outputConnected && offsetMs != 0 ->
                                 "自動補正と同期中 (${formatOffsetMs(offsetMs)}) · 手動で微調整可"
                             offsetMs < 0 -> "歌詞を ${formatAbsSec(offsetMs)} 遅らせています"
                             offsetMs > 0 -> "歌詞を ${formatAbsSec(offsetMs)} 早めています"
@@ -252,7 +253,7 @@ internal fun LyricsOffsetSheet(
                         Text(
                             text = modeHint,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (micState.enabled && micState.bluetoothConnected && !micState.manualOverride && offsetMs != 0) {
+                            color = if (micState.enabled && micState.outputConnected && !micState.manualOverride && offsetMs != 0) {
                                 Color(0xFF7CE8A0)
                             } else {
                                 Color.White.copy(alpha = 0.62f)
@@ -332,7 +333,7 @@ internal fun LyricsOffsetSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.BluetoothAudio,
+                                    imageVector = if (micState.carConnected) Icons.Rounded.DirectionsCar else Icons.Rounded.BluetoothAudio,
                                     contentDescription = null,
                                     tint = Color.White.copy(alpha = 0.9f),
                                     modifier = Modifier.size(20.dp),
@@ -340,12 +341,12 @@ internal fun LyricsOffsetSheet(
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        text = "Bluetooth遅延の自動補正 (マイク)",
+                                        text = "Bluetooth / Android Auto 遅延の自動補正 (マイク)",
                                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                         color = Color.White,
                                     )
                                     Text(
-                                        text = "接続ごと・曲ごとに自動計測し上のメーターへ同期（0〜5000ms対応）",
+                                        text = "再生画面のまま自動計測しメーターへ同期（Android Auto 接続時は自動でON・0〜5000ms対応）",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.White.copy(alpha = 0.58f),
                                     )
@@ -373,15 +374,16 @@ internal fun LyricsOffsetSheet(
                             Spacer(Modifier.height(8.dp))
 
                             val deviceLabel = when {
+                                micState.carConnected -> "接続中: Android Auto"
                                 micState.bluetoothConnected && !micState.deviceName.isNullOrBlank() ->
                                     "接続中: ${micState.deviceName}"
                                 micState.bluetoothConnected -> "Bluetooth 出力中"
-                                else -> "Bluetooth 未接続"
+                                else -> "Bluetooth / Android Auto 未接続"
                             }
                             Text(
                                 text = "$deviceLabel · 適用中 ${formatOffsetMs(offsetMs)}",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (offsetMs != 0 && micState.bluetoothConnected) Color(0xFF7CE8A0) else Color.White.copy(alpha = 0.80f),
+                                color = if (offsetMs != 0 && micState.outputConnected) Color(0xFF7CE8A0) else Color.White.copy(alpha = 0.80f),
                             )
                             if (micState.statusText.isNotBlank()) {
                                 Text(
@@ -452,7 +454,7 @@ internal fun LyricsOffsetSheet(
 
                             if (micState.knownDevices.isEmpty()) {
                                 Text(
-                                    text = "Bluetooth 機器を接続すると自動でリストに追加されます",
+                                    text = "Bluetooth 機器や Android Auto を接続すると自動でリストに追加されます",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color.White.copy(alpha = 0.45f),
                                     modifier = Modifier.padding(vertical = 6.dp),
@@ -475,7 +477,11 @@ internal fun LyricsOffsetSheet(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Icon(
-                                                imageVector = if (dev.connectedNow) Icons.Rounded.BluetoothAudio else Icons.Rounded.Bluetooth,
+                                                imageVector = when {
+                                                    dev.name == "Android Auto" -> Icons.Rounded.DirectionsCar
+                                                    dev.connectedNow -> Icons.Rounded.BluetoothAudio
+                                                    else -> Icons.Rounded.Bluetooth
+                                                },
                                                 contentDescription = null,
                                                 tint = if (dev.connectedNow) Color(0xFF7CE8A0) else Color.White.copy(alpha = 0.65f),
                                                 modifier = Modifier.size(18.dp),

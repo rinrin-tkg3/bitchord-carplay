@@ -3132,6 +3132,17 @@ private fun CurrentLyricLine(
         val unsyncedAutoScroll by PlayerSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
         val allAnchors by PlayerPlatform.host.unsyncedLyricAnchors.collectAsStateWithLifecycle()
         val trackAnchors = allAnchors[trackKey.toString()].orEmpty()
+        val showUnsyncedStripListen = unsyncedAutoScroll && lines.isNotEmpty()
+        DisposableEffect(showUnsyncedStripListen) {
+            if (showUnsyncedStripListen) {
+                PlayerPlatform.host.setUnsyncedLyricsPanelVisible(true)
+            }
+            onDispose {
+                if (showUnsyncedStripListen) {
+                    PlayerPlatform.host.setUnsyncedLyricsPanelVisible(false)
+                }
+            }
+        }
         val unsyncedClock = rememberLyricClock(trackKey, playhead, isPlaying, active = unsyncedAutoScroll)
         val estimatedIdx by remember(lines, unsyncedAutoScroll, durationMs, trackAnchors) {
             derivedStateOf {

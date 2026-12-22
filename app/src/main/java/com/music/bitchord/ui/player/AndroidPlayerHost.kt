@@ -354,6 +354,10 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         MicLyricsLatencyCalibrator.triggerImmediateCalibration()
     }
 
+    override fun onPlayerScreenVisible() {
+        MicLyricsLatencyCalibrator.onPlayerScreenVisible()
+    }
+
     override fun clearAutoLyricsOffset() {
         MicLyricsLatencyCalibrator.clearActiveOffset()
     }
