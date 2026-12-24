@@ -37,6 +37,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.music.bitchord.ui.components.DownloadedBadge
+import com.music.bitchord.ui.components.ThumbnailDownloadBadge
 import com.music.bitchord.ui.haptics.HapticsSettings
 import com.music.bitchord.ui.components.ShelfRow
 import androidx.compose.foundation.lazy.items
@@ -646,8 +647,6 @@ private fun YouTubeMusicCompactTile(
 ) {
     val isArtist = item.isArtist || item.browseId?.startsWith("UC") == true
     val shape = if (isArtist) CircleShape else RoundedCornerShape(6.dp)
-    val isAuto = (item.videoId != null && item.videoId in AppUi.host.autoDownloadedIds()) ||
-        AppUi.host.isAutoDownloaded(item.videoId)
 
     Column(
         modifier = Modifier
@@ -672,25 +671,13 @@ private fun YouTubeMusicCompactTile(
             if (isCurrent && isPlaying) {
                 SearchPlayingBars(Modifier.align(Alignment.Center))
             }
-            if (isAuto && !isArtist) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(4.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Black.copy(alpha = 0.68f))
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = "保存済",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 8.sp,
-                        ),
-                        color = Color.White,
-                    )
-                }
-            }
+            ThumbnailDownloadBadge(
+                item = item,
+                compact = true,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp),
+            )
         }
         Spacer(Modifier.height(6.dp))
         Text(
@@ -877,23 +864,13 @@ private fun QuickAccessTile(
             modifier = Modifier.fillMaxSize(),
         )
         if (isCurrent && isPlaying) SearchPlayingBars(Modifier.align(Alignment.Center))
-        val isAuto = (item.videoId != null && item.videoId in AppUi.host.autoDownloadedIds()) || AppUi.host.isAutoDownloaded(item.videoId)
-        if (isAuto) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = "Auto",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 9.sp),
-                    color = Color.White,
-                )
-            }
-        }
+        ThumbnailDownloadBadge(
+            item = item,
+            compact = false,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(5.dp),
+        )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1512,6 +1489,13 @@ fun VideoShelfCard(
                 modifier = Modifier.fillMaxSize(),
             )
             if (isCurrent && isPlaying) SearchPlayingBars(Modifier.align(Alignment.Center))
+            ThumbnailDownloadBadge(
+                item = item,
+                compact = false,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp),
+            )
         }
         Spacer(Modifier.height(10.dp))
         Text(
@@ -1708,6 +1692,13 @@ internal fun ShelfCard(
                         modifier = Modifier.fillMaxSize(),
                     )
                     if (isCurrent && isPlaying) SearchPlayingBars(Modifier.align(Alignment.Center))
+                    ThumbnailDownloadBadge(
+                        item = item,
+                        compact = false,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp),
+                    )
                 }
             }
         }

@@ -41,6 +41,7 @@ import com.music.bitchord.ui.components.SearchPlayingBars
 import com.music.bitchord.ui.components.SectionHeaderSkeleton
 import com.music.bitchord.ui.components.ShimmerBox
 import com.music.bitchord.ui.components.ShelfRow
+import com.music.bitchord.ui.components.ThumbnailDownloadBadge
 import com.music.bitchord.ui.components.contextClick
 import com.music.bitchord.ui.components.longPressMenuClickable
 import com.music.bitchord.ui.components.thumbnailBorder
@@ -214,6 +215,13 @@ private fun SpeedDialTile(
                 .padding(start = 7.dp, end = 7.dp, top = 10.dp, bottom = 5.dp),
         )
         if (showPlaying) SearchPlayingBars(Modifier.align(Alignment.Center))
+        ThumbnailDownloadBadge(
+            item = item,
+            compact = true,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(4.dp),
+        )
     }
 }
 

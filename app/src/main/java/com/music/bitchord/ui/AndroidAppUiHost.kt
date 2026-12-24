@@ -24,6 +24,15 @@ object AndroidAppUiHost : AppUiHost {
     }
 
     @Composable
+    override fun downloadedCollectionIds(): Set<String> {
+        val collections by Downloads.collections.collectAsStateWithLifecycle()
+        val saved by Downloads.saved.collectAsStateWithLifecycle()
+        return androidx.compose.runtime.remember(collections, saved) {
+            Downloads.savedReleases(saved).map { it.id }.toSet()
+        }
+    }
+
+    @Composable
     override fun autoDownloadedIds(): Set<String> {
         val autoIds by com.music.bitchord.download.AutoDownloadManager.autoDownloadedIds.collectAsStateWithLifecycle()
         val saved by com.music.bitchord.download.Downloads.saved.collectAsStateWithLifecycle()

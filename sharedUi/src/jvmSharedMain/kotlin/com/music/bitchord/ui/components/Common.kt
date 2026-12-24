@@ -2,6 +2,7 @@ package com.music.bitchord.ui.components
 
 import androidx.compose.ui.layout.ContentScale
 import com.music.bitchord.ui.LocalPullToRefreshEnabled
+import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.ui.AppUiHost
 import com.music.bitchord.ui.AppUi
 import com.music.bitchord.sharedui.resources.*
@@ -819,6 +820,75 @@ fun DownloadedBadge(videoId: String, tint: Color, modifier: Modifier = Modifier)
             contentDescription = stringResource(Res.string.downloaded),
             tint = tint,
             modifier = modifier.size(16.dp),
+        )
+    }
+}
+
+internal enum class ThumbnailBadgeKind {
+    AUTO,
+    MANUAL,
+}
+
+internal fun resolveThumbnailDownloadBadge(
+    videoId: String?,
+    browseId: String?,
+    isArtist: Boolean,
+    downloadedIds: Set<String>,
+    autoDownloadedIds: Set<String>,
+    downloadedCollectionIds: Set<String>,
+    isAutoTrack: Boolean = false,
+): ThumbnailBadgeKind? {
+    if (isArtist || browseId?.startsWith("UC") == true) return null
+    val vid = videoId?.takeIf { it.isNotBlank() }
+    val bid = browseId?.takeIf { it.isNotBlank() && !it.startsWith("local:") }
+    val isAuto = vid != null && (vid in autoDownloadedIds || isAutoTrack)
+    if (isAuto) return ThumbnailBadgeKind.AUTO
+    val isTrackSaved = vid != null && vid in downloadedIds
+    val isCollectionSaved = vid == null && bid != null &&
+        (bid in downloadedCollectionIds || bid.removePrefix("VL") in downloadedCollectionIds)
+    return if (isTrackSaved || isCollectionSaved) ThumbnailBadgeKind.MANUAL else null
+}
+
+/**
+ * Corner download status pill overlaid on Home / Explore / Library thumbnail tiles:
+ * shows `Auto` for Smart Auto-Downloads and `保存済` for manually saved tracks or
+ * downloaded collections.
+ */
+@Composable
+internal fun ThumbnailDownloadBadge(
+    item: ShelfItem,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val downloadedIds = AppUi.host.downloadedIds()
+    val autoIds = AppUi.host.autoDownloadedIds()
+    val downloadedCollections = AppUi.host.downloadedCollectionIds()
+    val kind = resolveThumbnailDownloadBadge(
+        videoId = item.videoId,
+        browseId = item.browseId,
+        isArtist = item.isArtist,
+        downloadedIds = downloadedIds,
+        autoDownloadedIds = autoIds,
+        downloadedCollectionIds = downloadedCollections,
+        isAutoTrack = AppUi.host.isAutoDownloaded(item.videoId),
+    ) ?: return
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color.Black.copy(alpha = 0.68f))
+            .padding(
+                horizontal = if (compact) 4.dp else 5.dp,
+                vertical = if (compact) 1.dp else 2.dp,
+            ),
+    ) {
+        Text(
+            text = if (kind == ThumbnailBadgeKind.AUTO) "Auto" else "保存済",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = if (compact) 8.sp else 9.sp,
+            ),
+            color = Color.White,
         )
     }
 }

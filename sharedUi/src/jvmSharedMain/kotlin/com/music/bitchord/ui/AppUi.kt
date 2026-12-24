@@ -31,6 +31,10 @@ interface AppUiHost {
     @Composable
     fun autoDownloadedIds(): Set<String> = emptySet()
 
+    /** Browse ids of albums/playlists with at least one downloaded track on disk. */
+    @Composable
+    fun downloadedCollectionIds(): Set<String> = emptySet()
+
     fun isAutoDownloaded(videoId: String?): Boolean = false
 
     /**
