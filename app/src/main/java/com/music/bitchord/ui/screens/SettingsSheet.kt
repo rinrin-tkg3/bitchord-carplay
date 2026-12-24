@@ -188,6 +188,7 @@ import com.music.bitchord.data.settings.AppUiStyle
 import com.music.bitchord.data.settings.GlassHqMaterial
 import com.music.bitchord.data.settings.PlayerTheme
 import com.music.bitchord.data.stats.Backup
+import com.music.bitchord.download.Downloads
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.ui.player.fullBleedArtworkAvailable
 import kotlinx.coroutines.launch
@@ -405,6 +406,8 @@ fun SettingsScreen(
     // result reports itself under the word "Export".
     var exportStatus by remember { mutableStateOf<String?>(null) }
     var importStatus by remember { mutableStateOf<String?>(null) }
+    var downloadRelinkStatus by remember { mutableStateOf<String?>(null) }
+    val pendingRestoreDownloads by Downloads.pendingRestoreTracks.collectAsStateWithLifecycle()
     var confirmImport by remember { mutableStateOf(false) }
     var confirmClearSongCache by remember { mutableStateOf(false) }
     var confirmDeleteAutomixModel by remember { mutableStateOf(false) }
@@ -458,13 +461,31 @@ fun SettingsScreen(
         if (source == null) return@rememberLauncherForActivityResult
         backupScope.launch {
             importStatus = Backup.importFrom(context, source).fold(
-                onSuccess = {
-                    context.getString(R.string.import_succeeded, context.countOfMonths(it.months), it.from)
+                onSuccess = { summary ->
+                    val base = context.getString(R.string.import_succeeded, context.countOfMonths(summary.months), summary.from)
+                    if (summary.downloadsRelinked > 0 || summary.downloadsPending > 0) {
+                        "$base\nDL復元: ${summary.downloadsRelinked}曲を紐づけ / 未取得 ${summary.downloadsPending}曲"
+                    } else {
+                        base
+                    }
                 },
                 onFailure = {
                     context.getString(R.string.import_failed, it.message ?: context.getString(R.string.unknown_error))
                 },
             )
+        }
+    }
+    val downloadRelinkPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        backupScope.launch {
+            val report = Downloads.rescanAndRelinkDownloads(context)
+            downloadRelinkStatus = buildString {
+                append("紐づけ完了: ${report.totalLinked}曲")
+                if (report.discoveredFromTags > 0) append(" (タグ検出 ${report.discoveredFromTags}曲)")
+                if (report.pendingRedownload > 0) append(" / 未取得 ${report.pendingRedownload}曲")
+                if (!granted && report.awaitingPermission > 0) append(" / ストレージ権限が必要です")
+            }
         }
     }
     var showListenBrainzTokenDialog by remember { mutableStateOf(false) }
@@ -2142,6 +2163,48 @@ fun SettingsScreen(
             val driveBackupTitle = stringResource(R.string.drive_backup_title)
             row(driveBackupTitle, "backup", "restore", "google", "drive", "cloud") {
                 DriveBackupSettingsRow(title = driveBackupTitle, onClick = onDriveBackup)
+            }
+            val relinkTitle = "ダウンロード済みファイルを再スキャン・紐づけ"
+            row(relinkTitle, "backup", "restore", "download", "auto", "scan", "ダウンロード", "復元", "再スキャン") {
+                SettingsRow(
+                    icon = SfIcons.History,
+                    title = relinkTitle,
+                    subtitle = downloadRelinkStatus
+                        ?: "再インストール後にMusic/BitChord内の楽曲タグ・AutoDLバッジを復元します",
+                    onClick = {
+                        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            Manifest.permission.READ_MEDIA_AUDIO
+                        } else {
+                            Manifest.permission.READ_EXTERNAL_STORAGE
+                        }
+                        if (!LocalMediaRepository.hasStoragePermission(context)) {
+                            downloadRelinkPermissionLauncher.launch(perm)
+                        } else {
+                            backupScope.launch {
+                                val report = Downloads.rescanAndRelinkDownloads(context)
+                                downloadRelinkStatus = buildString {
+                                    append("紐づけ完了: ${report.totalLinked}曲")
+                                    if (report.discoveredFromTags > 0) append(" (タグ検出 ${report.discoveredFromTags}曲)")
+                                    if (report.pendingRedownload > 0) append(" / 未取得 ${report.pendingRedownload}曲")
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            if (pendingRestoreDownloads.isNotEmpty()) {
+                val restoreMissingTitle = "復元の不足ダウンロードを再取得 (${pendingRestoreDownloads.size}曲)"
+                row(restoreMissingTitle, "backup", "restore", "download", "redownload", "再ダウンロード", "復元") {
+                    SettingsRow(
+                        icon = SfIcons.Download,
+                        title = restoreMissingTitle,
+                        subtitle = "タップで不足曲を再ダウンロード (Autoバッジも引き継ぎます)",
+                        onClick = {
+                            val queued = Downloads.enqueuePendingRestoreDownloads(context)
+                            downloadRelinkStatus = "${queued}曲を再ダウンロードキューに追加しました"
+                        },
+                    )
+                }
             }
         }
 

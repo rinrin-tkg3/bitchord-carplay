@@ -764,7 +764,6 @@ internal fun TransportRow(
             haptic = Haptic.SkipPrevious,
             skipMotion = previousMotion,
             skipPrevious = true,
-            style = style,
         )
         if (isLoading) {
             // Same footprint as the play/pause target — a smaller box here
@@ -785,7 +784,6 @@ internal fun TransportRow(
                 onClick = onPlayPause,
                 haptic = if (isPlaying) Haptic.Pause else Haptic.Resume,
                 playPauseMotion = playPauseMotion,
-                style = style,
             )
         }
         TransportGlyph(
@@ -798,7 +796,6 @@ internal fun TransportRow(
             enabled = nextEnabled,
             haptic = Haptic.SkipNext,
             skipMotion = nextMotion,
-            style = style,
         )
     }
 }
@@ -1443,40 +1440,19 @@ private fun TransportGlyph(
     skipMotion: PlayerSkipMotion? = null,
     skipPrevious: Boolean = false,
     playPauseMotion: ExpandedPlayPauseMotion? = null,
-    style: PlayerUiStyleState? = null,
 ) {
     val haptics = rememberHaptics()
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
     // Faded rather than hidden: the row keeps its shape at the ends of a queue.
     val alpha by animateFloatAsState(
         targetValue = if (enabled) 1f else 0.3f,
         label = "transportAlpha",
     )
-    val hqScale by animateFloatAsState(
-        targetValue = if (style?.isGlassHq == true && style.glassHqInteractiveFlex && pressed && enabled) 1.07f else 1f,
-        animationSpec = spring(dampingRatio = 0.58f, stiffness = 400f),
-        label = "hqTransportScale",
-    )
-    val isGlassHq = style?.isGlassHq == true
-    val hqDiscMod = if (isGlassHq) {
-        val discSize = (touchSize * 0.92f)
-        Modifier
-            .graphicsLayer {
-                scaleX = hqScale
-                scaleY = hqScale
-            }
-            .size(touchSize)
-            .clip(CircleShape)
-            .glassHqRim(CircleShape, style.glassHqClear, style.glassHqTint)
-    } else {
-        Modifier.size(touchSize)
-    }
     Box(
-        modifier = hqDiscMod
+        modifier = Modifier
+            .size(touchSize)
             .then(
-                if (isGlassHq) Modifier
-                else if (skipMotion != null) Modifier.playerSkipPressCircle(
+                if (skipMotion != null) Modifier.playerSkipPressCircle(
                     motion = skipMotion,
                     interactionSource = interactionSource,
                     enabled = enabled,

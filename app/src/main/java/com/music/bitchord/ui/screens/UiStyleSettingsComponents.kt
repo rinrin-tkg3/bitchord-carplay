@@ -46,6 +46,7 @@ import com.music.bitchord.data.settings.AppUiStyle
 import com.music.bitchord.data.settings.GlassHqMaterial
 import com.music.bitchord.data.settings.GlassHqTint
 import com.music.bitchord.data.settings.MaterialGlassPalette
+import com.music.bitchord.ui.components.LocalMaterialGlassArtworkSeed
 import com.music.bitchord.ui.components.materialGlassColorsFor
 import com.music.bitchord.ui.icons.SfIcons
 
@@ -378,6 +379,7 @@ internal fun MaterialGlassPaletteSelectorRow(
     onSelect: (MaterialGlassPalette) -> Unit,
 ) {
     val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
+    val artworkSeed = LocalMaterialGlassArtworkSeed.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -397,7 +399,7 @@ internal fun MaterialGlassPaletteSelectorRow(
         ) {
             MaterialGlassPalette.entries.forEach { palette ->
                 val isSelected = palette == selected
-                val mg = materialGlassColorsFor(palette, darkTheme)
+                val mg = materialGlassColorsFor(palette, darkTheme, artworkSeed)
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))

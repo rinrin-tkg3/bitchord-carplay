@@ -10,6 +10,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -206,6 +207,7 @@ fun DownloadManagerPage(
 ) {
     val context = LocalContext.current
     val session by DownloadSession.state.collectAsStateWithLifecycle()
+    val pendingRestore by Downloads.pendingRestoreTracks.collectAsStateWithLifecycle()
     // Newest ask last, the order the queue will actually reach them in.
     val items = remember(session.items) { session.items.sortedBy { it.sequence } }
 
@@ -324,6 +326,44 @@ fun DownloadManagerPage(
                     Downloads.enqueue(context, item.song, fromSource)
                 },
             )
+        }
+
+        if (pendingRestore.isNotEmpty()) {
+            item(key = "pending_restore_banner") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        .padding(14.dp),
+                ) {
+                    Text(
+                        text = "バックアップから復元された未取得曲 (${pendingRestore.size}曲)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "端末内にファイルが見つからなかった曲です。まとめて再ダウンロードできます。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { Downloads.enqueuePendingRestoreDownloads(context) },
+                        ) {
+                            Text("すべて再ダウンロード")
+                        }
+                        TextButton(
+                            onClick = { Downloads.dismissPendingRestoreDownloads() },
+                        ) {
+                            Text("リストを消去")
+                        }
+                    }
+                }
+            }
         }
     }
 }

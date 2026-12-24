@@ -142,6 +142,25 @@ fun rememberArtworkPalette(
     )
 }
 
+@Immutable
+data class ArtworkTonalSeed(
+    val dominant: Color,
+    val vibrant: Color,
+)
+
+/**
+ * Exposes the dominant and vibrant tonal colors extracted from [imageUrl] using
+ * the shared 128px quantized palette decode cache so Material Glass controls can
+ * harmonize cleanly with the track artwork.
+ */
+@Composable
+fun rememberArtworkTonalSeed(
+    imageUrl: String?,
+    artPx: Int = CARD_ART_PX,
+): ArtworkTonalSeed? = rememberArtworkSeed(imageUrl, artPx)?.let {
+    ArtworkTonalSeed(dominant = it.dominant, vibrant = it.vibrant)
+}
+
 /**
  * Reads top-band relative luminance from the cached palette decode.
  * Returns raw artwork luminance without applying top scrim calculations.

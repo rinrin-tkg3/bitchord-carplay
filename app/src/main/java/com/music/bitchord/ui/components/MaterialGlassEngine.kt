@@ -50,6 +50,8 @@ import com.music.bitchord.data.settings.GlassHqMaterial
 import com.music.bitchord.data.settings.GlassHqTint
 import com.music.bitchord.data.settings.MaterialGlassGeometry
 import com.music.bitchord.data.settings.MaterialGlassPalette
+import com.music.bitchord.data.settings.materialGlassPresetTonalRoles
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -64,6 +66,11 @@ val LocalGlassHqInteractiveFlex = compositionLocalOf { true }
 val LocalMaterialGlassPalette = compositionLocalOf { MaterialGlassPalette.DYNAMIC_ARTWORK }
 val LocalMaterialGlassMorph = compositionLocalOf { true }
 val LocalMaterialGlassGooey = compositionLocalOf { true }
+val LocalMaterialGlassArtworkSeed = compositionLocalOf<Pair<Int, Int>?> { null }
+
+internal object MaterialGlassArtworkSeedStore {
+    val current = MutableStateFlow<Pair<Int, Int>?>(null)
+}
 
 /** Collects and provides all UI style settings so MainActivity stays compact. */
 @Composable
@@ -75,6 +82,7 @@ fun ProvideUiStyleLocals(content: @Composable () -> Unit) {
     val materialGlassPalette by AppSettings.materialGlassPalette.collectAsStateWithLifecycle()
     val materialGlassMorph by AppSettings.materialGlassMorph.collectAsStateWithLifecycle()
     val materialGlassGooey by AppSettings.materialGlassGooey.collectAsStateWithLifecycle()
+    val artworkSeed by MaterialGlassArtworkSeedStore.current.collectAsStateWithLifecycle()
 
     CompositionLocalProvider(
         LocalAppUiStyle provides uiStyle,
@@ -84,6 +92,7 @@ fun ProvideUiStyleLocals(content: @Composable () -> Unit) {
         LocalMaterialGlassPalette provides materialGlassPalette,
         LocalMaterialGlassMorph provides materialGlassMorph,
         LocalMaterialGlassGooey provides materialGlassGooey,
+        LocalMaterialGlassArtworkSeed provides artworkSeed,
         content = content,
     )
 }
@@ -106,7 +115,10 @@ fun rememberMaterialGlassColors(
     palette: MaterialGlassPalette = LocalMaterialGlassPalette.current,
     darkTheme: Boolean = MaterialTheme.colorScheme.surface.luminance() < 0.5f,
 ): MaterialGlassColors {
-    val target = remember(palette, darkTheme) { materialGlassColorsFor(palette, darkTheme) }
+    val artworkSeed = LocalMaterialGlassArtworkSeed.current
+    val target = remember(palette, darkTheme, artworkSeed) {
+        materialGlassColorsFor(palette, darkTheme, artworkSeed)
+    }
     val container by animateColorAsState(target.containerColor, tween(320), label = "mgContainer")
     val onContainer by animateColorAsState(target.onContainerColor, tween(320), label = "mgOnContainer")
     val accent by animateColorAsState(target.accentColor, tween(320), label = "mgAccent")
@@ -124,115 +136,16 @@ fun rememberMaterialGlassColors(
 internal fun materialGlassColorsFor(
     palette: MaterialGlassPalette,
     darkTheme: Boolean,
-): MaterialGlassColors = when (palette) {
-    MaterialGlassPalette.DYNAMIC_ARTWORK,
-    MaterialGlassPalette.EXPRESSIVE_LAVENDER -> if (darkTheme) {
-        MaterialGlassColors(
-            containerColor = Color(0xFF4F378B),
-            onContainerColor = Color(0xFFEADDFF),
-            accentColor = Color(0xFFD0BCFF),
-            onAccentColor = Color(0xFF381E72),
-            rimColor = Color(0xFFEADDFF),
-        )
-    } else {
-        MaterialGlassColors(
-            containerColor = Color(0xFFEADDFF),
-            onContainerColor = Color(0xFF21005D),
-            accentColor = Color(0xFF6750A4),
-            onAccentColor = Color.White,
-            rimColor = Color(0xFF6750A4),
-        )
-    }
-
-    MaterialGlassPalette.OCEAN_CYAN -> if (darkTheme) {
-        MaterialGlassColors(
-            containerColor = Color(0xFF004F4F),
-            onContainerColor = Color(0xFF9EF2F1),
-            accentColor = Color(0xFF80D5D4),
-            onAccentColor = Color(0xFF003737),
-            rimColor = Color(0xFFA6F7F6),
-        )
-    } else {
-        MaterialGlassColors(
-            containerColor = Color(0xFFC2F0EF),
-            onContainerColor = Color(0xFF002020),
-            accentColor = Color(0xFF006A6A),
-            onAccentColor = Color.White,
-            rimColor = Color(0xFF006A6A),
-        )
-    }
-
-    MaterialGlassPalette.ROSE_QUARTZ -> if (darkTheme) {
-        MaterialGlassColors(
-            containerColor = Color(0xFF7D2948),
-            onContainerColor = Color(0xFFFFD9E2),
-            accentColor = Color(0xFFFFB1C8),
-            onAccentColor = Color(0xFF5E1132),
-            rimColor = Color(0xFFFFDCE5),
-        )
-    } else {
-        MaterialGlassColors(
-            containerColor = Color(0xFFFFD9E2),
-            onContainerColor = Color(0xFF3E001D),
-            accentColor = Color(0xFF984061),
-            onAccentColor = Color.White,
-            rimColor = Color(0xFF984061),
-        )
-    }
-
-    MaterialGlassPalette.FOREST_MINT -> if (darkTheme) {
-        MaterialGlassColors(
-            containerColor = Color(0xFF145234),
-            onContainerColor = Color(0xFFADF4CA),
-            accentColor = Color(0xFF91D7AF),
-            onAccentColor = Color(0xFF00391F),
-            rimColor = Color(0xFFBBF7D4),
-        )
-    } else {
-        MaterialGlassColors(
-            containerColor = Color(0xFFC5F7DA),
-            onContainerColor = Color(0xFF002110),
-            accentColor = Color(0xFF2B6B46),
-            onAccentColor = Color.White,
-            rimColor = Color(0xFF2B6B46),
-        )
-    }
-
-    MaterialGlassPalette.AMBER_GOLD -> if (darkTheme) {
-        MaterialGlassColors(
-            containerColor = Color(0xFF633F00),
-            onContainerColor = Color(0xFFFFDDB3),
-            accentColor = Color(0xFFFBB954),
-            onAccentColor = Color(0xFF452B00),
-            rimColor = Color(0xFFFFE4BE),
-        )
-    } else {
-        MaterialGlassColors(
-            containerColor = Color(0xFFFFE2B8),
-            onContainerColor = Color(0xFF291800),
-            accentColor = Color(0xFF825500),
-            onAccentColor = Color.White,
-            rimColor = Color(0xFF825500),
-        )
-    }
-
-    MaterialGlassPalette.MONOCHROME -> if (darkTheme) {
-        MaterialGlassColors(
-            containerColor = Color(0xFF3A3A3E),
-            onContainerColor = Color(0xFFF4F4F6),
-            accentColor = Color(0xFFE5E5EA),
-            onAccentColor = Color(0xFF141416),
-            rimColor = Color.White,
-        )
-    } else {
-        MaterialGlassColors(
-            containerColor = Color(0xFFEAEAEF),
-            onContainerColor = Color(0xFF161618),
-            accentColor = Color(0xFF2C2C30),
-            onAccentColor = Color.White,
-            rimColor = Color(0xFF3A3A3E),
-        )
-    }
+    artworkSeed: Pair<Int, Int>? = null,
+): MaterialGlassColors {
+    val roles = materialGlassPresetTonalRoles(palette, darkTheme, artworkSeed)
+    return MaterialGlassColors(
+        containerColor = Color(roles.containerArgb),
+        onContainerColor = Color(roles.onContainerArgb),
+        accentColor = Color(roles.accentArgb),
+        onAccentColor = Color(roles.onAccentArgb),
+        rimColor = Color(roles.rimArgb),
+    )
 }
 
 /**

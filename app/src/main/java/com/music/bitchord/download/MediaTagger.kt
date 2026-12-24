@@ -231,9 +231,10 @@ object MediaTagger {
         extension: String,
         lyrics: LyricsTag.Embeddable? = null,
         artwork: Artwork? = null,
+        trackMeta: String? = null,
     ) {
         if (!carriesTags(extension)) return
-        taggingLock.withLock { embedNow(context, uri, track, extension, lyrics, artwork) }
+        taggingLock.withLock { embedNow(context, uri, track, extension, lyrics, artwork, trackMeta) }
     }
 
     private fun embedNow(
@@ -243,6 +244,7 @@ object MediaTagger {
         extension: String,
         lyrics: LyricsTag.Embeddable?,
         artwork: Artwork?,
+        trackMeta: String? = null,
     ) {
         // The portable field and this app's own. Split here rather than inside
         // each tagger so all three agree on which string goes where.
@@ -252,7 +254,7 @@ object MediaTagger {
         // FLAC is the format worth not doing in memory, and the only one that
         // can be done any other way — see [tagFlacStreaming].
         if (extension == "flac" &&
-            tagFlacStreaming(context, uri, track, plain, words, artwork)
+            tagFlacStreaming(context, uri, track, plain, words, artwork, trackMeta)
         ) {
             return
         }
@@ -272,6 +274,7 @@ object MediaTagger {
                     artwork?.bytes,
                     coverIsPng = false,
                     wordLyrics = words,
+                    trackMeta = trackMeta,
                 )
                 "flac" -> FlacTagger.tag(
                     original,
@@ -282,6 +285,7 @@ object MediaTagger {
                     artwork?.bytes,
                     artwork?.mime ?: "image/jpeg",
                     wordLyrics = words,
+                    trackMeta = trackMeta,
                 )
                 else -> WebmTagger.tag(
                     original,
@@ -292,6 +296,7 @@ object MediaTagger {
                     artwork?.bytes,
                     artwork?.mime ?: "image/jpeg",
                     wordLyrics = words,
+                    trackMeta = trackMeta,
                 )
             }
         }.onFailure {
@@ -345,6 +350,7 @@ object MediaTagger {
         lyrics: String?,
         wordLyrics: String?,
         artwork: Artwork?,
+        trackMeta: String? = null,
     ): Boolean {
         val head = readPrefix(context, uri, FLAC_HEAD_BYTES) ?: return false
         // Short of the cap means the read hit the end of the file, so this *is*
@@ -360,6 +366,7 @@ object MediaTagger {
             artwork?.bytes,
             artwork?.mime ?: "image/jpeg",
             wordLyrics = wordLyrics,
+            trackMeta = trackMeta,
         ) ?: return wholeFile
 
         val temp = File(context.cacheDir, "tagging-${track.videoId.hashCode()}-${System.nanoTime()}.flac")

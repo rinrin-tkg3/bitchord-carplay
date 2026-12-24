@@ -116,7 +116,10 @@ object AutoDownloadManager {
             }
         }
 
-        val validSet = savedSet.filter { id -> Downloads.verifiedSavedUri(id) != null }.toSet()
+        val validSet = savedSet.filter { id ->
+            Downloads.verifiedSavedUri(id) != null ||
+                Downloads.isPendingRestoreAutoDownload(id)
+        }.toSet()
         _autoDownloadedIds.value = validSet
         if (validSet.size != savedSet.size) {
             prefs.edit().putStringSet(KEY_AUTO_DOWNLOADED_IDS, validSet).apply()
@@ -393,6 +396,44 @@ object AutoDownloadManager {
                     .apply()
             }
         }
+    }
+
+    internal fun exportBackupIds(): Pair<List<String>, List<String>> =
+        _autoDownloadedIds.value.toList().sorted() to lastTargetIds.toList().sorted()
+
+    internal fun markRestoredAutoIds(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val clean = ids.filter { it.isNotBlank() }
+        if (clean.isEmpty()) return
+        val updated = _autoDownloadedIds.value + clean
+        if (updated != _autoDownloadedIds.value) {
+            _autoDownloadedIds.value = updated
+            appContext?.let { ctx ->
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putStringSet(KEY_AUTO_DOWNLOADED_IDS, updated)
+                    .apply()
+            }
+        }
+    }
+
+    internal fun restoreFromBackup(
+        context: Context?,
+        autoIds: Collection<String>,
+        targetIds: Collection<String>,
+    ) {
+        val cleanAuto = autoIds.filter { it.isNotBlank() }.toSet()
+        val cleanTargets = targetIds.filter { it.isNotBlank() }
+        lastTargetIds.clear()
+        lastTargetIds.addAll(cleanTargets)
+        val updatedAuto = (_autoDownloadedIds.value + cleanAuto)
+        _autoDownloadedIds.value = updatedAuto
+        val ctx = context ?: appContext
+        ctx?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putStringSet(KEY_AUTO_DOWNLOADED_IDS, updatedAuto)
+            ?.putStringSet(KEY_LAST_TARGET_IDS, lastTargetIds.toSet())
+            ?.apply()
     }
 
     fun markQueued(videoId: String) {

@@ -25,8 +25,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import com.music.bitchord.data.settings.materialGlassPresetTonalRoles
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -63,6 +65,8 @@ import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.roundToInt
 
+internal val LocalPlayerArtworkTonalSeed = compositionLocalOf<Pair<Int, Int>?> { null }
+
 @Immutable
 internal data class PlayerUiStyleState(
     val uiStyle: AppUiStyle,
@@ -89,9 +93,10 @@ internal fun rememberPlayerUiStyleState(): PlayerUiStyleState {
     val mgPalette by PlayerSettings.materialGlassPalette.collectAsStateWithLifecycle()
     val mgMorph by PlayerSettings.materialGlassMorph.collectAsStateWithLifecycle()
     val mgGooey by PlayerSettings.materialGlassGooey.collectAsStateWithLifecycle()
+    val artworkSeed = LocalPlayerArtworkTonalSeed.current
 
     val (targetContainer, targetOnContainer, targetAccent, targetOnAccent, targetRim) =
-        remember(mgPalette) { playerMgColorsFor(mgPalette) }
+        remember(mgPalette, artworkSeed) { playerMgColorsFor(mgPalette, artworkSeed) }
 
     val mgContainer by animateColorAsState(targetContainer, tween(300), label = "playerMgContainer")
     val mgOnContainer by animateColorAsState(targetOnContainer, tween(300), label = "playerMgOnContainer")
@@ -126,49 +131,17 @@ private data class PlayerMgColors(
     val rim: Color,
 )
 
-private fun playerMgColorsFor(palette: MaterialGlassPalette): PlayerMgColors = when (palette) {
-    MaterialGlassPalette.DYNAMIC_ARTWORK,
-    MaterialGlassPalette.EXPRESSIVE_LAVENDER -> PlayerMgColors(
-        container = Color(0xFF4F378B),
-        onContainer = Color(0xFFEADDFF),
-        accent = Color(0xFFD0BCFF),
-        onAccent = Color(0xFF381E72),
-        rim = Color(0xFFEADDFF),
-    )
-    MaterialGlassPalette.OCEAN_CYAN -> PlayerMgColors(
-        container = Color(0xFF004F4F),
-        onContainer = Color(0xFF9EF2F1),
-        accent = Color(0xFF80D5D4),
-        onAccent = Color(0xFF003737),
-        rim = Color(0xFFA6F7F6),
-    )
-    MaterialGlassPalette.ROSE_QUARTZ -> PlayerMgColors(
-        container = Color(0xFF7D2948),
-        onContainer = Color(0xFFFFD9E2),
-        accent = Color(0xFFFFB1C8),
-        onAccent = Color(0xFF5E1132),
-        rim = Color(0xFFFFDCE5),
-    )
-    MaterialGlassPalette.FOREST_MINT -> PlayerMgColors(
-        container = Color(0xFF145234),
-        onContainer = Color(0xFFADF4CA),
-        accent = Color(0xFF91D7AF),
-        onAccent = Color(0xFF00391F),
-        rim = Color(0xFFBBF7D4),
-    )
-    MaterialGlassPalette.AMBER_GOLD -> PlayerMgColors(
-        container = Color(0xFF633F00),
-        onContainer = Color(0xFFFFDDB3),
-        accent = Color(0xFFFBB954),
-        onAccent = Color(0xFF452B00),
-        rim = Color(0xFFFFE4BE),
-    )
-    MaterialGlassPalette.MONOCHROME -> PlayerMgColors(
-        container = Color(0xFF3A3A3E),
-        onContainer = Color(0xFFF4F4F6),
-        accent = Color(0xFFE5E5EA),
-        onAccent = Color(0xFF141416),
-        rim = Color(0xFFFFFFFF),
+private fun playerMgColorsFor(
+    palette: MaterialGlassPalette,
+    artworkSeed: Pair<Int, Int>? = null,
+): PlayerMgColors {
+    val roles = materialGlassPresetTonalRoles(palette, darkTheme = true, artworkSeed = artworkSeed)
+    return PlayerMgColors(
+        container = Color(roles.containerArgb),
+        onContainer = Color(roles.onContainerArgb),
+        accent = Color(roles.accentArgb),
+        onAccent = Color(roles.onAccentArgb),
+        rim = Color(roles.rimArgb),
     )
 }
 

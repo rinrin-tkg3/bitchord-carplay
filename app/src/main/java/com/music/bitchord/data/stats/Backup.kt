@@ -5,6 +5,8 @@ import android.net.Uri
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.SearchHistory
+import com.music.bitchord.download.DownloadBackupSnapshot
+import com.music.bitchord.download.Downloads
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -96,6 +98,7 @@ object Backup {
                 PrefValue.of(value)?.let { key to it }
             }.toMap(),
             listening = buckets,
+            downloads = Downloads.exportBackupSnapshot(),
         )
         (if (pretty) json else compactJson).encodeToStream(BackupFile.serializer(), file, out)
         out.flush()
@@ -112,9 +115,14 @@ object Backup {
      */
     suspend fun importFrom(context: Context, source: Uri): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
-            context.contentResolver.openInputStream(source)
+            val summary = context.contentResolver.openInputStream(source)
                 ?.use { readFrom(it) }
                 ?: error("Couldn't open that file")
+            val report = Downloads.rescanAndRelinkDownloads(context)
+            summary.copy(
+                downloadsRelinked = report.totalLinked,
+                downloadsPending = report.pendingRedownload,
+            )
         }
     }
 
@@ -141,6 +149,7 @@ object Backup {
         // Shares AppSettings' preference file, so it has already been
         // overwritten by the line above — it just doesn't know yet.
         SearchHistory.reload()
+        file.downloads?.let { Downloads.restoreBackupSnapshot(it) }
         Summary(
             months = file.listening.size,
             settings = file.settings.size,
@@ -155,6 +164,8 @@ object Backup {
         val settings: Int,
         val from: String,
         val at: String,
+        val downloadsRelinked: Int = 0,
+        val downloadsPending: Int = 0,
     )
 
     private const val APP_TAG = "bitchord"
@@ -175,6 +186,7 @@ object Backup {
         val exportedAt: String = "",
         val settings: Map<String, PrefValue> = emptyMap(),
         val listening: List<StoredBucket> = emptyList(),
+        val downloads: DownloadBackupSnapshot? = null,
     )
 
     /** One preference, with the type it has to be restored as. */

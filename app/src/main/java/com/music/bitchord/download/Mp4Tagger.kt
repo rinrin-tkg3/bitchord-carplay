@@ -54,6 +54,7 @@ object Mp4Tagger {
         coverIsPng: Boolean,
         /** The A2 form, kept beside [lyrics] rather than instead of it — see [freeformItem]. */
         wordLyrics: String? = null,
+        trackMeta: String? = null,
     ): ByteArray {
         val items = mutableListOf<ByteArray>()
         // © is iTunes's own "copyright" prefix for the four text atoms
@@ -68,6 +69,7 @@ object Mp4Tagger {
         // that show synced lyrics for an M4A actually read.
         if (!lyrics.isNullOrBlank()) items += textItem("©lyr", lyrics)
         if (!wordLyrics.isNullOrBlank()) items += freeformItem(WORD_LYRICS_FIELD, wordLyrics)
+        if (!trackMeta.isNullOrBlank()) items += freeformItem(BITCHORD_TRACK_META_FIELD, trackMeta)
         if (cover != null && cover.isNotEmpty()) items += coverItem(cover, coverIsPng)
         if (items.isEmpty()) return bytes
 

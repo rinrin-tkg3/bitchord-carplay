@@ -291,6 +291,11 @@ import com.music.bitchord.ui.components.FrostedTopBar
 import com.music.bitchord.ui.components.LastfmLoginAlert
 import com.music.bitchord.ui.components.LocalAppBackdrop
 import com.music.bitchord.ui.components.LocalLiquidGlassEnabled
+import androidx.compose.ui.graphics.toArgb
+import com.music.bitchord.data.settings.MaterialGlassPalette
+import com.music.bitchord.ui.components.MaterialGlassArtworkSeedStore
+import com.music.bitchord.ui.components.rememberRemoteArtworkUrl
+import com.music.bitchord.ui.theme.rememberArtworkTonalSeed
 import com.music.bitchord.ui.components.ProvideUiStyleLocals
 import com.music.bitchord.ui.components.backdrop.backdrops.LayerBackdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.layerBackdrop
@@ -1694,6 +1699,7 @@ private fun BitChordApp(
         )
         playFrom(songs, index, source)
     }
+    SyncMaterialGlassArtworkSeed(player.song)
     LaunchedEffect(player.song?.videoId) {
         if (optimisticVersionSong?.videoId == player.song?.videoId ||
             (optimisticVersionSong != null && player.song?.videoId != convertedAudioId && player.song?.videoId != convertedVideoId && player.song?.videoId != keepVideoId)
@@ -2312,13 +2318,19 @@ private fun BitChordApp(
                 .show()
         }
     }
+    LaunchedEffect(Unit) {
+        Downloads.relinkIfNeededOnLaunch(context)
+    }
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            viewModel.reloadLocalDetail("local:all")
-            viewModel.reloadLocalDetail("local:downloads")
-            viewModel.loadLibrarySongs()
+            scope.launch {
+                Downloads.rescanAndRelinkDownloads(context)
+                viewModel.reloadLocalDetail("local:all")
+                viewModel.reloadLocalDetail("local:downloads")
+                viewModel.loadLibrarySongs()
+            }
         } else {
             Toast.makeText(context, context.getString(R.string.storage_required_read), Toast.LENGTH_SHORT).show()
         }
@@ -6666,6 +6678,22 @@ private const val SNAPSHOT_RELEASE_DELAY_MS = 400L
 private object PlayerSheetShape : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline =
         Outline.Rectangle(Rect(0f, -size.height, size.width, size.height))
+}
+
+@Composable
+private fun SyncMaterialGlassArtworkSeed(song: Song?) {
+    val palette by AppSettings.materialGlassPalette.collectAsStateWithLifecycle()
+    val active = palette == MaterialGlassPalette.ARTWORK_ADAPTIVE
+    val artUrl = if (active) song?.let { rememberRemoteArtworkUrl(it) } else null
+    val tonalSeed = rememberArtworkTonalSeed(artUrl)
+    val seedPair = tonalSeed?.let { it.dominant.toArgb() to it.vibrant.toArgb() }
+    LaunchedEffect(active, artUrl, seedPair) {
+        if (!active || artUrl == null) {
+            MaterialGlassArtworkSeedStore.current.value = null
+        } else if (seedPair != null) {
+            MaterialGlassArtworkSeedStore.current.value = seedPair
+        }
+    }
 }
 
 private const val TAB_HOME = 0

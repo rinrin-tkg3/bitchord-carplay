@@ -49,6 +49,13 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import com.music.bitchord.data.LocalMediaRepository
+import com.music.bitchord.download.DownloadRecoveryCoordinator.mergeTagWithBackup
+import com.music.bitchord.download.DownloadRecoveryCoordinator.shouldForgetUnreadableUri
+import com.music.bitchord.download.DownloadRecoveryCoordinator.toRestorableSong
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -94,6 +101,8 @@ object Downloads {
     private const val KEY_SAVED_METADATA = "downloaded_tracks_metadata"
     private const val KEY_SAVED_COLLECTIONS = "downloaded_collections"
     private const val KEY_PENDING_JOBS = "pending_download_jobs_v1"
+    private const val KEY_PENDING_RESTORE = "pending_restore_downloads_v1"
+    private const val KEY_NEEDS_RELINK = "downloads_needs_relink_v1"
     private const val RECOVERY_WORK = "download-recovery"
     private const val RECOVERY_PERIODIC_WORK = "download-recovery-periodic"
 
@@ -102,6 +111,7 @@ object Downloads {
     private val serializer = MapSerializer(String.serializer(), String.serializer())
     private val metadataSerializer = MapSerializer(String.serializer(), SavedSongMetadata.serializer())
     private val collectionSerializer = MapSerializer(String.serializer(), SavedCollection.serializer())
+    private val pendingRestoreSerializer = ListSerializer(SavedSongMetadata.serializer())
 
     private val _active = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
     val active: StateFlow<Map<String, DownloadState>> = _active.asStateFlow()
@@ -137,9 +147,16 @@ object Downloads {
     val saved: StateFlow<Map<String, String>> = _saved.asStateFlow()
 
     private val _savedMetadata = MutableStateFlow<Map<String, SavedSongMetadata>>(emptyMap())
-    internal val savedMetadata: StateFlow<Map<String, SavedSongMetadata>> = _savedMetadata.asStateFlow()
+    val savedMetadata: StateFlow<Map<String, SavedSongMetadata>> = _savedMetadata.asStateFlow()
 
     private val _collections = MutableStateFlow<Map<String, SavedCollection>>(emptyMap())
+
+    private val _pendingRestoreTracks = MutableStateFlow<List<SavedSongMetadata>>(emptyList())
+    val pendingRestoreTracks: StateFlow<List<SavedSongMetadata>> = _pendingRestoreTracks.asStateFlow()
+
+    private val relinkMutex = Mutex()
+    @Volatile
+    private var initialDiskScanAttempted = false
 
     /**
      * The releases that were downloaded *as* releases, by the id they were asked
@@ -198,6 +215,9 @@ object Downloads {
         _collections.value = runCatching {
             json.decodeFromString(collectionSerializer, prefs.getString(KEY_SAVED_COLLECTIONS, null) ?: "{}")
         }.getOrDefault(emptyMap())
+        _pendingRestoreTracks.value = runCatching {
+            json.decodeFromString(pendingRestoreSerializer, prefs.getString(KEY_PENDING_RESTORE, null) ?: "[]")
+        }.getOrDefault(emptyList())
 
         val restored = DownloadJobCodec.decode(prefs.getString(KEY_PENDING_JOBS, null))
         if (restored.isNotEmpty()) {
@@ -919,8 +939,7 @@ object Downloads {
         // is both, and an album page's rows are neither.
         val album = fetched.albumName?.takeIf { it.isNotBlank() }
             ?: asked.albumName?.takeIf { it.isNotBlank() }
-        val isAuto = ids.any { AutoDownloadManager.isQueuedForAutoDownload(it) } ||
-            ids.any { id -> DownloadSession.state.value.items.any { it.videoId == id && it.from == "AutoDownload" } }
+        val isAuto = isAutoDownloadFor(asked, fetched)
         val resolvedLyricsSource = lyricsSource?.takeIf { it.isNotBlank() }
             ?: ids.firstNotNullOfOrNull { _savedMetadata.value[it]?.lyricsSource }
         val metaAsked = SavedSongMetadata(
@@ -955,7 +974,293 @@ object Downloads {
                 it + mapOf(asked.videoId to metaAsked, fetched.videoId to metaFetched)
             },
         )
+        removeFromPendingRestore(ids)
         AutoDownloadManager.onDownloadCompleted(ids, wasAutoDownload = isAuto)
+    }
+
+    private fun isAutoDownloadFor(asked: Song, fetched: Song): Boolean {
+        val ids = setOf(asked.videoId, fetched.videoId)
+        val wasPendingAuto = ids.any { id ->
+            _pendingRestoreTracks.value.any { it.videoId == id && it.isAutoDownloaded }
+        }
+        return wasPendingAuto ||
+            ids.any { AutoDownloadManager.isQueuedForAutoDownload(it) } ||
+            ids.any { id -> DownloadSession.state.value.items.any { it.videoId == id && it.from == "AutoDownload" } }
+    }
+
+    internal fun isPendingRestoreAutoDownload(videoId: String): Boolean =
+        _pendingRestoreTracks.value.any { it.videoId == videoId && it.isAutoDownloaded }
+
+    private fun setPendingRestoreTracks(items: List<SavedSongMetadata>) {
+        val deduped = items.distinctBy { it.videoId }
+        _pendingRestoreTracks.value = deduped
+        if (::prefs.isInitialized) {
+            synchronized(recordLock) {
+                prefs.edit()
+                    .putString(KEY_PENDING_RESTORE, json.encodeToString(pendingRestoreSerializer, deduped))
+                    .apply()
+            }
+        }
+    }
+
+    private fun removeFromPendingRestore(videoIds: Collection<String>) {
+        if (videoIds.isEmpty() || _pendingRestoreTracks.value.isEmpty()) return
+        val idSet = videoIds.toSet()
+        val updated = _pendingRestoreTracks.value.filterNot { it.videoId in idSet }
+        if (updated.size != _pendingRestoreTracks.value.size) {
+            setPendingRestoreTracks(updated)
+        }
+    }
+
+    internal fun exportBackupSnapshot(): DownloadBackupSnapshot {
+        val (autoIds, targetIds) = AutoDownloadManager.exportBackupIds()
+        return DownloadBackupSnapshot(
+            saved = _saved.value,
+            metadata = _savedMetadata.value,
+            collections = _collections.value,
+            autoDownloadedIds = autoIds,
+            autoTargetIds = targetIds,
+            pendingRestore = _pendingRestoreTracks.value,
+        )
+    }
+
+    internal fun restoreBackupSnapshot(
+        snapshot: DownloadBackupSnapshot?,
+        context: Context? = null,
+    ) {
+        if (snapshot == null) return
+        if (snapshot.collections.isNotEmpty()) {
+            recordCollections { current ->
+                val merged = current.toMutableMap()
+                snapshot.collections.forEach { (id, col) ->
+                    val existing = merged[id]
+                    merged[id] = if (existing == null) {
+                        col
+                    } else {
+                        existing.copy(
+                            videoIds = (existing.videoIds + col.videoIds).distinct(),
+                            thumbnailUrl = existing.thumbnailUrl ?: col.thumbnailUrl,
+                        )
+                    }
+                }
+                merged
+            }
+        }
+        if (snapshot.saved.isNotEmpty() || snapshot.metadata.isNotEmpty()) {
+            record(
+                saved = { current -> snapshot.saved + current },
+                meta = { current -> snapshot.metadata + current },
+            )
+        }
+        if (snapshot.pendingRestore.isNotEmpty()) {
+            val activeIds = _saved.value.keys
+            val mergedPending = (_pendingRestoreTracks.value + snapshot.pendingRestore)
+                .filterNot { it.videoId in activeIds }
+            setPendingRestoreTracks(mergedPending)
+        }
+        AutoDownloadManager.restoreFromBackup(
+            context = context ?: appContext,
+            autoIds = snapshot.autoDownloadedIds,
+            targetIds = snapshot.autoTargetIds,
+        )
+        if (::prefs.isInitialized) {
+            prefs.edit().putBoolean(KEY_NEEDS_RELINK, true).apply()
+        }
+        initialDiskScanAttempted = false
+    }
+
+    /**
+     * Scans `Music/BitChord` (when storage permission is granted) and private
+     * downloads to recover [SavedSongMetadata], `DL`/`Auto` badges, and lyric
+     * sources from embedded `BITCHORD_TRACK_META` tags and backup records.
+     */
+    internal suspend fun rescanAndRelinkDownloads(context: Context): DownloadRelinkReport =
+        withContext(Dispatchers.IO) {
+            relinkMutex.withLock {
+                val hasPerm = LocalMediaRepository.hasStoragePermission(context)
+                val currentSaved = _saved.value
+                val currentMeta = _savedMetadata.value
+                val currentPending = _pendingRestoreTracks.value
+
+                val validSaved = LinkedHashMap<String, String>()
+                val validMeta = LinkedHashMap<String, SavedSongMetadata>()
+                val validUris = HashSet<String>()
+                val awaitingPermSaved = LinkedHashMap<String, String>()
+                val awaitingPermMeta = LinkedHashMap<String, SavedSongMetadata>()
+                val orphansById = LinkedHashMap<String, SavedSongMetadata>()
+                val aliasesByOldUri = LinkedHashMap<String, MutableSet<String>>()
+
+                currentSaved.forEach { (vid, uriStr) ->
+                    aliasesByOldUri.getOrPut(uriStr) { LinkedHashSet() }.add(vid)
+                }
+
+                // 1. Validate existing recorded entries without dropping permission-gated content:// rows
+                for ((vid, meta) in currentMeta) {
+                    val uriStr = currentSaved[vid] ?: meta.uri
+                    val uri = uriStr.toUri()
+                    if (DownloadStore.exists(context, uri)) {
+                        validSaved[vid] = uriStr
+                        validMeta[vid] = meta.copy(uri = uriStr)
+                        validUris.add(uriStr)
+                    } else if (!shouldForgetUnreadableUri(uri, hasPerm)) {
+                        awaitingPermSaved[vid] = uriStr
+                        awaitingPermMeta[vid] = meta
+                    } else {
+                        orphansById[vid] = meta
+                    }
+                }
+                for (pendingMeta in currentPending) {
+                    if (pendingMeta.videoId !in validMeta && pendingMeta.videoId !in awaitingPermMeta) {
+                        orphansById.putIfAbsent(pendingMeta.videoId, pendingMeta)
+                    }
+                }
+
+                // Preserve alias IDs pointing to valid/awaiting URIs
+                for ((vid, uriStr) in currentSaved) {
+                    if (uriStr in validUris) validSaved[vid] = uriStr
+                    else if (vid in awaitingPermSaved) awaitingPermSaved[vid] = uriStr
+                }
+
+                val existingValidCount = validMeta.values.distinctBy { it.uri }.size
+
+                // 2. Scan disk for unmapped BitChord audio files
+                val diskCandidates = DownloadRecoveryCoordinator.collectDiskCandidates(context, validUris)
+                var matchedFromBackup = 0
+                var discoveredFromTags = 0
+                val consumedOrphanUris = HashSet<String>()
+                val unmatchedCandidates = ArrayList<DownloadRecoveryCoordinator.DiskCandidate>()
+
+                // 3. First pass: explicit BitChord embedded identity tag (survives uninstall even without backup)
+                for (candidate in diskCandidates) {
+                    val tag = candidate.tag
+                    if (tag == null) {
+                        unmatchedCandidates += candidate
+                        continue
+                    }
+                    val backupMeta = orphansById[tag.videoId]
+                        ?: awaitingPermMeta[tag.videoId]
+                        ?: currentMeta[tag.videoId]
+                    val restored = mergeTagWithBackup(candidate.song, candidate.uriString, tag, backupMeta)
+                    validMeta[tag.videoId] = restored
+                    validSaved[tag.videoId] = candidate.uriString
+                    validUris.add(candidate.uriString)
+                    backupMeta?.uri?.let { oldUri ->
+                        consumedOrphanUris.add(oldUri)
+                        aliasesByOldUri[oldUri]?.forEach { aliasId ->
+                            validSaved[aliasId] = candidate.uriString
+                            val aliasMeta = orphansById.remove(aliasId) ?: awaitingPermMeta.remove(aliasId)
+                            if (aliasMeta != null) {
+                                validMeta[aliasId] = aliasMeta.copy(
+                                    uri = candidate.uriString,
+                                    isAutoDownloaded = aliasMeta.isAutoDownloaded || restored.isAutoDownloaded,
+                                    lyricsSource = restored.lyricsSource ?: aliasMeta.lyricsSource,
+                                )
+                            }
+                        }
+                    }
+                    val wasOrphanOrAwaiting = orphansById.remove(tag.videoId) != null ||
+                        awaitingPermMeta.remove(tag.videoId) != null
+                    awaitingPermSaved.remove(tag.videoId)
+                    if (wasOrphanOrAwaiting) matchedFromBackup++ else discoveredFromTags++
+                }
+
+                // 4. Second pass: match untagged legacy files against remaining backup/awaiting metadata
+                val remainingPool = LinkedHashMap<String, SavedSongMetadata>().apply {
+                    putAll(orphansById)
+                    putAll(awaitingPermMeta)
+                }
+                for (candidate in unmatchedCandidates) {
+                    val hit = DownloadRecoveryCoordinator.matchLegacyCandidate(
+                        candidate.song,
+                        candidate.uriString,
+                        remainingPool.values,
+                    ) ?: continue
+                    val updated = hit.copy(
+                        uri = candidate.uriString,
+                        thumbnailUrl = candidate.song.thumbnailUrl ?: hit.thumbnailUrl,
+                        albumName = hit.albumName ?: candidate.song.albumName,
+                        durationText = hit.durationText ?: candidate.song.durationText,
+                    )
+                    validMeta[hit.videoId] = updated
+                    validSaved[hit.videoId] = candidate.uriString
+                    validUris.add(candidate.uriString)
+                    consumedOrphanUris.add(hit.uri)
+                    aliasesByOldUri[hit.uri]?.forEach { aliasId ->
+                        validSaved[aliasId] = candidate.uriString
+                        val aliasMeta = remainingPool.remove(aliasId)
+                        orphansById.remove(aliasId)
+                        awaitingPermMeta.remove(aliasId)
+                        awaitingPermSaved.remove(aliasId)
+                        if (aliasMeta != null) {
+                            validMeta[aliasId] = aliasMeta.copy(uri = candidate.uriString)
+                        }
+                    }
+                    remainingPool.remove(hit.videoId)
+                    orphansById.remove(hit.videoId)
+                    awaitingPermMeta.remove(hit.videoId)
+                    awaitingPermSaved.remove(hit.videoId)
+                    matchedFromBackup++
+                }
+
+                // Remove remaining aliases referencing consumed URIs from orphan pool
+                orphansById.entries.removeAll { it.value.uri in consumedOrphanUris }
+
+                // 5. Persist active vs awaiting vs missing (pending re-download)
+                val finalSaved = LinkedHashMap<String, String>(validSaved).apply { putAll(awaitingPermSaved) }
+                val finalMeta = LinkedHashMap<String, SavedSongMetadata>(validMeta).apply { putAll(awaitingPermMeta) }
+                val missingList = orphansById.values
+                    .filter { it.videoId !in finalMeta }
+                    .distinctBy { it.videoId }
+
+                record(
+                    saved = { finalSaved },
+                    meta = { finalMeta },
+                )
+                setPendingRestoreTracks(missingList)
+
+                val recoveredAutoIds = buildSet {
+                    finalMeta.values.filter { it.isAutoDownloaded }.mapTo(this) { it.videoId }
+                    finalMeta.values.filter { it.isAutoDownloaded }.forEach { m ->
+                        aliasesByOldUri[m.uri]?.let { addAll(it) }
+                    }
+                    missingList.filter { it.isAutoDownloaded }.mapTo(this) { it.videoId }
+                }
+                if (recoveredAutoIds.isNotEmpty()) {
+                    AutoDownloadManager.markRestoredAutoIds(recoveredAutoIds)
+                }
+
+                if (::prefs.isInitialized && awaitingPermMeta.isEmpty()) {
+                    prefs.edit().putBoolean(KEY_NEEDS_RELINK, false).apply()
+                }
+                initialDiskScanAttempted = true
+                DownloadRelinkReport(
+                    existingValid = existingValidCount,
+                    matchedFromBackup = matchedFromBackup,
+                    discoveredFromTags = discoveredFromTags,
+                    pendingRedownload = missingList.size,
+                    awaitingPermission = awaitingPermMeta.size,
+                )
+            }
+        }
+
+    internal suspend fun relinkIfNeededOnLaunch(context: Context) {
+        val needsRelink = ::prefs.isInitialized && prefs.getBoolean(KEY_NEEDS_RELINK, false)
+        val hasPerm = LocalMediaRepository.hasStoragePermission(context)
+        if (!needsRelink && (initialDiskScanAttempted || !hasPerm)) return
+        rescanAndRelinkDownloads(context)
+    }
+
+    internal fun enqueuePendingRestoreDownloads(context: Context): Int {
+        val missing = _pendingRestoreTracks.value
+        if (missing.isEmpty()) return 0
+        missing.forEach { meta ->
+            enqueue(context, meta.toRestorableSong(), from = "Restore")
+        }
+        return missing.size
+    }
+
+    internal fun dismissPendingRestoreDownloads() {
+        setPendingRestoreTracks(emptyList())
     }
 
     /** Lyrics provider label recorded when [videoId] (or a track sharing [uri]) was downloaded, if known. */
@@ -1044,6 +1349,8 @@ object Downloads {
 
     /** Returns all downloaded songs whose files still exist on disk. */
     suspend fun getDownloadedSongs(context: Context): List<Song> = withContext(Dispatchers.IO) {
+        relinkIfNeededOnLaunch(context)
+        val hasPerm = LocalMediaRepository.hasStoragePermission(context)
         val metaMap = _savedMetadata.value
         val result = mutableListOf<Song>()
         val seenUris = mutableSetOf<String>()
@@ -1087,10 +1394,9 @@ object Downloads {
                         localDateModifiedSeconds = dateModifiedSeconds,
                     )
                 )
-            } else {
-                // Clear every id for the shared file. Leaving its second alias
-                // behind would make a later menu claim the missing download
-                // still exists.
+            } else if (shouldForgetUnreadableUri(uri, hasPerm)) {
+                // Clear every id for the shared file once we actually had permission
+                // to verify the folder and confirmed the file is gone.
                 metaMap.filterValues { it.uri == meta.uri }.keys.forEach(::forget)
             }
         }
@@ -1131,15 +1437,18 @@ object Downloads {
             val metadataByUri = metadata.values.associateBy { it.uri }
             val seenUris = HashSet<String>()
 
+            val hasPerm = LocalMediaRepository.hasStoragePermission(context)
             record.videoIds.mapNotNull { videoId ->
                 val uriString = saved[videoId] ?: metadata[videoId]?.uri ?: return@mapNotNull null
                 if (!seenUris.add(uriString)) return@mapNotNull null
                 val uri = uriString.toUri()
                 if (!DownloadStore.exists(context, uri)) {
-                    // Both a video id and its catalogue replacement can name
-                    // this file. Prune every alias now that the one disk check
-                    // has established that the shared file is gone.
-                    saved.filterValues { it == uriString }.keys.forEach(::forget)
+                    if (shouldForgetUnreadableUri(uri, hasPerm)) {
+                        // Both a video id and its catalogue replacement can name
+                        // this file. Prune every alias now that the one disk check
+                        // has established that the shared file is gone.
+                        saved.filterValues { it == uriString }.keys.forEach(::forget)
+                    }
                     return@mapNotNull null
                 }
 
@@ -1592,6 +1901,7 @@ object Downloads {
                         val words = lyrics?.await()
                         val cover = artwork?.await()
                         val artworkUri = MediaTagger.persistArtwork(context, track.thumbnailUrl, cover)
+                        val isAuto = isAutoDownloadFor(song, track)
                         if (transcoded && tmpM4a.exists() && tmpM4a.length() > 1024L) {
                             _active.update { it + (id to DownloadState.Running(0.95f)) }
                             DownloadSession.running(id, 0.95f)
@@ -1600,7 +1910,14 @@ object Downloads {
                             destination.openStream().use { out ->
                                 tmpM4a.inputStream().use { it.copyTo(out) }
                             }
-                            MediaTagger.embed(context, destination.tagUri, track, "m4a", words, cover)
+                            val trackMeta = DownloadTrackTag.buildForTrack(
+                                asked = song,
+                                fetched = track,
+                                isAutoDownloaded = isAuto,
+                                downloadFormat = "256kbps AAC",
+                                lyricsSource = words?.source?.label,
+                            )
+                            MediaTagger.embed(context, destination.tagUri, track, "m4a", words, cover, trackMeta)
                             val savedUri = destination.commit()
                             pending = null
                             remember(song, track, savedUri, "256kbps AAC", artworkUri, lyricsSource = words?.source?.label)
@@ -1616,7 +1933,14 @@ object Downloads {
                             destination.openStream().use { out ->
                                 tmpWebm.inputStream().use { it.copyTo(out) }
                             }
-                            MediaTagger.embed(context, destination.tagUri, track, "webm", words, cover)
+                            val trackMeta = DownloadTrackTag.buildForTrack(
+                                asked = song,
+                                fetched = track,
+                                isAutoDownloaded = isAuto,
+                                downloadFormat = route.downloadFormat,
+                                lyricsSource = words?.source?.label,
+                            )
+                            MediaTagger.embed(context, destination.tagUri, track, "webm", words, cover, trackMeta)
                             val savedUri = destination.commit()
                             pending = null
                             remember(song, track, savedUri, route.downloadFormat, artworkUri, lyricsSource = words?.source?.label)
@@ -1655,9 +1979,16 @@ object Downloads {
                 }
                 val words = lyrics?.await()
                 val cover = artwork?.await()
+                val trackMeta = DownloadTrackTag.buildForTrack(
+                    asked = song,
+                    fetched = track,
+                    isAutoDownloaded = isAutoDownloadFor(song, track),
+                    downloadFormat = route.downloadFormat,
+                    lyricsSource = words?.source?.label,
+                )
                 // Publish only after metadata is part of the file. This keeps
                 // concurrent album workers from exposing untagged tracks.
-                MediaTagger.embed(context, destination.tagUri, track, route.extension, words, cover)
+                MediaTagger.embed(context, destination.tagUri, track, route.extension, words, cover, trackMeta)
                 val artworkUri = MediaTagger.persistArtwork(context, track.thumbnailUrl, cover)
                 val savedUri = destination.commit()
                 pending = null
@@ -2244,7 +2575,7 @@ internal fun isOwnedDownload(videoId: String, uri: String, saved: Map<String, St
     saved[videoId] == uri
 
 @kotlinx.serialization.Serializable
-internal data class SavedSongMetadata(
+data class SavedSongMetadata(
     val videoId: String,
     val title: String,
     val artist: String,

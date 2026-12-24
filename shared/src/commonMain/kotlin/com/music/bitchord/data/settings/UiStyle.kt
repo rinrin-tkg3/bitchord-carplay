@@ -1,6 +1,9 @@
 package com.music.bitchord.data.settings
 
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -63,12 +66,256 @@ enum class GlassHqTint(val label: String, val argb: Long) {
 /** Tonal color seed presets for [AppUiStyle.MATERIAL_GLASS] inspired by M3 Expressive + Material Kolor. */
 enum class MaterialGlassPalette(val label: String, val subtitle: String, val seedArgb: Long?) {
     DYNAMIC_ARTWORK("テーマ連動", "現在のテーマに合わせた自然なトナルシェード", null),
+    ARTWORK_ADAPTIVE("サムネ連動 (背景調和)", "再生中の曲ジャケット色から背景になじむガラスを配色", null),
     EXPRESSIVE_LAVENDER("ラベンダー", "Material Glass 公式風の柔らかい藤色トーン", 0xFF6750A4L),
     OCEAN_CYAN("オーシャン", "クリアなシアン〜ティール系", 0xFF006A6AL),
     ROSE_QUARTZ("ローズ", "温かみのあるピンク〜コーラル系", 0xFF984061L),
     FOREST_MINT("ミント", "落ち着いたセージ・ミントグリーン系", 0xFF2B6B46L),
     AMBER_GOLD("アンバー", "明るいゴールド〜キャメル系", 0xFF825500L),
     MONOCHROME("モノクロ", "彩度を抑えたシンプルなモノクロガラス", 0xFF5E5E62L),
+}
+
+/** Platform-neutral M3 Expressive tonal palette role values (ARGB ints). */
+data class MaterialGlassTonalRoles(
+    val containerArgb: Int,
+    val onContainerArgb: Int,
+    val accentArgb: Int,
+    val onAccentArgb: Int,
+    val rimArgb: Int,
+)
+
+/**
+ * Generates background-harmonizing Material Glass tonal roles directly from a
+ * track artwork's [dominantArgb] (for resting glass wash) and [vibrantArgb]
+ * (for active accent pills / play button), preserving high text contrast.
+ */
+fun materialGlassTonalRolesFromArtwork(
+    dominantArgb: Int,
+    vibrantArgb: Int,
+    darkTheme: Boolean,
+): MaterialGlassTonalRoles {
+    val (domH, domS, _) = argbToHsl(dominantArgb)
+    val (vibH, vibS, _) = argbToHsl(vibrantArgb)
+    val domNeutral = domS < 0.10f
+    val vibNeutral = vibS < 0.10f
+    val useAccentHueForContainer = domNeutral && !vibNeutral
+    val containerHue = if (useAccentHueForContainer) vibH else domH
+    val accentHue = if (vibNeutral && !domNeutral) domH else vibH
+
+    return if (darkTheme) {
+        val cSat = when {
+            domNeutral && vibNeutral -> domS.coerceAtMost(0.06f)
+            useAccentHueForContainer -> 0.24f
+            else -> domS.coerceIn(0.24f, 0.56f)
+        }
+        val aSat = when {
+            domNeutral && vibNeutral -> vibS.coerceAtMost(0.06f)
+            vibNeutral -> domS.coerceIn(0.32f, 0.60f)
+            else -> vibS.coerceIn(0.46f, 0.84f)
+        }
+        MaterialGlassTonalRoles(
+            containerArgb = hslToArgb(containerHue, cSat, 0.23f),
+            onContainerArgb = hslToArgb(containerHue, cSat.coerceAtMost(0.35f), 0.93f),
+            accentArgb = hslToArgb(accentHue, aSat, 0.74f),
+            onAccentArgb = hslToArgb(accentHue, aSat.coerceAtMost(0.55f), 0.14f),
+            rimArgb = hslToArgb(accentHue, (aSat * 0.65f).coerceAtMost(0.58f), 0.88f),
+        )
+    } else {
+        val cSat = when {
+            domNeutral && vibNeutral -> domS.coerceAtMost(0.06f)
+            useAccentHueForContainer -> 0.20f
+            else -> domS.coerceIn(0.18f, 0.46f)
+        }
+        val aSat = when {
+            domNeutral && vibNeutral -> vibS.coerceAtMost(0.06f)
+            vibNeutral -> domS.coerceIn(0.28f, 0.55f)
+            else -> vibS.coerceIn(0.42f, 0.76f)
+        }
+        MaterialGlassTonalRoles(
+            containerArgb = hslToArgb(containerHue, cSat, 0.89f),
+            onContainerArgb = hslToArgb(containerHue, cSat.coerceAtMost(0.50f), 0.14f),
+            accentArgb = hslToArgb(accentHue, aSat, 0.38f),
+            onAccentArgb = hslToArgb(accentHue, aSat.coerceAtMost(0.25f), 0.97f),
+            rimArgb = hslToArgb(containerHue, cSat.coerceAtMost(0.48f), 0.46f),
+        )
+    }
+}
+
+/** Shared static palette definitions used across both Android chrome and Multiplatform player UI. */
+fun materialGlassPresetTonalRoles(
+    palette: MaterialGlassPalette,
+    darkTheme: Boolean,
+    artworkSeed: Pair<Int, Int>? = null,
+): MaterialGlassTonalRoles = when (palette) {
+    MaterialGlassPalette.ARTWORK_ADAPTIVE -> {
+        if (artworkSeed != null) {
+            materialGlassTonalRolesFromArtwork(artworkSeed.first, artworkSeed.second, darkTheme)
+        } else if (darkTheme) {
+            MaterialGlassTonalRoles(
+                containerArgb = 0xFF334155.toInt(),
+                onContainerArgb = 0xFFE2E8F0.toInt(),
+                accentArgb = 0xFF93C5FD.toInt(),
+                onAccentArgb = 0xFF0F172A.toInt(),
+                rimArgb = 0xFFDBEAFE.toInt(),
+            )
+        } else {
+            MaterialGlassTonalRoles(
+                containerArgb = 0xFFDBEAFE.toInt(),
+                onContainerArgb = 0xFF0F172A.toInt(),
+                accentArgb = 0xFF2563EB.toInt(),
+                onAccentArgb = 0xFFFFFFFF.toInt(),
+                rimArgb = 0xFF2563EB.toInt(),
+            )
+        }
+    }
+
+    MaterialGlassPalette.DYNAMIC_ARTWORK,
+    MaterialGlassPalette.EXPRESSIVE_LAVENDER -> if (darkTheme) {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFF4F378B.toInt(),
+            onContainerArgb = 0xFFEADDFF.toInt(),
+            accentArgb = 0xFFD0BCFF.toInt(),
+            onAccentArgb = 0xFF381E72.toInt(),
+            rimArgb = 0xFFEADDFF.toInt(),
+        )
+    } else {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFFEADDFF.toInt(),
+            onContainerArgb = 0xFF21005D.toInt(),
+            accentArgb = 0xFF6750A4.toInt(),
+            onAccentArgb = 0xFFFFFFFF.toInt(),
+            rimArgb = 0xFF6750A4.toInt(),
+        )
+    }
+
+    MaterialGlassPalette.OCEAN_CYAN -> if (darkTheme) {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFF004F4F.toInt(),
+            onContainerArgb = 0xFF9EF2F1.toInt(),
+            accentArgb = 0xFF80D5D4.toInt(),
+            onAccentArgb = 0xFF003737.toInt(),
+            rimArgb = 0xFFA6F7F6.toInt(),
+        )
+    } else {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFFC2F0EF.toInt(),
+            onContainerArgb = 0xFF002020.toInt(),
+            accentArgb = 0xFF006A6A.toInt(),
+            onAccentArgb = 0xFFFFFFFF.toInt(),
+            rimArgb = 0xFF006A6A.toInt(),
+        )
+    }
+
+    MaterialGlassPalette.ROSE_QUARTZ -> if (darkTheme) {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFF7D2948.toInt(),
+            onContainerArgb = 0xFFFFD9E2.toInt(),
+            accentArgb = 0xFFFFB1C8.toInt(),
+            onAccentArgb = 0xFF5E1132.toInt(),
+            rimArgb = 0xFFFFDCE5.toInt(),
+        )
+    } else {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFFFFD9E2.toInt(),
+            onContainerArgb = 0xFF3E001D.toInt(),
+            accentArgb = 0xFF984061.toInt(),
+            onAccentArgb = 0xFFFFFFFF.toInt(),
+            rimArgb = 0xFF984061.toInt(),
+        )
+    }
+
+    MaterialGlassPalette.FOREST_MINT -> if (darkTheme) {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFF145234.toInt(),
+            onContainerArgb = 0xFFADF4CA.toInt(),
+            accentArgb = 0xFF91D7AF.toInt(),
+            onAccentArgb = 0xFF00391F.toInt(),
+            rimArgb = 0xFFBBF7D4.toInt(),
+        )
+    } else {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFFC5F7DA.toInt(),
+            onContainerArgb = 0xFF002110.toInt(),
+            accentArgb = 0xFF2B6B46.toInt(),
+            onAccentArgb = 0xFFFFFFFF.toInt(),
+            rimArgb = 0xFF2B6B46.toInt(),
+        )
+    }
+
+    MaterialGlassPalette.AMBER_GOLD -> if (darkTheme) {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFF633F00.toInt(),
+            onContainerArgb = 0xFFFFDDB3.toInt(),
+            accentArgb = 0xFFFBB954.toInt(),
+            onAccentArgb = 0xFF452B00.toInt(),
+            rimArgb = 0xFFFFE4BE.toInt(),
+        )
+    } else {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFFFFE2B8.toInt(),
+            onContainerArgb = 0xFF291800.toInt(),
+            accentArgb = 0xFF825500.toInt(),
+            onAccentArgb = 0xFFFFFFFF.toInt(),
+            rimArgb = 0xFF825500.toInt(),
+        )
+    }
+
+    MaterialGlassPalette.MONOCHROME -> if (darkTheme) {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFF3A3A3E.toInt(),
+            onContainerArgb = 0xFFF4F4F6.toInt(),
+            accentArgb = 0xFFE5E5EA.toInt(),
+            onAccentArgb = 0xFF141416.toInt(),
+            rimArgb = 0xFFFFFFFF.toInt(),
+        )
+    } else {
+        MaterialGlassTonalRoles(
+            containerArgb = 0xFFEAEAEF.toInt(),
+            onContainerArgb = 0xFF161618.toInt(),
+            accentArgb = 0xFF2C2C30.toInt(),
+            onAccentArgb = 0xFFFFFFFF.toInt(),
+            rimArgb = 0xFF3A3A3E.toInt(),
+        )
+    }
+}
+
+private fun argbToHsl(argb: Int): Triple<Float, Float, Float> {
+    val r = ((argb shr 16) and 0xFF) / 255f
+    val g = ((argb shr 8) and 0xFF) / 255f
+    val b = (argb and 0xFF) / 255f
+    val maxVal = max(r, max(g, b))
+    val minVal = min(r, min(g, b))
+    val l = (maxVal + minVal) * 0.5f
+    if (maxVal == minVal) return Triple(0f, 0f, l)
+    val d = maxVal - minVal
+    val s = if (l > 0.5f) d / (2f - maxVal - minVal) else d / (maxVal + minVal)
+    val hNorm = when (maxVal) {
+        r -> ((g - b) / d + (if (g < b) 6f else 0f))
+        g -> ((b - r) / d + 2f)
+        else -> ((r - g) / d + 4f)
+    }
+    return Triple((hNorm * 60f).coerceIn(0f, 360f), s.coerceIn(0f, 1f), l.coerceIn(0f, 1f))
+}
+
+private fun hslToArgb(hueDeg: Float, sat: Float, light: Float): Int {
+    val h = ((hueDeg % 360f) + 360f) % 360f
+    val s = sat.coerceIn(0f, 1f)
+    val l = light.coerceIn(0f, 1f)
+    val c = (1f - abs(2f * l - 1f)) * s
+    val x = c * (1f - abs((h / 60f) % 2f - 1f))
+    val m = l - c * 0.5f
+    val (r1, g1, b1) = when {
+        h < 60f -> Triple(c, x, 0f)
+        h < 120f -> Triple(x, c, 0f)
+        h < 180f -> Triple(0f, c, x)
+        h < 240f -> Triple(0f, x, c)
+        h < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    val r = ((r1 + m) * 255f).roundToInt().coerceIn(0, 255)
+    val g = ((g1 + m) * 255f).roundToInt().coerceIn(0, 255)
+    val b = ((b1 + m) * 255f).roundToInt().coerceIn(0, 255)
+    return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
 }
 
 /** Pure math helpers mirroring Glass-HQ's optical quarter-circle bevel & tone curves. */

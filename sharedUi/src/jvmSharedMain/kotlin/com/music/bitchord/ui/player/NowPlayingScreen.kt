@@ -125,6 +125,8 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.toArgb
+import com.music.bitchord.ui.theme.rememberArtworkTonalSeed
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
@@ -1009,6 +1011,17 @@ fun NowPlayingScreen(
     // lies beneath the status bar when the player expands to full bleed.
     val artTopLuminance = rememberArtworkTopBandLuminance(remoteArt, activeArtPx)
     val artworkStatusScrimAlpha = topBandScrimAlpha(artTopLuminance)
+    val mgTonalSeed = rememberArtworkTonalSeed(remoteArt, activeArtPx)
+    val liveMgSeedPair = mgTonalSeed?.let { it.dominant.toArgb() to it.vibrant.toArgb() }
+    var stableMgSeedPair by remember { mutableStateOf(liveMgSeedPair) }
+    LaunchedEffect(remoteArt, liveMgSeedPair) {
+        if (remoteArt == null) {
+            stableMgSeedPair = null
+        } else if (liveMgSeedPair != null) {
+            stableMgSeedPair = liveMgSeedPair
+        }
+    }
+    val effectiveMgSeedPair = liveMgSeedPair ?: if (remoteArt != null) stableMgSeedPair else null
 
     // Media-player convention: the player always owns light status icons. The
     // top treatment below, rather than a window-flag flip per cover, provides
@@ -1251,7 +1264,16 @@ fun NowPlayingScreen(
     ) {
         mutableStateOf(0.dp)
     }
-    val lyricsPreviewHidden = hideLyricsPreview || !syncedLyricsEnabled
+    val unsyncedAutoScroll by PlayerSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
+    val hasOnlyUnsyncedLyrics = !lyrics.isNullOrEmpty() && lyrics.none { it.timeMs > 0L }
+    DisposableEffect(hasOnlyUnsyncedLyrics, unsyncedAutoScroll) {
+        val active = hasOnlyUnsyncedLyrics && unsyncedAutoScroll
+        if (active) PlayerPlatform.host.setUnsyncedLyricsPanelVisible(true)
+        onDispose {
+            if (active) PlayerPlatform.host.setUnsyncedLyricsPanelVisible(false)
+        }
+    }
+    val lyricsPreviewHidden = hideLyricsPreview || !syncedLyricsEnabled || hasOnlyUnsyncedLyrics
     val targetLyricSlotHeight = when {
         lyricsPreviewHidden && !lyricsOpen -> 0.dp
         lyricsOpen -> minStatusSlotDp
@@ -2398,6 +2420,7 @@ fun NowPlayingScreen(
     DisposableEffect(Unit) { onDispose { reportLiveCanvas(false) } }
     val frostOff by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val frost = if (frostOff) null else PlayerPlatform.host.rememberPlayerFrost()
+    CompositionLocalProvider(LocalPlayerArtworkTonalSeed provides effectiveMgSeedPair) {
     FrostedPlayerFrame(
         modifier = modifier,
         // Off where a music video is the backdrop: it can go bright under the
@@ -2688,7 +2711,7 @@ fun NowPlayingScreen(
                                     iconSize = 25.dp,
                                 )
                             },
-                            lyricStrip = if (syncedLyricsEnabled && !hideLyricsPreview) {
+                            lyricStrip = if (syncedLyricsEnabled && !hideLyricsPreview && !hasOnlyUnsyncedLyrics) {
                                 {
                                     CurrentLyricStrip(
                                         lines = lyricsTranslation.displayedLyrics,
@@ -4905,6 +4928,7 @@ fun NowPlayingScreen(
                 }
             }
         }
+    }
     }
 }
 

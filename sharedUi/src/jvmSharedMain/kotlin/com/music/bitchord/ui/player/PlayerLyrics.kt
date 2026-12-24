@@ -451,7 +451,6 @@ private const val SCROLL_LEAD_MAX_MS = 950L
 private const val STRIP_SWITCH_LEAD_MS = 240L
 /** Forward lookahead for unsynced auto-scroll so current + upcoming lines stay ahead of vocals. */
 private const val UNSYNCED_SCROLL_LEAD_MS = 2_200L
-private const val UNSYNCED_STRIP_LEAD_MS = 1_800L
 
 /**
  * The curve every handover runs on: away quickly, in slowly and softly.
@@ -619,6 +618,9 @@ internal fun CurrentLyricStrip(
     // strip level.  This lets us override the parent Column's forced
     // CenterHorizontally alignment and flush RTL lines to the right edge.
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
+    if (lines.isNotEmpty() && !isSynced) {
+        return
+    }
     var stripRtl by remember { mutableStateOf(false) }
     if (isSynced) {
         val clock = rememberLyricClock(trackKey, playhead, isPlaying)
@@ -3090,6 +3092,9 @@ private fun CurrentLyricLine(
     modifier: Modifier = Modifier,
 ) {
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
+    if (!isSynced) {
+        return
+    }
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     val metrics = remember(fontScale, showNextLine) {
         lyricStripMetrics(fontScale = fontScale, showNextLine = showNextLine)
@@ -3129,137 +3134,6 @@ private fun CurrentLyricLine(
         ),
     )
     if (!isSynced) {
-        val unsyncedAutoScroll by PlayerSettings.unsyncedLyricsAutoScroll.collectAsStateWithLifecycle()
-        val allAnchors by PlayerPlatform.host.unsyncedLyricAnchors.collectAsStateWithLifecycle()
-        val trackAnchors = allAnchors[trackKey.toString()].orEmpty()
-        val showUnsyncedStripListen = unsyncedAutoScroll && lines.isNotEmpty()
-        DisposableEffect(showUnsyncedStripListen) {
-            if (showUnsyncedStripListen) {
-                PlayerPlatform.host.setUnsyncedLyricsPanelVisible(true)
-            }
-            onDispose {
-                if (showUnsyncedStripListen) {
-                    PlayerPlatform.host.setUnsyncedLyricsPanelVisible(false)
-                }
-            }
-        }
-        val unsyncedClock = rememberLyricClock(trackKey, playhead, isPlaying, active = unsyncedAutoScroll)
-        val estimatedIdx by remember(lines, unsyncedAutoScroll, durationMs, trackAnchors) {
-            derivedStateOf {
-                if (!unsyncedAutoScroll || (durationMs <= 0L && trackAnchors.isEmpty())) {
-                    -1
-                } else {
-                    estimateUnsyncedLineIndexWithAnchors(
-                        lines = lines,
-                        positionMs = unsyncedClock.longValue.coerceAtLeast(0L),
-                        durationMs = durationMs,
-                        anchors = trackAnchors,
-                        leadMs = UNSYNCED_STRIP_LEAD_MS,
-                    )
-                }
-            }
-        }
-        val stripText = lines.getOrNull(estimatedIdx)?.text?.trim().orEmpty()
-        val nextUnsyncedText = remember(lines, estimatedIdx, showNextLine) {
-            if (!showNextLine || estimatedIdx < 0) {
-                ""
-            } else {
-                nextStripLyricText(lines, estimatedIdx, isSynced = false)
-            }
-        }
-        val fallbackOpen = stringResource(Res.string.open_lyrics)
-        val displayLabel = stripText.ifEmpty { fallbackOpen }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = modifier
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onClick,
-                )
-                .padding(vertical = metrics.verticalPaddingDp.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f, fill = false)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = BitChordIcons.Instrumental,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = if (stripText.isNotEmpty()) 0.72f else 1f),
-                        modifier = Modifier.size(metrics.noteIconDp.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    AnimatedContent(
-                        targetState = displayLabel,
-                        contentAlignment = Alignment.BottomStart,
-                        transitionSpec = {
-                            if (reduceAnimation) {
-                                (fadeIn(snap()) togetherWith fadeOut(snap())).using(
-                                    SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> snap() }),
-                                )
-                            } else {
-                                (fadeIn(tween(260, easing = FastOutSlowInEasing)) +
-                                    slideInVertically(tween(280, easing = FastOutSlowInEasing)) { (it * 0.35f).toInt() })
-                                    .togetherWith(
-                                        fadeOut(tween(200, easing = FastOutSlowInEasing)) +
-                                            slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { -(it * 0.35f).toInt() },
-                                    ).using(
-                                        SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> tween(260, easing = FastOutSlowInEasing) }),
-                                    )
-                            }
-                        },
-                        label = "unsyncedStripCurrent",
-                        modifier = Modifier.weight(1f, fill = false),
-                    ) { label ->
-                        Text(
-                            text = label,
-                            style = stripStyle,
-                            color = Color.White.copy(alpha = if (stripText.isNotEmpty()) 0.92f else 1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (showNextLine && stripText.isNotEmpty()) {
-                    Spacer(Modifier.height(metrics.lineGapDp.dp))
-                    AnimatedContent(
-                        targetState = nextUnsyncedText,
-                        transitionSpec = {
-                            if (reduceAnimation) {
-                                (fadeIn(snap()) togetherWith fadeOut(snap())).using(
-                                    SizeTransform(clip = false),
-                                )
-                            } else {
-                                (fadeIn(tween(280, easing = FastOutSlowInEasing)) +
-                                    slideInVertically(tween(300, easing = FastOutSlowInEasing)) { (it * 0.4f).toInt() })
-                                    .togetherWith(
-                                        fadeOut(tween(200, easing = FastOutSlowInEasing)) +
-                                            slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { -(it * 0.4f).toInt() },
-                                    ).using(
-                                        SizeTransform(clip = false),
-                                    )
-                            }
-                        },
-                        label = "unsyncedStripNext",
-                    ) { upcoming ->
-                        Text(
-                            text = upcoming.ifEmpty { "\u00A0" },
-                            style = nextStripStyle,
-                            color = Color.White.copy(alpha = if (upcoming.isNotEmpty()) 0.54f else 0f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = (metrics.noteIconDp + 6f).dp),
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.width(6.dp))
-            Icon(
-                imageVector = BitChordIcons.ChevronRight,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.5f),
-                modifier = Modifier.size(metrics.chevronIconDp.dp),
-            )
-        }
         return
     }
 

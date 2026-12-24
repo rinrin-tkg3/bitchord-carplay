@@ -5,6 +5,8 @@ import com.music.bitchord.BuildConfig
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.SearchHistory
 import com.music.bitchord.data.stats.Backup
+import com.music.bitchord.download.DownloadBackupSnapshot
+import com.music.bitchord.download.Downloads
 import com.music.bitchord.data.stats.BucketMath
 import com.music.bitchord.data.stats.ListeningStats
 import com.music.bitchord.data.stats.PeerListening
@@ -57,6 +59,8 @@ data class DeviceManifest(
     val months: Map<String, String> = emptyMap(),
     /** That device's settings, restored only by restoring as it. */
     val settings: Map<String, Backup.PrefValue> = emptyMap(),
+    /** Download & Smart Auto-Download metadata / collections for recovery across reinstalls. */
+    val downloads: DownloadBackupSnapshot? = null,
 ) {
     companion object {
         const val SCHEMA = 1
@@ -268,6 +272,7 @@ object ReplaySync {
                 versionName = BuildConfig.VERSION_NAME,
                 months = hashes,
                 settings = AppSettings.exportPrefs().mapNotNull { (k, v) -> Backup.PrefValue.of(v)?.let { k to it } }.toMap(),
+                downloads = Downloads.exportBackupSnapshot(),
             )
             val written = DriveApi.put(
                 token = token,
@@ -383,6 +388,8 @@ object ReplaySync {
         ListeningStats.importAll(combined)
         AppSettings.importPrefs(manifest.settings.mapValues { it.value.decoded() })
         SearchHistory.reload()
+        manifest.downloads?.let { Downloads.restoreBackupSnapshot(it, context) }
+        val relinkReport = Downloads.rescanAndRelinkDownloads(context)
 
         // What is in Drive for this partition is exactly what came down, so
         // the next sync uploads only what this phone adds to it.
@@ -401,6 +408,8 @@ object ReplaySync {
             settings = manifest.settings.size,
             from = manifest.versionName,
             at = manifest.updatedAt.toString(),
+            downloadsRelinked = relinkReport.totalLinked,
+            downloadsPending = relinkReport.pendingRedownload,
         )
     }
 
