@@ -641,7 +641,7 @@ internal fun BestPartPill(
                     Box(
                         Modifier
                             .matchParentSize()
-                            .background(style.mgContainer.copy(alpha = 0.68f), shape),
+                            .background(style.mgGlassFill, shape),
                     )
                     Box(Modifier.matchParentSize().materialGlassRim(shape, style.mgRim))
                 }
@@ -655,7 +655,7 @@ internal fun BestPartPill(
                     Box(Modifier.matchParentSize().glassRim(shape))
                 }
             }
-            val pillContentColor = if (style.isMaterialGlass) style.mgOnContainer else Color.White
+            val pillContentColor = if (style.isMaterialGlass) Color.White.copy(alpha = 0.95f) else Color.White
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(start = 12.dp, end = 15.dp, top = 7.dp, bottom = 7.dp),
@@ -908,6 +908,7 @@ internal fun PlayerActionRow(
                 onParty = onListenTogether,
                 onOpenMembers = onOpenListenTogetherMembers,
             )
+            val style = rememberPlayerUiStyleState()
             val (badgeIcon, badgeStatus) = when {
                 repeatMode == RepeatModes.ONE -> BitChordIcons.QueueRepeatOne to Res.string.repeat_one
                 shuffleEnabled -> BitChordIcons.QueueShuffle to Res.string.shuffle_on
@@ -917,9 +918,21 @@ internal fun PlayerActionRow(
             // AutoPlay takes the opposite corner, so it shows beside whichever
             // of shuffle and repeat is up rather than competing for one spot.
             val anyBadge = badgeIcon != null || autoplayEnabled
+            val queueInteractionSource = remember { MutableInteractionSource() }
+            val queuePressed by queueInteractionSource.collectIsPressedAsState()
+            val queuePressScale by animateFloatAsState(
+                targetValue = when {
+                    !anyBadge || !queuePressed -> 1f
+                    style.isMaterialGlass -> MaterialGlassGeometry.PRESS_SCALE
+                    style.isGlassHq && style.glassHqInteractiveFlex -> 1.07f
+                    else -> 1f
+                },
+                animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f),
+                label = "queueOuterScale",
+            )
             // Keep the glyphs' shared artwork blend, but lay the press disc
             // behind that layer so its translucency isn't dodged with the ink.
-            val blendInParent = anyBadge && LocalPlayerChrome.current
+            val blendInParent = anyBadge && LocalPlayerChrome.current && !style.isMaterialGlass
             val status = listOfNotNull(
                 badgeStatus?.let { stringResource(it) },
                 if (autoplayEnabled) stringResource(Res.string.autoplay_on) else null,
@@ -928,6 +941,16 @@ internal fun PlayerActionRow(
                 Modifier
                     .align(Alignment.CenterEnd)
                     .offset { IntOffset(-(closeIn.toPx() * compactness.value).roundToInt(), 0) }
+                    .then(
+                        if (anyBadge) {
+                            Modifier.graphicsLayer {
+                                scaleX = queuePressScale
+                                scaleY = queuePressScale
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .then(if (badgeIcon != null) Modifier.queueRepeatDisc(queueRepeatBadgePresence) else Modifier)
                     .then(if (autoplayEnabled) Modifier.queueRepeatDisc(queueAutoplayBadgePresence, bottom = true) else Modifier)
                     .then(
@@ -949,6 +972,8 @@ internal fun PlayerActionRow(
                     vibrant = true,
                     statusDescription = status,
                     blendInParent = blendInParent,
+                    interactionSource = queueInteractionSource,
+                    scaleOnPress = !anyBadge,
                 )
                 if (badgeIcon != null) {
                     // Draw above the selected cut-out, not into it. This overlay
@@ -1309,7 +1334,7 @@ internal fun CircleGlyph(
     }
     val chrome = LocalPlayerChrome.current
     val glyphTint = when {
-        style.isMaterialGlass -> if (active) style.mgOnAccent else style.mgOnContainer
+        style.isMaterialGlass -> if (active) style.mgOnAccent else Color.White.copy(alpha = 0.94f)
         else -> Color.White
     }
     Box(
@@ -1337,7 +1362,7 @@ internal fun CircleGlyph(
                         .glassHqRim(discShape, style.glassHqClear, style.glassHqTint),
                 )
                 style.isMaterialGlass -> {
-                    val fill = if (active) style.mgAccent.copy(alpha = 0.88f) else style.mgContainer.copy(alpha = 0.65f)
+                    val fill = if (active) style.mgAccent.copy(alpha = 0.82f) else style.mgGlassFill
                     Box(Modifier.matchParentSize().background(fill, discShape))
                     Box(Modifier.matchParentSize().materialGlassRim(discShape, style.mgRim))
                 }
@@ -1604,7 +1629,7 @@ private fun Pill(
     val surfaceMod = when {
         style.isGlassHq -> Modifier.glassHqRim(pillShape, style.glassHqClear, style.glassHqTint)
         style.isMaterialGlass -> Modifier
-            .background(style.mgContainer.copy(alpha = 0.62f), pillShape)
+            .background(style.mgGlassFill, pillShape)
             .materialGlassRim(pillShape, style.mgRim)
         else -> Modifier.background(Color.White.copy(alpha = 0.12f))
     }
@@ -1967,18 +1992,13 @@ private fun BottomGlyph(
     haptic: Haptic = Haptic.Tap,
     label: String? = null,
     iconSize: Dp = BOTTOM_ICON_SIZE,
-    /**
-     * Shortest gap between taps that both reach [onClick]. A tap inside the
-     * window of the last one is dropped whole — haptic included, so a swallowed
-     * tap doesn't buzz as though something happened. The default lets every tap
-     * through: only the glyphs whose work is too heavy to repeat at finger speed
-     * ask for a window.
-     */
     tapWindowMs: Long = 0L,
     /** Dodged rather than added, for the bottom row's glyphs — see [vibrantChrome]. */
     vibrant: Boolean = false,
     statusDescription: String? = null,
     blendInParent: Boolean = false,
+    interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
+    scaleOnPress: Boolean = true,
 ) {
     val haptics = rememberHaptics()
     // Read only from the click handler, never during composition, so writing it
@@ -1987,11 +2007,10 @@ private fun BottomGlyph(
     val lastTap = remember { mutableLongStateOf(-tapWindowMs) }
     val style = rememberPlayerUiStyleState()
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
-    val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
         targetValue = when {
-            !pressed -> 1f
+            !scaleOnPress || !pressed -> 1f
             style.isMaterialGlass -> MaterialGlassGeometry.PRESS_SCALE
             style.isGlassHq && style.glassHqInteractiveFlex -> 1.07f
             else -> 1f
@@ -2011,15 +2030,21 @@ private fun BottomGlyph(
     val tileColor = if (tileDodged) brightRowInk() else chromeWhite(BOTTOM_ACTIVE_TILE_ALPHA)
     Box(
         modifier = Modifier
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-            }
+            .then(
+                if (scaleOnPress) {
+                    Modifier.graphicsLayer {
+                        scaleX = pressScale
+                        scaleY = pressScale
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .size(BOTTOM_ACTION_SIZE)
             .then(
                 when {
                     style.isMaterialGlass -> {
-                        val fill = if (highlighted) style.mgAccent.copy(alpha = 0.85f) else style.mgContainer.copy(alpha = 0.56f)
+                        val fill = if (highlighted) style.mgAccent.copy(alpha = 0.82f) else style.mgGlassFill
                         Modifier
                             .clip(mgTileShape)
                             .background(fill, mgTileShape)
@@ -2071,7 +2096,7 @@ private fun BottomGlyph(
         // layer above, which is blended as a whole.
         val chrome = LocalPlayerChrome.current && !highlighted && !style.isMaterialGlass
         val tint = when {
-            style.isMaterialGlass -> if (highlighted) style.mgOnAccent else style.mgOnContainer
+            style.isMaterialGlass -> if (highlighted) style.mgOnAccent else Color.White.copy(alpha = 0.92f)
             vibrant && chrome -> brightRowInk()
             highlighted -> Color.White
             else -> chromeWhite(0.75f)

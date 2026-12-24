@@ -185,7 +185,8 @@ fun Modifier.lightweightLiquidGlass(
     val fillColor = when {
         !useGlass -> fallbackColor
         uiStyle == AppUiStyle.MATERIAL_GLASS && mgColors != null ->
-            mgColors.containerColor.copy(alpha = if (darkTheme) 0.56f else 0.68f)
+            androidx.compose.ui.graphics.lerp(mgColors.containerColor, mgColors.rimColor, 0.25f)
+                .copy(alpha = if (darkTheme) 0.28f else 0.44f)
         uiStyle == AppUiStyle.GLASS_HQ -> {
             val base = if (!darkTheme) Color(0xFFFAFAFA) else Color(0xFF141519)
             val tintAlpha = if (glassHqMaterial == GlassHqMaterial.CLEAR) 0.18f else 0.44f
@@ -384,8 +385,12 @@ fun Modifier.liquidGlass(
             val blurPx = with(density) { blurRadiusDp.dp.toPx() } * resolutionScale
             val lensHeightPx = with(density) { 18.dp.toPx() } * resolutionScale
             val lensAmountPx = with(density) { 26.dp.toPx() } * resolutionScale
-            val surfaceOverlay = surfaceTint ?: mgColors.containerColor.copy(
-                alpha = if (darkTheme) 0.56f else 0.68f,
+            val surfaceOverlay = surfaceTint ?: androidx.compose.ui.graphics.lerp(
+                mgColors.containerColor,
+                mgColors.rimColor,
+                0.25f,
+            ).copy(
+                alpha = if (darkTheme) 0.28f else 0.44f,
             )
 
             return drawBackdrop(

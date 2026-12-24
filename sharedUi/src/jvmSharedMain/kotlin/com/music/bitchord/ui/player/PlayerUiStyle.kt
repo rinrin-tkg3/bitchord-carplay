@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
@@ -82,7 +83,15 @@ internal data class PlayerUiStyleState(
     val mgAccent: Color,
     val mgOnAccent: Color,
     val mgRim: Color,
-)
+) {
+    /** Airy, translucent Material Glass fill matching frosted/transparent controls over player art. */
+    val mgGlassFill: Color
+        get() = lerpColor(mgContainer, mgRim, 0.34f).copy(alpha = 0.24f)
+
+    /** Opaque mask color fed into the gooey shader before outer translucency modulation. */
+    val mgGooeyMaskColor: Color
+        get() = lerpColor(mgContainer, mgRim, 0.34f).copy(alpha = 1f)
+}
 
 @Composable
 internal fun rememberPlayerUiStyleState(): PlayerUiStyleState {
@@ -261,16 +270,20 @@ internal fun MaterialGlassTransportRow(
     val nextShape = rememberPlayerMorphShape(sideHeight, nextPressed, style.mgMorph, reduceAnimation)
 
     val playFill by animateColorAsState(
-        if (isPlaying) style.mgAccent.copy(alpha = 0.88f) else style.mgContainer.copy(alpha = 0.72f),
+        when {
+            isPlaying -> style.mgAccent.copy(alpha = 0.80f)
+            style.mgGooey && materialGlassGooeySupported() && !reduceAnimation -> Color.Transparent
+            else -> style.mgGlassFill
+        },
         tween(240),
         label = "mgPlayFill",
     )
     val playGlyphTint by animateColorAsState(
-        if (isPlaying) style.mgOnAccent else style.mgOnContainer,
+        if (isPlaying) style.mgOnAccent else Color.White.copy(alpha = 0.95f),
         tween(240),
         label = "mgPlayInk",
     )
-    val sideFill = style.mgContainer.copy(alpha = 0.64f)
+    val sideFill = style.mgGlassFill
 
     // Keep height >= 92dp in regular layout so vertical spacing around the transport never jumps
     val rowHeight = if (compact) 76.dp else 92.dp
@@ -283,47 +296,55 @@ internal fun MaterialGlassTransportRow(
         contentAlignment = Alignment.Center,
     ) {
         if (gooeyActive) {
-            // Silhouette layer under Filter(Blur -> AlphaThreshold) for smooth liquid bridging
+            // Silhouette layer under Filter(Blur -> AlphaThreshold) wrapped in outer translucency
+            // so liquid metaball bridges stay razor-sharp without turning buttons solid dark.
             val bridgeExpand = travelMerge.value * 0.14f + maxOf(prevPressFrac, playPressFrac, nextPressFrac) * 0.08f
-            Row(
+            val maskTint = style.mgGooeyMaskColor
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(rowHeight)
-                    .materialGlassGooeyGroup(enabled = true, blurRadius = 11.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 0.24f },
             ) {
-                Box(
-                    Modifier
-                        .offset { IntOffset((-nudgePx).roundToInt(), 0) }
-                        .graphicsLayer {
-                            scaleX = prevScale + bridgeExpand
-                            scaleY = prevScale + bridgeExpand * 0.5f
-                        }
-                        .size(sideWidth, sideHeight)
-                        .alpha(if (previousEnabled) 1f else 0.35f)
-                        .background(sideFill, prevShape),
-                )
-                Box(
-                    Modifier
-                        .graphicsLayer {
-                            scaleX = playScale + bridgeExpand
-                            scaleY = playScale + bridgeExpand * 0.5f
-                        }
-                        .size(playWidth, playHeight)
-                        .background(playFill, playShape),
-                )
-                Box(
-                    Modifier
-                        .offset { IntOffset(nudgePx.roundToInt(), 0) }
-                        .graphicsLayer {
-                            scaleX = nextScale + bridgeExpand
-                            scaleY = nextScale + bridgeExpand * 0.5f
-                        }
-                        .size(sideWidth, sideHeight)
-                        .alpha(if (nextEnabled) 1f else 0.35f)
-                        .background(sideFill, nextShape),
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(rowHeight)
+                        .materialGlassGooeyGroup(enabled = true, blurRadius = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .offset { IntOffset((-nudgePx).roundToInt(), 0) }
+                            .graphicsLayer {
+                                scaleX = prevScale + bridgeExpand
+                                scaleY = prevScale + bridgeExpand * 0.5f
+                            }
+                            .size(sideWidth, sideHeight)
+                            .alpha(if (previousEnabled) 1f else 0.35f)
+                            .background(maskTint, prevShape),
+                    )
+                    Box(
+                        Modifier
+                            .graphicsLayer {
+                                scaleX = playScale + bridgeExpand
+                                scaleY = playScale + bridgeExpand * 0.5f
+                            }
+                            .size(playWidth, playHeight)
+                            .background(maskTint, playShape),
+                    )
+                    Box(
+                        Modifier
+                            .offset { IntOffset(nudgePx.roundToInt(), 0) }
+                            .graphicsLayer {
+                                scaleX = nextScale + bridgeExpand
+                                scaleY = nextScale + bridgeExpand * 0.5f
+                            }
+                            .size(sideWidth, sideHeight)
+                            .alpha(if (nextEnabled) 1f else 0.35f)
+                            .background(maskTint, nextShape),
+                    )
+                }
             }
         }
 
@@ -340,9 +361,9 @@ internal fun MaterialGlassTransportRow(
                 height = sideHeight,
                 iconSize = if (compact) 30.dp else 36.dp,
                 shape = prevShape,
-                fillColor = if (gooeyActive) sideFill.copy(alpha = 0.22f) else sideFill,
+                fillColor = if (gooeyActive) Color.Transparent else sideFill,
                 rimColor = style.mgRim,
-                iconTint = style.mgOnContainer,
+                iconTint = Color.White.copy(alpha = 0.94f),
                 scale = prevScale,
                 offsetX = { (-nudgePx).roundToInt() },
                 enabled = previousEnabled,
@@ -360,7 +381,7 @@ internal fun MaterialGlassTransportRow(
                     }
                     .size(playWidth, playHeight)
                     .clip(playShape)
-                    .background(if (gooeyActive) playFill.copy(alpha = 0.28f) else playFill, playShape)
+                    .background(playFill, playShape)
                     .materialGlassRim(playShape, style.mgRim)
                     .clickable(
                         interactionSource = playSource,
@@ -395,9 +416,9 @@ internal fun MaterialGlassTransportRow(
                 height = sideHeight,
                 iconSize = if (compact) 30.dp else 36.dp,
                 shape = nextShape,
-                fillColor = if (gooeyActive) sideFill.copy(alpha = 0.22f) else sideFill,
+                fillColor = if (gooeyActive) Color.Transparent else sideFill,
                 rimColor = style.mgRim,
-                iconTint = style.mgOnContainer,
+                iconTint = Color.White.copy(alpha = 0.94f),
                 scale = nextScale,
                 offsetX = { nudgePx.roundToInt() },
                 enabled = nextEnabled,
