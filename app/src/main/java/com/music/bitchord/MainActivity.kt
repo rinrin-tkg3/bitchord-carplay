@@ -291,6 +291,7 @@ import com.music.bitchord.ui.components.FrostedTopBar
 import com.music.bitchord.ui.components.LastfmLoginAlert
 import com.music.bitchord.ui.components.LocalAppBackdrop
 import com.music.bitchord.ui.components.LocalLiquidGlassEnabled
+import com.music.bitchord.ui.components.ProvideUiStyleLocals
 import com.music.bitchord.ui.components.backdrop.backdrops.LayerBackdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.layerBackdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.rememberLayerBackdrop
@@ -306,10 +307,7 @@ import com.music.bitchord.ui.components.ResonanceLoginDialog
 import com.music.bitchord.ui.components.MiniPlayer
 import com.music.bitchord.ui.components.QueueActionNotice
 import com.music.bitchord.ui.components.QueueActionNoticeHost
-import com.music.bitchord.carplay.CarPlayWebBridge
-import com.music.bitchord.ui.components.CarPlaySheet
 import com.music.bitchord.ui.components.TopBarAccountButton
-import com.music.bitchord.ui.components.TopBarCarPlayButton
 import com.music.bitchord.ui.components.TopBarFpsCounter
 import com.music.bitchord.ui.components.TopBarThemeSelector
 import com.music.bitchord.ui.screens.SegmentedControl
@@ -460,7 +458,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        CarPlayWebBridge.init(this)
         // Before the composition, so a cold launch from a widget's artwork has
         // the request already standing by the time BitChordApp first reads it.
         PlayerDeepLink.consume(intent)
@@ -506,6 +503,7 @@ class MainActivity : AppCompatActivity() {
                     LocalLiquidGlassEnabled provides liquidGlassEnabled,
                     LocalAppBackdrop provides appBackdrop,
                 ) {
+                ProvideUiStyleLocals {
                 // The window's width, measured rather than asked for.
                 //
                 // `Configuration.screenWidthDp` is the wrong question here: in a
@@ -524,6 +522,7 @@ class MainActivity : AppCompatActivity() {
                         windowHeight = maxHeight,
                         appBackdrop = appBackdrop,
                     )
+                }
                 }
                 }
             }
@@ -739,8 +738,6 @@ private fun BitChordApp(
     var editingSignatureApi by remember { mutableStateOf(false) }
     var librarySortMenuOpen by remember { mutableStateOf(false) }
     var showLyricsSources by remember { mutableStateOf(false) }
-    var showCarPlaySheet by remember { mutableStateOf(false) }
-    val carPlayAudioSession by CarPlayWebBridge.carPlaySession.collectAsStateWithLifecycle()
     var showHomeLayoutEditor by remember { mutableStateOf(false) }
     var showAppLanguage by remember { mutableStateOf(false) }
     var showTranslationLanguage by remember { mutableStateOf(false) }
@@ -1238,16 +1235,12 @@ private fun BitChordApp(
     val togglePlayPause: () -> Unit = {
         controller?.let { c ->
             val party = ListenTogether.state.value
-            val speaker = com.music.bitchord.carplay.CarPlayWebBridge.speaker?.takeIf { it.active }
-            val currentlyPlaying = c.isPlaying || speaker?.isPlaying == true
             if (party.controlsLocked && !party.playback.isPlaying && !c.isPlaying) {
                 showHostOnlyNotice()
-            } else if (currentlyPlaying) {
+            } else if (c.isPlaying) {
                 c.pause()
-                speaker?.pause()
             } else {
                 c.play()
-                speaker?.play()
             }
         }
     }
@@ -2236,47 +2229,6 @@ private fun BitChordApp(
         if (song != null) openSongMenu(song) else onBrowseLongPress(item)
     }
 
-    // ---- CarPlay / iPhone Web Companion state & UI controller bridge ----
-    CarPlayWebBridgeSync(
-        homeShelves = (visibleHomeState as? UiState.Success)?.data.orEmpty(),
-        libraryShelves = (libraryState as? UiState.Success)?.data?.shelves.orEmpty(),
-        lyrics = lyrics,
-        lyricsSourceName = lyricsSource?.name,
-        detail = detail,
-        currentSong = player.song,
-        currentLikeStatus = player.song?.let(likeStatusOf) ?: LikeStatus.INDIFFERENT,
-        shuffleEnabled = shuffleEnabled,
-        repeatMode = player.repeatMode,
-        listenerName = account?.name,
-        listenerAvatarUrl = account?.thumbnailUrl,
-        selectedTab = selectedTab,
-        showNowPlaying = showNowPlaying,
-        homeLabel = homeLabel,
-        queueLabel = queueLabel,
-        controller = controller,
-        shelfSong = shelfSong,
-        playRadio = playRadio,
-        playFrom = { songs, index, source -> playFrom(songs, index, source) },
-        togglePlayPause = togglePlayPause,
-        toggleLikeOf = toggleLikeOf,
-        dismissPlayer = dismissPlayer,
-        onOpenNowPlaying = { showNowPlaying = true },
-        onSelectTab = { tabIndex ->
-            dismissPlayer()
-            navigator.clear()
-            viewModel.closeMoodGenre()
-            selectedTab = tabIndex
-        },
-        onOpenDetail = { browseId, title, subtitle, thumbnailUrl ->
-            viewModel.openDetail(
-                browseId = browseId,
-                title = title,
-                subtitle = subtitle,
-                thumbnailUrl = thumbnailUrl,
-            )
-        },
-    )
-
     /**
      * Hands [action] the target's whole track list.
      *
@@ -2750,10 +2702,6 @@ private fun BitChordApp(
             song = displayedSong,
             playedBy = playedBy,
             accountName = account?.name,
-            carPlayAudioRouted = carPlayAudioSession,
-            onToggleCarPlayAudio = {
-                CarPlayWebBridge.setAudioRoutedToClient(!carPlayAudioSession, isUserExplicit = true)
-            },
             windowWidth = windowWidth,
             windowHeight = windowHeight,
             // A canvas under the ⋯ menu holds still. Asked, not passed — see
@@ -2793,7 +2741,6 @@ private fun BitChordApp(
                         player.position.report(targetMs)
                         player.position.seeks++
                         ctrl.seekTo(targetMs)
-                        CarPlayWebBridge.speaker?.takeIf { it.active }?.seekTo(targetMs)
                     }
                 }
             },
@@ -2820,7 +2767,6 @@ private fun BitChordApp(
                     player.position.report(clamped)
                     player.position.seeks++
                     ctrl.seekTo(clamped)
-                    CarPlayWebBridge.speaker?.takeIf { it.active }?.seekTo(clamped)
                 }
             },
             queue = player.queue,
@@ -3444,7 +3390,6 @@ private fun BitChordApp(
                                 onSources = { navigator.push(AppRoute.Sources) },
                                 onListenTogether = { navigator.push(AppRoute.ListenTogether) },
                                 onWearOs = { navigator.push(AppRoute.WearOs) },
-                                onCarPlay = { showCarPlaySheet = true },
                                 onConnect = { navigator.push(AppRoute.Connect) },
                                 onSpotifyCanvasAuth = { showSpotifyCanvasAuth = true },
                                 onAppLanguage = { showAppLanguage = true },
@@ -4238,10 +4183,6 @@ private fun BitChordApp(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 TopBarFpsCounter(hazeState = hazeState)
-                                TopBarCarPlayButton(
-                                    onClick = { showCarPlaySheet = true },
-                                    hazeState = hazeState,
-                                )
                                 TopBarThemeSelector(hazeState = hazeState)
                             }
                         }
@@ -6023,13 +5964,6 @@ private fun BitChordApp(
             )
         }
 
-        if (showCarPlaySheet) {
-            BackHandler { showCarPlaySheet = false }
-            CarPlaySheet(
-                onDismiss = { showCarPlaySheet = false },
-            )
-        }
-
         if (showHomeLayoutEditor) {
             HomeLayoutEditorHost(
                 state = visibleHomeState,
@@ -7039,161 +6973,6 @@ private fun homeSectionsFor(
         add(HomeSectionPref(HomeLayout.FIND_YOUR_MOOD, moodsTitle))
     }
 }.distinctBy { it.key }
-
-/**
- * Keeps [CarPlayWebBridge] synchronized with the main UI state and callbacks.
- * Extracted out of [BitChordApp] to stay well under the JVM 64 KB method limit.
- */
-@Composable
-private fun CarPlayWebBridgeSync(
-    homeShelves: List<HomeShelf>,
-    libraryShelves: List<HomeShelf>,
-    lyrics: List<com.music.bitchord.data.lyrics.LyricLine>?,
-    lyricsSourceName: String?,
-    detail: com.music.bitchord.data.model.DetailPage?,
-    currentSong: Song?,
-    currentLikeStatus: LikeStatus,
-    shuffleEnabled: Boolean,
-    repeatMode: Int,
-    listenerName: String?,
-    listenerAvatarUrl: String?,
-    selectedTab: Int,
-    showNowPlaying: Boolean,
-    homeLabel: String,
-    queueLabel: String,
-    controller: androidx.media3.session.MediaController?,
-    shelfSong: (ShelfItem) -> Song?,
-    playRadio: (Song, QueueSource) -> Unit,
-    playFrom: (List<Song>, Int, QueueSource) -> Unit,
-    togglePlayPause: () -> Unit,
-    toggleLikeOf: (Song) -> Unit,
-    dismissPlayer: () -> Unit,
-    onOpenNowPlaying: () -> Unit,
-    onSelectTab: (Int) -> Unit,
-    onOpenDetail: (String, String, String, String?) -> Unit,
-) {
-    androidx.compose.runtime.SideEffect {
-        CarPlayWebBridge.homeShelvesSnapshot = homeShelves
-        CarPlayWebBridge.libraryShelvesSnapshot = libraryShelves
-        CarPlayWebBridge.currentLyricsSnapshot = lyrics
-        CarPlayWebBridge.currentLyricsSourceSnapshot = lyricsSourceName
-        CarPlayWebBridge.currentDetailSnapshot = detail
-        CarPlayWebBridge.currentSongSnapshot = currentSong
-        CarPlayWebBridge.currentLikeStatusSnapshot = currentLikeStatus
-        CarPlayWebBridge.currentShuffleSnapshot = shuffleEnabled
-        CarPlayWebBridge.updatePlaybackSnapshot()
-        CarPlayWebBridge.currentRepeatModeSnapshot = repeatMode
-        CarPlayWebBridge.listenerNameSnapshot = listenerName
-        CarPlayWebBridge.listenerAvatarUrlSnapshot = listenerAvatarUrl
-        CarPlayWebBridge.androidScreenState = CarPlayWebBridge.AndroidScreenState(
-            selectedTab = selectedTab,
-            showNowPlaying = showNowPlaying,
-            lyricsOpen = false,
-            queueOpen = false,
-            detailBrowseId = detail?.browseId,
-            detailTitle = detail?.title,
-        )
-        CarPlayWebBridge.uiController = object : CarPlayWebBridge.UiController {
-            override fun onPlaySong(song: Song, shelfTitle: String?) {
-                val srcTitle = shelfTitle?.takeIf { it.isNotBlank() } ?: homeLabel
-                playRadio(song, QueueSource(srcTitle, PlaybackSourceType.HOME))
-            }
-
-            override fun onPlayShelfItem(item: ShelfItem, shelfTitle: String) {
-                val song = shelfSong(item)
-                val bid = item.browseId
-                if (song != null) {
-                    val srcTitle = shelfTitle.takeIf { it.isNotBlank() } ?: homeLabel
-                    playRadio(song, QueueSource(srcTitle, PlaybackSourceType.HOME))
-                } else if (bid != null) {
-                    onOpenDetail(bid, item.title, item.subtitle, item.thumbnailUrl)
-                }
-            }
-
-            override fun onOpenDetail(browseId: String, title: String, subtitle: String, thumbnailUrl: String?) {
-                dismissPlayer()
-                onOpenDetail(browseId, title, subtitle, thumbnailUrl)
-            }
-
-            override fun onPlayDetailSong(songs: List<Song>, index: Int, pageTitle: String, browseId: String) {
-                val source = QueueSource(
-                    title = pageTitle.ifBlank { queueLabel },
-                    type = PlaybackSourceType.BROWSE,
-                    id = browseId.ifBlank { null },
-                )
-                playFrom(songs, index, source)
-            }
-
-            override fun onPlayQueueIndex(index: Int) {
-                controller?.let { c ->
-                    if (index in 0 until c.mediaItemCount) {
-                        c.seekTo(index, 0L)
-                        c.play()
-                    }
-                }
-            }
-
-            override fun onTogglePlay() {
-                togglePlayPause()
-            }
-
-            override fun onSeekTo(positionMs: Long) {
-                controller?.let { c ->
-                    val duration = c.duration
-                    val clamped = if (duration > 0) {
-                        positionMs.coerceIn(0L, (duration - SEEK_END_GUARD_MS).coerceAtLeast(0L))
-                    } else {
-                        positionMs.coerceAtLeast(0L)
-                    }
-                    c.seekTo(clamped)
-                    CarPlayWebBridge.speaker?.takeIf { it.active }?.seekTo(clamped)
-                }
-            }
-
-            override fun onNext() {
-                controller?.seekToNextMediaItem()
-            }
-
-            override fun onPrevious() {
-                controller?.seekToPrevious()
-            }
-
-            override fun onToggleShuffle() {
-                controller?.toggleShuffle()
-            }
-
-            override fun onCycleRepeat() {
-                controller?.let { c ->
-                    val next = when (c.repeatMode) {
-                        Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-                        Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-                        else -> Player.REPEAT_MODE_OFF
-                    }
-                    AppSettings.setRepeatMode(next)
-                    c.repeatMode = next
-                }
-            }
-
-            override fun onToggleLike(song: Song) {
-                toggleLikeOf(song)
-            }
-
-            override fun onSelectTab(tabIndex: Int) {
-                if (tabIndex in 0..3) {
-                    onSelectTab(tabIndex)
-                }
-            }
-
-            override fun onSetNowPlayingOpen(open: Boolean) {
-                if (open) {
-                    if (currentSong != null) onOpenNowPlaying()
-                } else {
-                    dismissPlayer()
-                }
-            }
-        }
-    }
-}
 
 /**
  * WebDAV/SMB editor sheets and mid-upload filename conflict alert.

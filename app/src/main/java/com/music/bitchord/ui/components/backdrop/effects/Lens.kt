@@ -15,7 +15,11 @@ import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.util.fastCoerceAtMost
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import com.music.bitchord.data.settings.GlassHqOptical
 import com.music.bitchord.ui.components.backdrop.BackdropEffectScope
+import com.music.bitchord.ui.components.backdrop.internal.GlassHqRefractionShaderString
 import com.music.bitchord.ui.components.backdrop.internal.RoundedRectRefractionShaderString
 import com.music.bitchord.ui.components.backdrop.internal.RoundedRectRefractionWithDispersionShaderString
 import com.music.bitchord.ui.components.backdrop.internal.RuntimeShaderEffect
@@ -65,6 +69,44 @@ fun BackdropEffectScope.lens(
             throwUnsupportedSDFException()
         }
     effect(effect)
+}
+
+/**
+ * Glass-HQ optical quarter-circle bevel refraction, edge chromatic bleed,
+ * high-luma tone compression, Regular/Clear preset curves, and interactive pointer glow.
+ */
+fun BackdropEffectScope.glassHqLens(
+    isClear: Boolean,
+    isDark: Boolean,
+    tintColor: Color = Color.Transparent,
+    pointerPosPx: Offset? = null,
+    pressAmount: Float = 0f,
+) {
+    if (!isRuntimeShaderSupported()) return
+    val minSide = size.minDimension.coerceAtLeast(1f)
+    val bevelAmount = GlassHqOptical.bevelAmountPx(minSide, clear = isClear)
+    val bevelHeight = GlassHqOptical.bevelHeightPx(minSide)
+    val bleed = GlassHqOptical.bleedPx(minSide)
+    val cornerRadii = cornerRadii ?: FloatArray(4) { minSide / 2f }
+
+    val shader = obtainRuntimeShader("GlassHqRefraction", GlassHqRefractionShaderString)
+    val activePointer = pointerPosPx ?: Offset(size.width * 0.5f, size.height * 0.25f)
+    shader.apply {
+        setFloatUniform("size", size.width, size.height)
+        setFloatUniform("offset", -padding, -padding)
+        setFloatUniform("cornerRadii", cornerRadii)
+        setFloatUniform("bevelAmount", bevelAmount)
+        setFloatUniform("bevelHeight", bevelHeight)
+        setFloatUniform("bleed", bleed)
+        setFloatUniform("bleedOpacity", if (isClear) 0.24f else 0.12f)
+        setFloatUniform("maxLuma", if (isClear) 0.94f else 0.78f)
+        setFloatUniform("isDark", if (isDark) 1f else 0f)
+        setFloatUniform("isClear", if (isClear) 1f else 0f)
+        setColorUniform("tintColor", tintColor)
+        setFloatUniform("pointerPos", activePointer.x, activePointer.y)
+        setFloatUniform("pressAmount", pressAmount.coerceIn(0f, 1.25f))
+    }
+    effect(RuntimeShaderEffect(shader, "content"))
 }
 
 // Vendored change: support for io.github.kyant0:shapes' RoundedRectangularShape was

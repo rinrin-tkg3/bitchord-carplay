@@ -72,8 +72,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.DirectionsCar
-import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -995,10 +993,6 @@ fun NowPlayingScreen(
      * rather than a still of it.
      */
     onLiveCanvasChanged: (Boolean) -> Unit = {},
-    /** Whether audio output is routed to iPhone / CarPlay via BitChord bridge. */
-    carPlayAudioRouted: Boolean = false,
-    /** Toggle routing audio to iPhone / CarPlay. */
-    onToggleCarPlayAudio: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -4430,18 +4424,6 @@ fun NowPlayingScreen(
                             // song using the device's Liked playlist, which needs no
                             // account. YouTube downloads keep their account identity.
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (onToggleCarPlayAudio != null) {
-                                    CircleGlyph(
-                                        icon = if (carPlayAudioRouted) Icons.Rounded.DirectionsCar else Icons.Rounded.PhoneAndroid,
-                                        contentDescription = if (carPlayAudioRouted) "iPhone / CarPlay 出力中" else "Android 本体出力中",
-                                        onClick = onToggleCarPlayAudio,
-                                        active = carPlayAudioRouted,
-                                        haptic = if (carPlayAudioRouted) Haptic.ToggleOff else Haptic.ToggleOn,
-                                        showDisc = false,
-                                        iconSize = 25.dp,
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                }
                                 if (signedIn || song.usesDeviceLikes(signedIn)) {
                                     val liked = likeStatus == LikeStatus.LIKE
                                     CircleGlyph(

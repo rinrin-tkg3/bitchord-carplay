@@ -19,10 +19,12 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.util.fastCoerceAtMost
+import androidx.compose.ui.geometry.Offset
 import com.music.bitchord.ui.components.backdrop.RuntimeShader
 import com.music.bitchord.ui.components.backdrop.RuntimeShaderCache
 import com.music.bitchord.ui.components.backdrop.internal.AmbientHighlightShaderString
 import com.music.bitchord.ui.components.backdrop.internal.DefaultHighlightShaderString
+import com.music.bitchord.ui.components.backdrop.internal.GlassHqHighlightShaderString
 import com.music.bitchord.ui.components.backdrop.isRuntimeShaderSupported
 import kotlin.math.PI
 
@@ -101,6 +103,39 @@ interface HighlightStyle {
                     setFloatUniform("cornerRadii", getCornerRadii(shape))
                     setFloatUniform("angle", 45f * (PI / 180f).toFloat())
                     setFloatUniform("falloff", 1f)
+                }
+            } else {
+                null
+            }
+        }
+    }
+
+    @Immutable
+    data class GlassHq(
+        override val color: Color = Color.White.copy(alpha = 0.62f),
+        val isClear: Boolean = false,
+        val pointerPosPx: Offset? = null,
+        val pressAmount: Float = 0f,
+    ) : HighlightStyle {
+
+        override val blendMode: BlendMode = BlendMode.Plus
+
+        override fun DrawScope.createShader(
+            shape: Shape,
+            runtimeShaderCache: RuntimeShaderCache
+        ): RuntimeShader? {
+            return if (isRuntimeShaderSupported()) {
+                val activePointer = pointerPosPx ?: Offset(size.width * 0.5f, size.height * 0.25f)
+                runtimeShaderCache.obtainRuntimeShader(
+                    "GlassHqHighlight",
+                    GlassHqHighlightShaderString
+                ).apply {
+                    setFloatUniform("size", size.width, size.height)
+                    setFloatUniform("cornerRadii", getCornerRadii(shape))
+                    setColorUniform("color", color.copy(alpha = 1f))
+                    setFloatUniform("isClear", if (isClear) 1f else 0f)
+                    setFloatUniform("pointerPos", activePointer.x, activePointer.y)
+                    setFloatUniform("pressAmount", pressAmount.coerceIn(0f, 1.25f))
                 }
             } else {
                 null

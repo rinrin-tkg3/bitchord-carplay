@@ -24,19 +24,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AppUiStyle
+import com.music.bitchord.data.settings.GlassHqMaterial
+import com.music.bitchord.data.settings.GlassHqTint
 import com.music.bitchord.ui.components.backdrop.Backdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.LayerBackdrop
 import com.music.bitchord.ui.components.backdrop.drawBackdrop
 import com.music.bitchord.ui.components.backdrop.effects.blur
 import com.music.bitchord.ui.components.backdrop.effects.colorControls
+import com.music.bitchord.ui.components.backdrop.effects.glassHqLens
 import com.music.bitchord.ui.components.backdrop.effects.lens
 import com.music.bitchord.ui.components.backdrop.highlight.Highlight
 import com.music.bitchord.ui.components.backdrop.highlight.HighlightElement
+import com.music.bitchord.ui.components.backdrop.highlight.HighlightStyle
 import com.music.bitchord.ui.components.backdrop.internal.ShapeProvider
 import com.music.bitchord.ui.components.backdrop.shadow.Shadow
-import androidx.compose.ui.unit.dp
 
 /** Whether the liquid glass nav bar is turned on — see [AppSettings.liquidGlass]. */
 val LocalLiquidGlassEnabled = staticCompositionLocalOf { false }
@@ -109,24 +115,47 @@ internal val GLASS_EDGE_COLOR = Color.White.copy(alpha = 0.10f)
  * arbitrary artwork, and it is what Echo's own glass nav bar uses.
  */
 @Composable
-fun glassContentColor(): Color =
-    if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) Color.Black else Color.White
+fun glassContentColor(): Color {
+    val uiStyle = LocalAppUiStyle.current
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
+    return when (uiStyle) {
+        AppUiStyle.MATERIAL_GLASS -> rememberMaterialGlassColors(darkTheme = darkTheme).onContainerColor
+        AppUiStyle.GLASS_HQ -> {
+            val tint = LocalGlassHqTint.current
+            if (darkTheme || tint != GlassHqTint.NONE) Color.White else Color.Black
+        }
+        else -> if (!darkTheme) Color.Black else Color.White
+    }
+}
 
 /**
- * Selected-tab indicator colour for a glass surface: white in both themes.
- *
- * In light theme that is the inverse of [glassContentColor], a bright lift
- * behind a dark glyph. In dark theme it is a faint white lift over the bar's
- * dark glass rather than a black scrim pressed into it — the selected tab is
- * raised out of the bar, as on iOS, not sunk.
+ * Selected-tab indicator colour for a glass surface: white in both themes for
+ * standard/Glass-HQ, or M3 Expressive tonal accent in Material Glass.
  */
 @Composable
-fun glassIndicatorColor(): Color =
-    if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-        Color.White.copy(alpha = 0.5f)
-    } else {
-        Color.White.copy(alpha = DARK_INDICATOR_OPACITY)
+fun glassIndicatorColor(): Color {
+    val uiStyle = LocalAppUiStyle.current
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
+    return when (uiStyle) {
+        AppUiStyle.MATERIAL_GLASS -> {
+            val colors = rememberMaterialGlassColors(darkTheme = darkTheme)
+            colors.accentColor.copy(alpha = if (darkTheme) 0.34f else 0.24f)
+        }
+        AppUiStyle.GLASS_HQ -> {
+            val isClear = LocalGlassHqMaterial.current == GlassHqMaterial.CLEAR
+            if (!darkTheme && LocalGlassHqTint.current == GlassHqTint.NONE) {
+                Color.White.copy(alpha = if (isClear) 0.42f else 0.56f)
+            } else {
+                Color.White.copy(alpha = if (isClear) 0.22f else 0.16f)
+            }
+        }
+        else -> if (!darkTheme) {
+            Color.White.copy(alpha = 0.5f)
+        } else {
+            Color.White.copy(alpha = DARK_INDICATOR_OPACITY)
+        }
     }
+}
 
 /** The selected tab's pill in dark theme, a step whiter than the bar. */
 private const val DARK_INDICATOR_OPACITY = 0.14f
@@ -134,10 +163,8 @@ private const val DARK_INDICATOR_OPACITY = 0.14f
 /**
  * A lightweight visual match for liquid glass over a stable background.
  *
- * This keeps the same translucent tint, directional highlight and hairline as
- * [liquidGlass], but intentionally performs no backdrop capture, blur, lens
- * refraction or shadow rendering. When Liquid Glass is disabled or unsupported,
- * [fallbackColor] preserves the control's existing filled appearance.
+ * Adapts smoothly across [AppUiStyle.CLASSIC_LIQUID_GLASS], [AppUiStyle.GLASS_HQ],
+ * and [AppUiStyle.MATERIAL_GLASS] without capturing the whole page backdrop.
  */
 @Composable
 fun Modifier.lightweightLiquidGlass(
@@ -145,23 +172,53 @@ fun Modifier.lightweightLiquidGlass(
     fallbackColor: Color,
 ): Modifier {
     val useGlass = LocalLiquidGlassEnabled.current && isGlassSupported()
-    val glassTint = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-        Color(0xFFFAFAFA)
+    val uiStyle = LocalAppUiStyle.current
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
+    val glassHqMaterial = LocalGlassHqMaterial.current
+    val glassHqTint = LocalGlassHqTint.current
+    val mgColors = if (uiStyle == AppUiStyle.MATERIAL_GLASS) {
+        rememberMaterialGlassColors(darkTheme = darkTheme)
     } else {
-        Color(0xFF121212)
+        null
+    }
+
+    val fillColor = when {
+        !useGlass -> fallbackColor
+        uiStyle == AppUiStyle.MATERIAL_GLASS && mgColors != null ->
+            mgColors.containerColor.copy(alpha = if (darkTheme) 0.56f else 0.68f)
+        uiStyle == AppUiStyle.GLASS_HQ -> {
+            val base = if (!darkTheme) Color(0xFFFAFAFA) else Color(0xFF141519)
+            val tintAlpha = if (glassHqMaterial == GlassHqMaterial.CLEAR) 0.18f else 0.44f
+            if (glassHqTint != GlassHqTint.NONE) Color(glassHqTint.argb).copy(alpha = 0.28f)
+            else base.copy(alpha = tintAlpha)
+        }
+        else -> {
+            val base = if (!darkTheme) Color(0xFFFAFAFA) else Color(0xFF121212)
+            base.copy(alpha = SURFACE_OPACITY)
+        }
     }
     val shapeProvider = ShapeProvider { shape }
+    val highlight = when (uiStyle) {
+        AppUiStyle.GLASS_HQ -> Highlight(
+            width = 0.75.dp,
+            alpha = if (glassHqMaterial == GlassHqMaterial.CLEAR) 0.92f else 0.68f,
+            style = HighlightStyle.GlassHq(isClear = glassHqMaterial == GlassHqMaterial.CLEAR),
+        )
+        AppUiStyle.MATERIAL_GLASS -> Highlight(
+            width = 0.7.dp,
+            alpha = 0.85f,
+            style = HighlightStyle.Default(color = mgColors?.rimColor?.copy(alpha = 0.55f) ?: Color.White.copy(alpha = 0.5f)),
+        )
+        else -> Highlight.Default
+    }
 
     return clip(shape)
-        .background(
-            color = if (useGlass) glassTint.copy(alpha = SURFACE_OPACITY) else fallbackColor,
-            shape = shape,
-        )
+        .background(color = fillColor, shape = shape)
         .then(
             if (useGlass) {
                 HighlightElement(
                     shapeProvider = shapeProvider,
-                    highlight = { Highlight.Default },
+                    highlight = { highlight },
                 )
             } else {
                 Modifier
@@ -173,93 +230,241 @@ fun Modifier.lightweightLiquidGlass(
 /**
  * Just the rim of liquid glass — the directional [Highlight] that catches the
  * light along a glass edge — for a control that keeps its own fill.
- *
- * Over a flat, stable page the blur and lens of [liquidGlass] would sample a
- * single colour and change nothing a reader could see; the rim is the part
- * that reads as glass. No backdrop capture, so it costs a stroke. Nothing at
- * all while Liquid Glass is off or unsupported.
  */
 @Composable
 fun Modifier.liquidGlassRim(shape: CornerBasedShape): Modifier {
     if (!LocalLiquidGlassEnabled.current || !isGlassSupported()) return this
+    val uiStyle = LocalAppUiStyle.current
+    val glassHqMaterial = LocalGlassHqMaterial.current
+    val mgColors = if (uiStyle == AppUiStyle.MATERIAL_GLASS) rememberMaterialGlassColors() else null
     val shapeProvider = remember(shape) { ShapeProvider { shape } }
+    val highlight = when (uiStyle) {
+        AppUiStyle.GLASS_HQ -> Highlight(
+            width = 0.75.dp,
+            alpha = if (glassHqMaterial == GlassHqMaterial.CLEAR) 0.92f else 0.72f,
+            style = HighlightStyle.GlassHq(isClear = glassHqMaterial == GlassHqMaterial.CLEAR),
+        )
+        AppUiStyle.MATERIAL_GLASS -> Highlight(
+            width = 0.75.dp,
+            alpha = 0.9f,
+            style = HighlightStyle.Default(color = mgColors?.rimColor?.copy(alpha = 0.6f) ?: Color.White.copy(alpha = 0.5f)),
+        )
+        else -> Highlight.Default
+    }
     return then(
         HighlightElement(
             shapeProvider = shapeProvider,
-            highlight = { Highlight.Default },
+            highlight = { highlight },
         ),
     )
 }
 
 /**
- * Renders this composable as a liquid glass surface sampling [LocalAppBackdrop]:
- * vibrancy, blur and lens refraction, then a theme-adaptive surface tint (light
- * glass on light theme, dark on dark). Returns the receiver unchanged on devices
- * without RenderEffect support — callers should still gate on [isGlassSupported]
- * to fall back to the regular Haze treatment there.
- *
- * Under "reduce dynamic blur" the surface is filled solid instead, which is what
- * that setting promises everywhere else in the app. It is checked here rather
- * than at each call site so there is one answer to it: [MainActivity] also stops
- * recording the backdrop layer when it is on, and a surface that still tried to
- * sample would be sampling a layer nothing is drawing into.
- *
- * Under [AppSettings.glassPerformance] the lens goes and the blur frosts instead,
- * for phones that can't spare the refraction shader. The vibrancy, tint, rim and
- * shadow are the same either way.
- *
- * [shape] is restricted to [CornerBasedShape] because the backdrop's lens effect
- * throws for any other shape type.
+ * Renders this composable as a liquid glass surface sampling [LocalAppBackdrop],
+ * dispatching across the active [AppUiStyle]:
+ * - [AppUiStyle.CLASSIC_LIQUID_GLASS]: BitChord's original Kyant0/Echo glass.
+ * - [AppUiStyle.GLASS_HQ]: Glass-HQ optical bevel curve, Regular/Clear presets,
+ *   tint, high-luma tone compression, 2-lobe rim, and optional interactive Flex physics.
+ * - [AppUiStyle.MATERIAL_GLASS]: Material 3 Expressive tonal glass tint + convex
+ *   refraction/aberration bevel + 45° Fresnel highlight.
  */
 @Composable
 fun Modifier.liquidGlass(
     shape: CornerBasedShape,
     /** Drawn over the glass in place of the theme's default tint, when set. */
     surfaceTint: Color? = null,
+    flexState: GlassHqFlexState? = null,
 ): Modifier {
     if (!isGlassSupported()) return this
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
+    val uiStyle = LocalAppUiStyle.current
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
     if (reduceDynamicBlur) {
-        return background(MaterialTheme.colorScheme.surface, shape)
+        val mgColors = if (uiStyle == AppUiStyle.MATERIAL_GLASS) rememberMaterialGlassColors(darkTheme = darkTheme) else null
+        val solidColor = when (uiStyle) {
+            AppUiStyle.MATERIAL_GLASS -> mgColors?.containerColor ?: MaterialTheme.colorScheme.surface
+            else -> MaterialTheme.colorScheme.surface
+        }
+        return background(solidColor, shape)
             .border(GLASS_EDGE_WIDTH, GLASS_EDGE_COLOR, shape)
     }
     val glassPerformance by AppSettings.glassPerformance.collectAsStateWithLifecycle()
+    val glassHqMaterial = LocalGlassHqMaterial.current
+    val glassHqTint = LocalGlassHqTint.current
     val backdrop = LocalAppBackdrop.current
     val exportedBackdrop = LocalGlassExport.current
     val density = LocalDensity.current
-    val resolutionScale = if (glassPerformance) FROST_RESOLUTION_SCALE else GLASS_RESOLUTION_SCALE
-    val blurRadiusDp = if (glassPerformance) FROST_BLUR_RADIUS_DP else BLUR_RADIUS_DP
-    val blurPx = with(density) { blurRadiusDp.dp.toPx() } * resolutionScale
-    val lensHeightPx = with(density) { (LENS_HEIGHT * LENS_MAX_DP).dp.toPx() } * resolutionScale
-    val lensAmountPx = with(density) { (LENS_AMOUNT * LENS_MAX_DP).dp.toPx() } * resolutionScale
-    val themeTint = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-        Color(0xFFFAFAFA)
-    } else {
-        Color(0xFF121212)
-    }
-    val surfaceTintColor = surfaceTint ?: themeTint.copy(alpha = SURFACE_OPACITY)
 
-    return drawBackdrop(
-        backdrop = backdrop,
-        shape = { shape },
-        effects = {
-            colorControls(saturation = 1f + 0.5f * VIBRANCY)
-            blur(blurPx)
-            if (!glassPerformance && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                lens(
-                    refractionHeight = lensHeightPx,
-                    refractionAmount = lensAmountPx,
-                    depthEffect = true,
-                    chromaticAberration = true,
-                )
+    when (uiStyle) {
+        AppUiStyle.GLASS_HQ -> {
+            val isClear = glassHqMaterial == GlassHqMaterial.CLEAR
+            val resolutionScale = when {
+                glassPerformance -> FROST_RESOLUTION_SCALE
+                isClear -> 0.70f
+                else -> 0.45f
             }
-        },
-        highlight = { Highlight.Default },
-        shadow = { Shadow.Default },
-        onDrawSurface = {
-            drawRect(color = surfaceTintColor, size = size)
-        },
-        exportedBackdrop = exportedBackdrop,
-        backdropScale = resolutionScale,
-    )
+            val blurRadiusDp = when {
+                glassPerformance -> FROST_BLUR_RADIUS_DP
+                isClear -> 1.0f
+                else -> 5.5f
+            }
+            val blurPx = with(density) { blurRadiusDp.dp.toPx() } * resolutionScale
+            val lensHeightPx = with(density) { 16.dp.toPx() } * resolutionScale
+            val lensAmountPx = with(density) { (if (isClear) 24.dp else 18.dp).toPx() } * resolutionScale
+            val tintColor = if (glassHqTint == GlassHqTint.NONE) {
+                Color.Transparent
+            } else {
+                Color(glassHqTint.argb).copy(alpha = if (isClear) 0.20f else 0.28f)
+            }
+            val surfaceOverlay = surfaceTint ?: if (glassPerformance) {
+                val base = if (!darkTheme) Color(0xFFFAFAFA) else Color(0xFF141519)
+                base.copy(alpha = if (isClear) 0.20f else 0.44f)
+            } else {
+                Color.Transparent
+            }
+            val pointerRaw = flexState?.pointerPosPx
+            val pointerScaled = pointerRaw?.let { it * resolutionScale }
+            val press = flexState?.pressProgress ?: 0f
+
+            return drawBackdrop(
+                backdrop = backdrop,
+                shape = { shape },
+                effects = {
+                    blur(blurPx)
+                    if (!glassPerformance && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        glassHqLens(
+                            isClear = isClear,
+                            isDark = darkTheme,
+                            tintColor = tintColor,
+                            pointerPosPx = pointerScaled,
+                            pressAmount = press,
+                        )
+                    } else if (!glassPerformance) {
+                        colorControls(saturation = if (isClear) 1.35f else 1.18f)
+                        lens(
+                            refractionHeight = lensHeightPx,
+                            refractionAmount = lensAmountPx,
+                            depthEffect = true,
+                            chromaticAberration = true,
+                        )
+                    }
+                },
+                highlight = {
+                    Highlight(
+                        width = 0.75.dp,
+                        alpha = if (isClear) 0.94f else 0.72f,
+                        style = HighlightStyle.GlassHq(
+                            isClear = isClear,
+                            pointerPosPx = pointerRaw,
+                            pressAmount = press,
+                        ),
+                    )
+                },
+                shadow = {
+                    Shadow(
+                        radius = if (isClear) 14.dp else 18.dp,
+                        offset = DpOffset(0.dp, 3.dp),
+                        color = Color.Black.copy(alpha = if (isClear) 0.16f else 0.22f),
+                    )
+                },
+                onDrawSurface = {
+                    if (surfaceOverlay.alpha > 0f) {
+                        drawRect(color = surfaceOverlay, size = size)
+                    }
+                },
+                exportedBackdrop = exportedBackdrop,
+                backdropScale = resolutionScale,
+            )
+        }
+
+        AppUiStyle.MATERIAL_GLASS -> {
+            val mgColors = rememberMaterialGlassColors(darkTheme = darkTheme)
+            val resolutionScale = if (glassPerformance) FROST_RESOLUTION_SCALE else 0.42f
+            val blurRadiusDp = if (glassPerformance) FROST_BLUR_RADIUS_DP else 2.5f
+            val blurPx = with(density) { blurRadiusDp.dp.toPx() } * resolutionScale
+            val lensHeightPx = with(density) { 18.dp.toPx() } * resolutionScale
+            val lensAmountPx = with(density) { 26.dp.toPx() } * resolutionScale
+            val surfaceOverlay = surfaceTint ?: mgColors.containerColor.copy(
+                alpha = if (darkTheme) 0.56f else 0.68f,
+            )
+
+            return drawBackdrop(
+                backdrop = backdrop,
+                shape = { shape },
+                effects = {
+                    colorControls(saturation = 1.42f)
+                    blur(blurPx)
+                    if (!glassPerformance && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        lens(
+                            refractionHeight = lensHeightPx,
+                            refractionAmount = lensAmountPx,
+                            depthEffect = true,
+                            chromaticAberration = true,
+                        )
+                    }
+                },
+                highlight = {
+                    Highlight(
+                        width = 0.8.dp,
+                        alpha = 0.92f,
+                        style = HighlightStyle.Default(
+                            color = mgColors.rimColor.copy(alpha = 0.65f),
+                            angle = 45f,
+                            falloff = 1.35f,
+                        ),
+                    )
+                },
+                shadow = {
+                    Shadow(
+                        radius = 16.dp,
+                        offset = DpOffset(0.dp, 3.dp),
+                        color = mgColors.containerColor.copy(alpha = 0.30f),
+                    )
+                },
+                onDrawSurface = {
+                    drawRect(color = surfaceOverlay, size = size)
+                },
+                exportedBackdrop = exportedBackdrop,
+                backdropScale = resolutionScale,
+            )
+        }
+
+        else -> {
+            val resolutionScale = if (glassPerformance) FROST_RESOLUTION_SCALE else GLASS_RESOLUTION_SCALE
+            val blurRadiusDp = if (glassPerformance) FROST_BLUR_RADIUS_DP else BLUR_RADIUS_DP
+            val blurPx = with(density) { blurRadiusDp.dp.toPx() } * resolutionScale
+            val lensHeightPx = with(density) { (LENS_HEIGHT * LENS_MAX_DP).dp.toPx() } * resolutionScale
+            val lensAmountPx = with(density) { (LENS_AMOUNT * LENS_MAX_DP).dp.toPx() } * resolutionScale
+            val themeTint = if (!darkTheme) {
+                Color(0xFFFAFAFA)
+            } else {
+                Color(0xFF121212)
+            }
+            val surfaceTintColor = surfaceTint ?: themeTint.copy(alpha = SURFACE_OPACITY)
+
+            return drawBackdrop(
+                backdrop = backdrop,
+                shape = { shape },
+                effects = {
+                    colorControls(saturation = 1f + 0.5f * VIBRANCY)
+                    blur(blurPx)
+                    if (!glassPerformance && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        lens(
+                            refractionHeight = lensHeightPx,
+                            refractionAmount = lensAmountPx,
+                            depthEffect = true,
+                            chromaticAberration = true,
+                        )
+                    }
+                },
+                highlight = { Highlight.Default },
+                shadow = { Shadow.Default },
+                onDrawSurface = {
+                    drawRect(color = surfaceTintColor, size = size)
+                },
+                exportedBackdrop = exportedBackdrop,
+                backdropScale = resolutionScale,
+            )
+        }
+    }
 }

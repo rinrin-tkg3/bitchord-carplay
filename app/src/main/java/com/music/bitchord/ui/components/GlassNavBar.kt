@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +58,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AppUiStyle
 import com.music.bitchord.ui.components.floatingtabbar.FloatingTabBar
 import com.music.bitchord.ui.components.floatingtabbar.FloatingTabBarDefaults
 import com.music.bitchord.ui.components.floatingtabbar.FloatingTabBarScrollConnection
@@ -117,31 +119,36 @@ fun GlassNavBar(
     onActiveTabTap: () -> Unit = {},
     autoMixArtwork: (@Composable (String?, Modifier) -> Unit)? = null,
 ) {
-    // Held for the same reason [tabs] is. The glass factory below closes over
-    // this shape, and a fresh RoundedCornerShape each pass means a fresh factory
-    // lambda, which the tab bar sees as a changed argument and recomposes on.
-    val pillShape = remember { RoundedCornerShape(percent = 50) }
+    val uiStyle = LocalAppUiStyle.current
+    val mgMorph = LocalMaterialGlassMorph.current
+    val isMaterialGlass = uiStyle == AppUiStyle.MATERIAL_GLASS
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
+    val mgColors = if (isMaterialGlass) rememberMaterialGlassColors(darkTheme = darkTheme) else null
+
+    // Material Glass uses an M3 Expressive squircle/pill shape with a detached
+    // rounded-square Search button; Classic Liquid Glass and Glass-HQ use the
+    // full-pill dock.
+    val pillShape = remember(isMaterialGlass, mgMorph) {
+        if (isMaterialGlass && mgMorph) RoundedCornerShape(20.dp) else RoundedCornerShape(percent = 50)
+    }
+    val standaloneShape = remember(isMaterialGlass, mgMorph) {
+        if (isMaterialGlass && mgMorph) RoundedCornerShape(18.dp) else androidx.compose.foundation.shape.CircleShape
+    }
     val contentColor = glassContentColor()
-    val selectedColor = contentColor
+    val selectedColor = if (isMaterialGlass && mgColors != null) mgColors.onContainerColor else contentColor
     val unselectedColor = contentColor.copy(alpha = 0.65f)
     val haptics = rememberHaptics()
+    val barFlex = rememberGlassHqFlexState(enabled = isGlassHq)
 
-    // The tab content lambdas below are captured once per contentKey and held
-    // until it changes, so a click handler that reached back to this call's
-    // `onTabSelected` would go stale the moment anything it closes over moved.
-    // Held through a state that is always current instead, which also keeps the
-    // handler out of the key.
     val currentOnTabSelected by rememberUpdatedState(onTabSelected)
-
-    // Search is the odd one out when collapsed: a circle of its own at the end
-    // of the row. It is the last tab in BitChord's order, which is where the
-    // shape wants it anyway. Expanded, it is folded back into the pill.
     val standaloneIndex = tabs.lastIndex
 
-    // A factory, not a value — see the note in FloatingTabBar's header. Each of
-    // the three surfaces gets its own glass modifier and so its own shape cache.
-    // The theme's own glass tint, as the liquid top bar has it — no white wash.
-    val glassSurface: @Composable () -> Modifier = { Modifier.liquidGlass(shape = pillShape) }
+    val glassSurface: @Composable () -> Modifier = {
+        Modifier
+            .then(if (isGlassHq) Modifier.glassHqFlex(barFlex) else Modifier)
+            .liquidGlass(shape = pillShape, flexState = if (isGlassHq) barFlex else null)
+    }
 
     FloatingTabBar(
         selectedTabKey = selectedIndex,
@@ -152,8 +159,15 @@ fun GlassNavBar(
             .padding(bottom = NAV_BAR_LIFT)
             .fillMaxWidth(),
         tabBarContentModifier = glassSurface,
+        shapes = FloatingTabBarDefaults.shapes(
+            tabBarShape = pillShape,
+            tabShape = if (isMaterialGlass && mgMorph) RoundedCornerShape(16.dp) else RoundedCornerShape(100),
+            standaloneTabShape = standaloneShape,
+            accessoryShape = pillShape,
+        ),
         inlineAccessory = song?.let { current ->
             { accessoryModifier, _ ->
+                val miniFlex = rememberGlassHqFlexState(enabled = isGlassHq)
                 GlassNowPlaying(
                     song = current,
                     isInline = true,
@@ -169,13 +183,16 @@ fun GlassNavBar(
                     onBlockedControl = onBlockedControl,
                     dock = dock,
                     pull = pull,
-                    modifier = accessoryModifier.then(glassSurface()),
+                    modifier = accessoryModifier
+                        .then(if (isGlassHq) Modifier.glassHqFlex(miniFlex) else Modifier)
+                        .liquidGlass(shape = pillShape, flexState = if (isGlassHq) miniFlex else null),
                     autoMixArtwork = autoMixArtwork,
                 )
             }
         },
         expandedAccessory = song?.let { current ->
             { accessoryModifier, _ ->
+                val miniFlex = rememberGlassHqFlexState(enabled = isGlassHq)
                 GlassNowPlaying(
                     song = current,
                     isInline = false,
@@ -191,7 +208,10 @@ fun GlassNavBar(
                     onBlockedControl = onBlockedControl,
                     dock = dock,
                     pull = pull,
-                    modifier = accessoryModifier.fillMaxWidth().then(glassSurface()),
+                    modifier = accessoryModifier
+                        .fillMaxWidth()
+                        .then(if (isGlassHq) Modifier.glassHqFlex(miniFlex) else Modifier)
+                        .liquidGlass(shape = pillShape, flexState = if (isGlassHq) miniFlex else null),
                     autoMixArtwork = autoMixArtwork,
                 )
             }
@@ -234,12 +254,12 @@ fun GlassNavBar(
         ),
         // Held too: this is declared `Any?`, so a fresh list every pass is a
         // changed argument by identity and defeats skipping on its own.
-        contentKey = remember(selectedIndex, tabs, contentColor) {
-            listOf(selectedIndex, tabs, contentColor)
+        contentKey = remember(selectedIndex, tabs, contentColor, uiStyle, mgMorph) {
+            listOf(selectedIndex, tabs, contentColor, uiStyle, mgMorph)
         },
-        // Expanded, Search shares the tab pill; collapsed, it is the circle at
-        // the end of the row.
-        mergeStandaloneWhenExpanded = true,
+        // Expanded, Search shares the tab pill in iOS / Glass-HQ, while Material
+        // Glass keeps the signature detached rounded-square action button.
+        mergeStandaloneWhenExpanded = !isMaterialGlass,
     ) {
         tabs.forEachIndexed { index, tab ->
             val isSelected = index == selectedIndex

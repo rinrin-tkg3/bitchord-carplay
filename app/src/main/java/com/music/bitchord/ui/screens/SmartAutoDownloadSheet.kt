@@ -523,7 +523,7 @@ fun SmartAutoDownloadSheet(
                         }
                         SheetDivider()
                         Text(
-                            text = "※ 無理にAACを探さず原曲の最高音質（Opus/FLAC等）をそのまま保存し、iPhone/CarPlay連携時のみアプリ内蔵コンバーターで256kbps M4Aへ自動変換します。",
+                            text = "※ 無理にAACを探さず原曲の最高音質（Opus/FLAC等）をそのまま保存します（Musicフォルダへのエクスポート時のみ256kbps M4Aへ自動変換します）。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),

@@ -45,7 +45,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import com.music.bitchord.data.settings.MaterialGlassGeometry
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -609,7 +611,8 @@ internal fun BestPartPill(
             shrinkVertically(tween(BEST_PART_FADE_MS, delayMillis = BEST_PART_FADE_MS / 2)),
         modifier = modifier,
     ) {
-        val shape = CircleShape
+        val style = rememberPlayerUiStyleState()
+        val shape = if (style.isMaterialGlass && style.mgMorph) RoundedCornerShape(14.dp) else CircleShape
         val label = stringResource(Res.string.best_part)
         val description = stringResource(Res.string.best_part_description)
         val chrome = LocalPlayerChrome.current
@@ -628,13 +631,31 @@ internal fun BestPartPill(
         ) {
             // The star and ⋯ discs' own fill over the frost, so the three
             // read as one material, then the rim over both.
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .vibrantChrome(chrome)
-                    .background(discFill(chrome)),
-            )
-            Box(Modifier.matchParentSize().glassRim(shape))
+            when {
+                style.isGlassHq -> Box(
+                    Modifier
+                        .matchParentSize()
+                        .glassHqRim(shape, style.glassHqClear, style.glassHqTint),
+                )
+                style.isMaterialGlass -> {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .background(style.mgContainer.copy(alpha = 0.68f), shape),
+                    )
+                    Box(Modifier.matchParentSize().materialGlassRim(shape, style.mgRim))
+                }
+                else -> {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .vibrantChrome(chrome)
+                            .background(discFill(chrome)),
+                    )
+                    Box(Modifier.matchParentSize().glassRim(shape))
+                }
+            }
+            val pillContentColor = if (style.isMaterialGlass) style.mgOnContainer else Color.White
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(start = 12.dp, end = 15.dp, top = 7.dp, bottom = 7.dp),
@@ -642,7 +663,7 @@ internal fun BestPartPill(
                 Icon(
                     imageVector = BitChordIcons.MusicNote,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = pillContentColor,
                     modifier = Modifier.size(15.dp),
                 )
                 Spacer(Modifier.width(6.dp))
@@ -650,7 +671,7 @@ internal fun BestPartPill(
                     text = label,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.W700,
-                    color = Color.White,
+                    color = pillContentColor,
                     maxLines = 1,
                 )
             }
@@ -696,10 +717,26 @@ internal fun TransportRow(
     compact: Boolean = false,
     animationsActive: Boolean = true,
 ) {
+    val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val style = rememberPlayerUiStyleState()
+    if (style.isMaterialGlass) {
+        MaterialGlassTransportRow(
+            style = style,
+            isPlaying = isPlaying,
+            isLoading = isLoading,
+            previousEnabled = previousEnabled,
+            nextEnabled = nextEnabled,
+            onPrevious = onPrevious,
+            onPlayPause = onPlayPause,
+            onNext = onNext,
+            compact = compact,
+            reduceAnimation = reduceAnimation,
+        )
+        return
+    }
     val playSize = if (compact) 58.dp else 74.dp
     val playTouch = if (compact) 76.dp else 92.dp
     val skipSize = if (compact) 44.dp else PLAYER_SKIP_ICON_SIZE
-    val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     val previousMotion = rememberPlayerSkipMotion(active = animationsActive, reduceMotion = reduceAnimation)
     val nextMotion = rememberPlayerSkipMotion(active = animationsActive, reduceMotion = reduceAnimation)
     val playVector = vectorResource(Res.drawable.ic_player_play)
@@ -727,6 +764,7 @@ internal fun TransportRow(
             haptic = Haptic.SkipPrevious,
             skipMotion = previousMotion,
             skipPrevious = true,
+            style = style,
         )
         if (isLoading) {
             // Same footprint as the play/pause target — a smaller box here
@@ -747,6 +785,7 @@ internal fun TransportRow(
                 onClick = onPlayPause,
                 haptic = if (isPlaying) Haptic.Pause else Haptic.Resume,
                 playPauseMotion = playPauseMotion,
+                style = style,
             )
         }
         TransportGlyph(
@@ -759,6 +798,7 @@ internal fun TransportRow(
             enabled = nextEnabled,
             haptic = Haptic.SkipNext,
             skipMotion = nextMotion,
+            style = style,
         )
     }
 }
@@ -1247,17 +1287,44 @@ internal fun CircleGlyph(
     iconSize: androidx.compose.ui.unit.Dp = 19.dp,
 ) {
     val haptics = rememberHaptics()
+    val style = rememberPlayerUiStyleState()
+    val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     val discAlpha by animateFloatAsState(
         targetValue = if (active) 0.34f else CIRCLE_DISC_ALPHA,
         label = "glyphDisc",
     )
+    val pressScale by animateFloatAsState(
+        targetValue = when {
+            !pressed -> 1f
+            style.isMaterialGlass -> MaterialGlassGeometry.PRESS_SCALE
+            style.isGlassHq && style.glassHqInteractiveFlex -> 1.07f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f),
+        label = "circlePressScale",
+    )
+    val discShape = if (style.isMaterialGlass) {
+        rememberPlayerMorphShape(34.dp, active || pressed, style.mgMorph, reduceAnimation)
+    } else {
+        CircleShape
+    }
     val chrome = LocalPlayerChrome.current
+    val glyphTint = when {
+        style.isMaterialGlass -> if (active) style.mgOnAccent else style.mgOnContainer
+        else -> Color.White
+    }
     Box(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .size(34.dp)
-            .clip(CircleShape)
+            .clip(discShape)
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interactionSource,
                 indication = null,
             ) {
                 haptics.play(haptic)
@@ -1266,17 +1333,27 @@ internal fun CircleGlyph(
         contentAlignment = Alignment.Center,
     ) {
         if (showDisc) {
-            // The disc carries the blend, dodged as the bottom row's glyphs are, and
-            // the glyph sits on it in plain white. The ink is mixed in at a few times
-            // the plain disc's strength: a dodge laid on this thinly is next to nothing.
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .vibrantChrome(chrome)
-                    .background(discFill(chrome, discAlpha)),
-            )
-            // Outside the blend: the rim is light catching the edge, not ink.
-            Box(Modifier.matchParentSize().glassRim(CircleShape))
+            when {
+                style.isGlassHq -> Box(
+                    Modifier
+                        .matchParentSize()
+                        .glassHqRim(discShape, style.glassHqClear, style.glassHqTint),
+                )
+                style.isMaterialGlass -> {
+                    val fill = if (active) style.mgAccent.copy(alpha = 0.88f) else style.mgContainer.copy(alpha = 0.65f)
+                    Box(Modifier.matchParentSize().background(fill, discShape))
+                    Box(Modifier.matchParentSize().materialGlassRim(discShape, style.mgRim))
+                }
+                else -> {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .vibrantChrome(chrome)
+                            .background(discFill(chrome, discAlpha)),
+                    )
+                    Box(Modifier.matchParentSize().glassRim(CircleShape))
+                }
+            }
         }
         Crossfade(
             targetState = icon,
@@ -1286,7 +1363,7 @@ internal fun CircleGlyph(
             Icon(
                 imageVector = glyph,
                 contentDescription = contentDescription,
-                tint = Color.White,
+                tint = glyphTint,
                 modifier = Modifier.size(iconSize),
             )
         }
@@ -1366,19 +1443,40 @@ private fun TransportGlyph(
     skipMotion: PlayerSkipMotion? = null,
     skipPrevious: Boolean = false,
     playPauseMotion: ExpandedPlayPauseMotion? = null,
+    style: PlayerUiStyleState? = null,
 ) {
     val haptics = rememberHaptics()
     val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     // Faded rather than hidden: the row keeps its shape at the ends of a queue.
     val alpha by animateFloatAsState(
         targetValue = if (enabled) 1f else 0.3f,
         label = "transportAlpha",
     )
-    Box(
-        modifier = Modifier
+    val hqScale by animateFloatAsState(
+        targetValue = if (style?.isGlassHq == true && style.glassHqInteractiveFlex && pressed && enabled) 1.07f else 1f,
+        animationSpec = spring(dampingRatio = 0.58f, stiffness = 400f),
+        label = "hqTransportScale",
+    )
+    val isGlassHq = style?.isGlassHq == true
+    val hqDiscMod = if (isGlassHq) {
+        val discSize = (touchSize * 0.92f)
+        Modifier
+            .graphicsLayer {
+                scaleX = hqScale
+                scaleY = hqScale
+            }
             .size(touchSize)
+            .clip(CircleShape)
+            .glassHqRim(CircleShape, style.glassHqClear, style.glassHqTint)
+    } else {
+        Modifier.size(touchSize)
+    }
+    Box(
+        modifier = hqDiscMod
             .then(
-                if (skipMotion != null) Modifier.playerSkipPressCircle(
+                if (isGlassHq) Modifier
+                else if (skipMotion != null) Modifier.playerSkipPressCircle(
                     motion = skipMotion,
                     interactionSource = interactionSource,
                     enabled = enabled,
@@ -1525,11 +1623,20 @@ private fun Pill(
     modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
+    val style = rememberPlayerUiStyleState()
+    val pillShape = if (style.isMaterialGlass && style.mgMorph) RoundedCornerShape(16.dp) else CircleShape
+    val surfaceMod = when {
+        style.isGlassHq -> Modifier.glassHqRim(pillShape, style.glassHqClear, style.glassHqTint)
+        style.isMaterialGlass -> Modifier
+            .background(style.mgContainer.copy(alpha = 0.62f), pillShape)
+            .materialGlassRim(pillShape, style.mgRim)
+        else -> Modifier.background(Color.White.copy(alpha = 0.12f))
+    }
     Row(
         modifier = modifier
             .height(BOTTOM_ACTION_SIZE)
-            .clip(CircleShape)
-            .background(Color.White.copy(alpha = 0.12f))
+            .clip(pillShape)
+            .then(surfaceMod)
             .animateContentSize(
                 animationSpec = spring(
                     dampingRatio = 0.82f,
@@ -1902,6 +2009,25 @@ private fun BottomGlyph(
     // costs no recomposition. Starts a full window in the past so the first tap
     // is never the one that gets swallowed.
     val lastTap = remember { mutableLongStateOf(-tapWindowMs) }
+    val style = rememberPlayerUiStyleState()
+    val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = when {
+            !pressed -> 1f
+            style.isMaterialGlass -> MaterialGlassGeometry.PRESS_SCALE
+            style.isGlassHq && style.glassHqInteractiveFlex -> 1.07f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f),
+        label = "bottomGlyphScale",
+    )
+    val mgTileShape = if (style.isMaterialGlass) {
+        rememberPlayerMorphShape(BOTTOM_ACTION_SIZE, highlighted || pressed, style.mgMorph, reduceAnimation)
+    } else {
+        CircleShape
+    }
     val tileChrome = LocalPlayerChrome.current
     // The lit tile dodged like the glyphs around it, so lyrics or the queue
     // being up reads in the cover's colour rather than as a white patch.
@@ -1909,16 +2035,24 @@ private fun BottomGlyph(
     val tileColor = if (tileDodged) brightRowInk() else chromeWhite(BOTTOM_ACTIVE_TILE_ALPHA)
     Box(
         modifier = Modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .size(BOTTOM_ACTION_SIZE)
-            // Lit: a rounded tile with the glyph cut out of it, the
-            // artwork showing through. The glyph is drawn first and the tile over
-            // it with SrcOut, which keeps the tile only where the glyph is not.
-            // Offscreen only while lit, so an unlit glyph costs no extra layer.
-            // A local blend isolates the tile; a shared blend needs a separate
-            // cut-out layer so SrcOut never sees the repeat badge.
             .then(
-                if (highlighted) {
-                    (
+                when {
+                    style.isMaterialGlass -> {
+                        val fill = if (highlighted) style.mgAccent.copy(alpha = 0.85f) else style.mgContainer.copy(alpha = 0.56f)
+                        Modifier
+                            .clip(mgTileShape)
+                            .background(fill, mgTileShape)
+                            .materialGlassRim(mgTileShape, style.mgRim)
+                    }
+                    style.isGlassHq && highlighted -> Modifier
+                        .clip(CircleShape)
+                        .glassHqRim(CircleShape, style.glassHqClear, style.glassHqTint)
+                    highlighted -> (
                         when {
                             !blendInParent && tileDodged -> Modifier.vibrantChrome(true)
                             !blendInParent && tileChrome -> Modifier.additiveChrome(true)
@@ -1937,12 +2071,11 @@ private fun BottomGlyph(
                                 blendMode = BlendMode.SrcOut,
                             )
                         }
-                } else {
-                    Modifier
+                    else -> Modifier
                 },
             )
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interactionSource,
                 indication = null,
             ) {
                 val now = uptimeMillis()
@@ -1960,13 +2093,15 @@ private fun BottomGlyph(
     ) {
         // Not while lit: the tile's cut-out needs the glyph drawn plainly in the
         // layer above, which is blended as a whole.
-        val chrome = LocalPlayerChrome.current && !highlighted
+        val chrome = LocalPlayerChrome.current && !highlighted && !style.isMaterialGlass
         val tint = when {
+            style.isMaterialGlass -> if (highlighted) style.mgOnAccent else style.mgOnContainer
             vibrant && chrome -> brightRowInk()
             highlighted -> Color.White
             else -> chromeWhite(0.75f)
         }
         val glyphChrome = when {
+            style.isMaterialGlass || (style.isGlassHq && highlighted) -> Modifier
             blendInParent -> Modifier
             vibrant -> Modifier.vibrantChrome(chrome)
             else -> Modifier.additiveChrome(chrome)

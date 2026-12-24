@@ -477,10 +477,9 @@ object Downloads {
                             val isAuto = AutoDownloadManager.isQueuedForAutoDownload(id) ||
                                 DownloadSession.state.value.items.any { it.videoId == id && it.from == "AutoDownload" }
                             if (isAuto && (AppSettings.isHotspotActive(context) ||
-                                    com.music.bitchord.carplay.CarPlayWebBridge.serverRunning.value ||
                                     AppSettings.meteredConnection.value != false)
                             ) {
-                                Log.i(TAG, "Cancelling queued auto-download $id: hotspot/CarPlay/metered active")
+                                Log.i(TAG, "Cancelling queued auto-download $id: hotspot/metered active")
                                 cancel(id)
                                 handled += id
                                 return@withPermit
@@ -1584,7 +1583,7 @@ object Downloads {
                                 DownloadSession.running(id, fraction)
                             }
                         }
-                        val transcoded = com.music.bitchord.carplay.LocalAudioTranscoder.transcodeFileToM4a(
+                        val transcoded = LocalAudioTranscoder.transcodeFileToM4a(
                             context = context,
                             sourceUri = Uri.fromFile(tmpWebm),
                             destFile = tmpM4a,
@@ -1663,13 +1662,6 @@ object Downloads {
                 val savedUri = destination.commit()
                 pending = null
                 remember(song, track, savedUri, route.downloadFormat, artworkUri, lyricsSource = words?.source?.label)
-                if (route.extension == "webm") {
-                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                        runCatching {
-                            com.music.bitchord.carplay.LocalAudioTranscoder.getOrTranscode(context, track.videoId, savedUri)
-                        }
-                    }
-                }
                 DownloadSession.done(id)
                 clear(id)
                 Log.d(TAG, "saved $name")
@@ -1755,9 +1747,8 @@ object Downloads {
             error("Couldn't download this song from $name — check that it's still connected")
         }
         // MediaStore.Audio refuses audio/webm on affected Android versions, so only
-        // exported downloads ask for M4A. Private & Smart Downloads always keep the
-        // exact native best stream (Opus / FLAC) — LocalAudioTranscoder converts
-        // locally to 256kbps M4A on demand when streaming to iPhone / CarPlay.
+        // exported downloads transcode WebM/Opus -> M4A via LocalAudioTranscoder.
+        // Private & Smart Downloads always keep the exact native best stream (Opus / FLAC).
         val isExport = AppSettings.exportDownloads.value
         val requireM4a = isExport
         val strictM4a = false

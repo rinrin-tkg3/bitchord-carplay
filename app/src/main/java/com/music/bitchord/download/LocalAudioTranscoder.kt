@@ -1,4 +1,4 @@
-package com.music.bitchord.carplay
+package com.music.bitchord.download
 
 import android.content.Context
 import android.media.MediaCodec
@@ -9,49 +9,19 @@ import android.media.MediaMuxer
 import android.net.Uri
 import com.music.bitchord.data.DebugLog as Log
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
 /**
- * Transcodes downloaded audio that iOS AVPlayer cannot decode natively
- * (such as WebM Opus) into AAC in an M4A container on Android locally.
+ * Transcodes downloaded audio (such as WebM Opus) into 256 kbps LC-AAC in an
+ * M4A container on Android locally using [MediaExtractor], [MediaCodec], and [MediaMuxer].
  *
- * This ensures zero mobile data / tethering usage when iPhone CarPlay
- * plays songs that are downloaded on Android.
+ * Used when exporting downloads to Android MediaStore `Music/` on OS versions
+ * that reject `audio/webm`.
  */
 object LocalAudioTranscoder {
     private const val TAG = "LocalAudioTranscoder"
-    private val inFlight = ConcurrentHashMap<String, Mutex>()
-
-    fun getCachedFile(context: Context, videoId: String): File? {
-        val dir = File(context.cacheDir, "transcoded_ios")
-        val file = File(dir, "$videoId.m4a")
-        return if (file.exists() && file.length() > 1024L) file else null
-    }
-
-    suspend fun getOrTranscode(context: Context, videoId: String, sourceUri: Uri): File? = withContext(Dispatchers.IO) {
-        val cached = getCachedFile(context, videoId)
-        if (cached != null) return@withContext cached
-
-        val mutex = inFlight.computeIfAbsent(videoId) { Mutex() }
-        mutex.withLock {
-            val again = getCachedFile(context, videoId)
-            if (again != null) return@withLock again
-
-            val dir = File(context.cacheDir, "transcoded_ios")
-            if (!dir.exists()) dir.mkdirs()
-            val destFile = File(dir, "$videoId.m4a")
-            if (transcodeFileToM4a(context, sourceUri, destFile, label = videoId)) destFile else null
-        }
-    }
 
     /**
-     * Transcodes any locally decoded audio stream (Opus/WebM, FLAC, Vorbis, MP3, etc.)
-     * into a standard 256 kbps LC-AAC M4A file at [destFile] using Android's built-in
-     * MediaExtractor + MediaCodec + MediaMuxer pipeline.
+     * Transcodes [sourceUri] into a standard 256 kbps LC-AAC M4A file at [destFile].
      */
     fun transcodeFileToM4a(
         context: Context,
@@ -98,16 +68,20 @@ object LocalAudioTranscoder {
             val inputMime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "audio/opus"
             var sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else 48000
+            } else {
+                48000
+            }
             var channelCount = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else 2
+            } else {
+                2
+            }
 
             decoder = MediaCodec.createDecoderByType(inputMime)
             decoder.configure(inputFormat, null, null, 0)
             decoder.start()
 
-            // Standard LC-AAC at 256 kbps for transparent CarPlay / iOS playback
+            // Standard LC-AAC at 256 kbps for transparent M4A export
             val outputFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, 256_000)
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)

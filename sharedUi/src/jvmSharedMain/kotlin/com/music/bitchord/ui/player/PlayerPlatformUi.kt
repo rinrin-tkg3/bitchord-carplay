@@ -1,7 +1,10 @@
 package com.music.bitchord.ui.player
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 
 /** Milliseconds on the clock `SystemClock.uptimeMillis` reads on the phone. */
 internal expect fun uptimeMillis(): Long
@@ -59,3 +62,16 @@ internal expect fun DrawScope.clipShiftedDown(
     dy: Float,
     block: DrawScope.() -> Unit,
 )
+
+/** Whether platform RenderEffect metaball gooey bridging is available here. */
+internal expect fun materialGlassGooeySupported(): Boolean
+
+/**
+ * Applies a platform gooey metaball silhouette filter (`Blur` + Alpha Threshold)
+ * to a background shape layer when [enabled] is true on Android 12+.
+ */
+@Composable
+internal expect fun Modifier.materialGlassGooeyGroup(
+    enabled: Boolean,
+    blurRadius: Dp = 11.dp,
+): Modifier

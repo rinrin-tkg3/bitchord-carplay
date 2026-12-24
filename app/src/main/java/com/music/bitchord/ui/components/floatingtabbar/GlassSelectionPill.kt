@@ -13,8 +13,10 @@ package com.music.bitchord.ui.components.floatingtabbar
 
 import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -29,6 +31,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
@@ -37,13 +40,23 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AppUiStyle
+import com.music.bitchord.data.settings.GlassHqMaterial
+import com.music.bitchord.data.settings.GlassHqTint
 import com.music.bitchord.ui.components.LocalAppBackdrop
+import com.music.bitchord.ui.components.LocalAppUiStyle
+import com.music.bitchord.ui.components.LocalGlassHqMaterial
+import com.music.bitchord.ui.components.LocalGlassHqTint
+import com.music.bitchord.ui.components.LocalMaterialGlassMorph
 import com.music.bitchord.ui.components.backdrop.Backdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.LayerBackdrop
 import com.music.bitchord.ui.components.backdrop.drawBackdrop
+import com.music.bitchord.ui.components.backdrop.effects.glassHqLens
 import com.music.bitchord.ui.components.backdrop.effects.lens
 import com.music.bitchord.ui.components.backdrop.highlight.Highlight
+import com.music.bitchord.ui.components.backdrop.highlight.HighlightStyle
 import com.music.bitchord.ui.components.backdrop.shadow.Shadow
+import com.music.bitchord.ui.components.rememberMaterialGlassColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -503,23 +516,30 @@ internal fun FlatSelectionPill(
     color: Color,
     modifier: Modifier,
 ) {
-    val shape = remember { RoundedCornerShape(percent = 50) }
-    Box(modifier.background(color, shape))
+    val uiStyle = LocalAppUiStyle.current
+    val morph = LocalMaterialGlassMorph.current
+    val shape = remember(uiStyle, morph) {
+        if (uiStyle == AppUiStyle.MATERIAL_GLASS && morph) RoundedCornerShape(16.dp)
+        else RoundedCornerShape(percent = 50)
+    }
+    val rimModifier = when (uiStyle) {
+        AppUiStyle.GLASS_HQ -> Modifier.border(0.6.dp, Color.White.copy(alpha = 0.28f), shape)
+        AppUiStyle.MATERIAL_GLASS -> {
+            val mg = rememberMaterialGlassColors()
+            Modifier.border(0.75.dp, mg.rimColor.copy(alpha = 0.42f), shape)
+        }
+        else -> Modifier
+    }
+    Box(modifier.background(color, shape).then(rimModifier))
 }
 
 /**
  * The lifted pill: a lens over the tab bar that refracts the bar's own glass
  * and its tab row, drawn above both and free to stand past the bar's edges.
  *
- * Clear while it is lifted — the selection fill fades out as the material
- * comes on and back in as it goes — with a rim and a contact shadow that are
- * the first things shed on landing, and refraction that eases out behind them.
- * At the end of that it is drawing the bar, the fill and the tabs with no lens,
- * which is exactly what [FlatSelectionPill] under the tabs draws.
- *
- * Under [AppSettings.glassPerformance] it makes the same moves with no lens. The
- * fill stays on throughout, because with nothing bending behind it, a clear pill
- * would be a rim around nothing.
+ * Adapts to [AppUiStyle.GLASS_HQ] (optical bevel & 2-lobe rim) and
+ * [AppUiStyle.MATERIAL_GLASS] (M3E morphed squircle & tonal rim) while keeping
+ * [AppUiStyle.CLASSIC_LIQUID_GLASS] untouched.
  */
 @Composable
 internal fun GlassSelectionPill(
@@ -530,7 +550,16 @@ internal fun GlassSelectionPill(
     modifier: Modifier,
 ) {
     val page = LocalAppBackdrop.current
-    val shape = remember { RoundedCornerShape(percent = 50) }
+    val uiStyle = LocalAppUiStyle.current
+    val morph = LocalMaterialGlassMorph.current
+    val glassHqMaterial = LocalGlassHqMaterial.current
+    val glassHqTint = LocalGlassHqTint.current
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() <= 0.5f
+    val mgColors = if (uiStyle == AppUiStyle.MATERIAL_GLASS) rememberMaterialGlassColors(darkTheme = darkTheme) else null
+    val shape = remember(uiStyle, morph) {
+        if (uiStyle == AppUiStyle.MATERIAL_GLASS && morph) RoundedCornerShape(16.dp)
+        else RoundedCornerShape(percent = 50)
+    }
     val glassPerformance by AppSettings.glassPerformance.collectAsStateWithLifecycle()
     val backdrop = remember(page, barGlass, tabRow, fillColor, glassPerformance) {
         SelectionPillBackdrop(page, barGlass, tabRow) {
@@ -538,22 +567,47 @@ internal fun GlassSelectionPill(
             else fillColor.copy(alpha = fillColor.alpha * (1f - motion.material))
         }
     }
+    val isClear = glassHqMaterial == GlassHqMaterial.CLEAR
+    val hqTint = if (glassHqTint == GlassHqTint.NONE) Color.Transparent else Color(glassHqTint.argb).copy(alpha = 0.22f)
     Box(
         modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
             effects = {
                 if (!glassPerformance && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    lens(
-                        refractionHeight = LENS_HEIGHT.toPx() * motion.glassPresence,
-                        refractionAmount = LENS_AMOUNT.toPx() * motion.material,
-                        chromaticAberration = true,
-                    )
+                    if (uiStyle == AppUiStyle.GLASS_HQ) {
+                        glassHqLens(
+                            isClear = isClear,
+                            isDark = darkTheme,
+                            tintColor = hqTint,
+                            pressAmount = motion.glassPresence * 0.6f,
+                        )
+                    } else {
+                        lens(
+                            refractionHeight = LENS_HEIGHT.toPx() * motion.glassPresence,
+                            refractionAmount = LENS_AMOUNT.toPx() * motion.material,
+                            chromaticAberration = true,
+                        )
+                    }
                 }
             },
             highlight = {
                 val alpha = motion.material * rimOf(motion.glassPresence)
-                if (alpha > 0f) Highlight.Default.copy(alpha = alpha) else null
+                if (alpha <= 0f) null
+                else when (uiStyle) {
+                    AppUiStyle.GLASS_HQ -> Highlight(
+                        width = 0.75.dp,
+                        alpha = alpha,
+                        style = HighlightStyle.GlassHq(isClear = isClear, pressAmount = motion.glassPresence * 0.5f),
+                    )
+                    AppUiStyle.MATERIAL_GLASS -> Highlight.Default.copy(
+                        alpha = alpha,
+                        style = HighlightStyle.Default(
+                            color = mgColors?.rimColor?.copy(alpha = 0.6f) ?: Color.White.copy(alpha = 0.5f),
+                        ),
+                    )
+                    else -> Highlight.Default.copy(alpha = alpha)
+                }
             },
             shadow = {
                 val alpha = motion.material * rimOf(motion.glassPresence)

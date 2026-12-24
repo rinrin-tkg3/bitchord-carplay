@@ -1,12 +1,14 @@
 package com.music.bitchord.ui.components
 
 import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.Easing
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
@@ -17,6 +19,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AppUiStyle
+import com.music.bitchord.data.settings.GlassHqOptical
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeProgressive
@@ -82,6 +86,18 @@ fun TopFadeBlur(
     pageColor: Color,
     modifier: Modifier = Modifier,
 ) {
+    val uiStyle = LocalAppUiStyle.current
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val glassHqEasing = remember {
+        val shares = GlassHqOptical.PROGRESSIVE_BAND_SHARES
+        Easing { fraction ->
+            val t = fraction.coerceIn(0f, 1f)
+            val scaled = t * (shares.size - 1)
+            val idx = scaled.toInt().coerceIn(0, shares.lastIndex - 1)
+            val frac = scaled - idx
+            shares[idx] + (shares[idx + 1] - shares[idx]) * frac
+        }
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -98,11 +114,11 @@ fun TopFadeBlur(
             .hazeEffect(state = hazeState) {
                 backgroundColor = pageColor
                 tints = emptyList()
-                blurRadius = BLUR_MAX
+                blurRadius = if (isGlassHq) 30.dp else BLUR_MAX
                 noiseFactor = 0f
-                inputScale = HazeInputScale.Fixed(0.33f)
+                inputScale = HazeInputScale.Fixed(if (isGlassHq) 0.45f else 0.33f)
                 progressive = HazeProgressive.verticalGradient(
-                    easing = EaseInOut,
+                    easing = if (isGlassHq) glassHqEasing else EaseInOut,
                     startIntensity = 1f,
                     endIntensity = 0f,
                 )

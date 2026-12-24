@@ -184,6 +184,8 @@ import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
 import com.music.bitchord.data.settings.ThemeMode
 import com.music.bitchord.data.settings.AppFont
+import com.music.bitchord.data.settings.AppUiStyle
+import com.music.bitchord.data.settings.GlassHqMaterial
 import com.music.bitchord.data.settings.PlayerTheme
 import com.music.bitchord.data.stats.Backup
 import com.music.bitchord.playback.AudioCache
@@ -220,7 +222,6 @@ fun SettingsScreen(
     onSources: () -> Unit,
     onListenTogether: () -> Unit,
     onWearOs: () -> Unit,
-    onCarPlay: () -> Unit = {},
     /** Opens [ConnectScreen]: the BitChord desktop app on the same network. */
     onConnect: () -> Unit = {},
     onSpotifyCanvasAuth: () -> Unit,
@@ -275,6 +276,14 @@ fun SettingsScreen(
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val disableBlendEffects by AppSettings.disableBlendEffects.collectAsStateWithLifecycle()
     val liquidGlass by AppSettings.liquidGlass.collectAsStateWithLifecycle()
+    val uiStyle by AppSettings.uiStyle.collectAsStateWithLifecycle()
+    val glassHqMaterial by AppSettings.glassHqMaterial.collectAsStateWithLifecycle()
+    val glassHqTint by AppSettings.glassHqTint.collectAsStateWithLifecycle()
+    val glassHqInteractiveFlex by AppSettings.glassHqInteractiveFlex.collectAsStateWithLifecycle()
+    val materialGlassPalette by AppSettings.materialGlassPalette.collectAsStateWithLifecycle()
+    val materialGlassMorph by AppSettings.materialGlassMorph.collectAsStateWithLifecycle()
+    val materialGlassGooey by AppSettings.materialGlassGooey.collectAsStateWithLifecycle()
+    var showUiStylePicker by remember { mutableStateOf(false) }
     val glassPerformance by AppSettings.glassPerformance.collectAsStateWithLifecycle()
     val progressiveBlur by AppSettings.progressiveBlur.collectAsStateWithLifecycle()
     val liquidGlassSupported = isGlassSupported()
@@ -551,15 +560,6 @@ fun SettingsScreen(
                         } ?: stringResource(R.string.listen_together_subtitle),
                         badge = party.members.size.takeIf { party.inParty && it > 1 }?.toString(),
                         onClick = onListenTogether,
-                    )
-                }
-                val carPlayTitle = "CarPlay / iPhone 連携"
-                row(carPlayTitle, "carplay", "iphone", "tethering", "bluetooth", "テザリング", "車", "同期") {
-                    SettingsRow(
-                        icon = SfIcons.Radio,
-                        title = carPlayTitle,
-                        subtitle = "テザリング経由でiPhone 7から音楽再生＆双方向操作",
-                        onClick = onCarPlay,
                     )
                 }
                 // The other way to play with another device: your own PC, on
@@ -1319,28 +1319,105 @@ fun SettingsScreen(
                     onClick = { AppSettings.setDisableBlendEffects(!disableBlendEffects) },
                 )
             }
-            val liquidGlassTitle = stringResource(R.string.liquid_glass)
-            row(liquidGlassTitle, "glass", "blur") {
+            val uiStyleTitle = "UIデザイン・ガラススタイル"
+            row(
+                uiStyleTitle,
+                "ui",
+                "style",
+                "design",
+                "glass",
+                "blur",
+                "liquid glass",
+                "material glass",
+                "m3e",
+                "glass-hq",
+                "ios 26",
+                "metaball",
+                "メタボール",
+                "形状モーフ",
+                "ガラス",
+                "デザイン",
+            ) {
                 SettingsRow(
                     icon = SfIcons.AutoAwesome,
-                    title = liquidGlassTitle,
-                    subtitle = stringResource(
-                        if (liquidGlassSupported) {
-                            R.string.liquid_glass_subtitle
-                        } else {
-                            R.string.liquid_glass_unavailable
-                        },
-                    ),
-                    enabled = liquidGlassSupported,
-                    trailing = {
-                        IosSwitch(
-                            checked = liquidGlass,
-                            onCheckedChange = AppSettings::setLiquidGlass,
-                            enabled = liquidGlassSupported,
-                        )
+                    title = uiStyleTitle,
+                    subtitle = if (liquidGlassSupported) {
+                        "${uiStyle.label} — ${uiStyle.subtitle}"
+                    } else {
+                        stringResource(R.string.liquid_glass_unavailable)
                     },
-                    onClick = { AppSettings.setLiquidGlass(!liquidGlass) },
+                    trailing = { Chevron() },
+                    onClick = { showUiStylePicker = true },
                 )
+                SegmentedControl(
+                    options = listOf("標準UI", "既存ガラス", "Glass-HQ", "Material Glass"),
+                    selectedIndex = AppUiStyle.entries.indexOf(uiStyle),
+                    onSelect = { AppSettings.setUiStyle(AppUiStyle.entries[it]) },
+                    disabled = if (liquidGlassSupported) emptySet() else setOf(1, 2, 3),
+                    modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                )
+            }
+            if (showUiStylePicker) {
+                UiStylePickerDialog(
+                    selected = uiStyle,
+                    glassSupported = liquidGlassSupported,
+                    onSelect = {
+                        AppSettings.setUiStyle(it)
+                        showUiStylePicker = false
+                    },
+                    onDismiss = { showUiStylePicker = false },
+                )
+            }
+            if (uiStyle == AppUiStyle.GLASS_HQ && liquidGlassSupported) {
+                row("Glass-HQ 質感", "regular", "clear", "glass-hq", "ios 26", divided = false) {
+                    Text(
+                        text = "質感プリセット (Regular / Clear)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 8.dp),
+                    )
+                    SegmentedControl(
+                        options = GlassHqMaterial.entries.map { it.label },
+                        selectedIndex = GlassHqMaterial.entries.indexOf(glassHqMaterial),
+                        onSelect = { AppSettings.setGlassHqMaterial(GlassHqMaterial.entries[it]) },
+                        modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 12.dp),
+                    )
+                }
+                row("ガラスティント色", "tint", "color", "glass-hq", divided = false) {
+                    GlassHqTintSelectorRow(
+                        selected = glassHqTint,
+                        onSelect = AppSettings::setGlassHqTint,
+                    )
+                }
+                row("インタラクティブ傾き・光彩 (Flex)", "flex", "interactive", "tilt", "glow", "glass-hq", divided = false) {
+                    SettingsSubRow(
+                        title = "インタラクティブ傾き・光彩 (Flex)",
+                        checked = glassHqInteractiveFlex,
+                        onCheckedChange = AppSettings::setGlassHqInteractiveFlex,
+                    )
+                }
+            }
+            if (uiStyle == AppUiStyle.MATERIAL_GLASS && liquidGlassSupported) {
+                row("M3E トナルパレット", "palette", "color", "material glass", "m3e", divided = false) {
+                    MaterialGlassPaletteSelectorRow(
+                        selected = materialGlassPalette,
+                        onSelect = AppSettings::setMaterialGlassPalette,
+                    )
+                }
+                row("M3E 形状モーフ・バネ押下 (1.12x)", "morph", "shape", "press", "material glass", "m3e", divided = false) {
+                    SettingsSubRow(
+                        title = "M3E 形状モーフ・バネ押下 (1.12x)",
+                        checked = materialGlassMorph,
+                        onCheckedChange = AppSettings::setMaterialGlassMorph,
+                    )
+                }
+                row("メタボール融合 (Gooey Merge)", "gooey", "metaball", "merge", "material glass", "メタボール", divided = false) {
+                    SettingsSubRow(
+                        title = "メタボール融合 (Gooey Merge)",
+                        checked = materialGlassGooey,
+                        onCheckedChange = AppSettings::setMaterialGlassGooey,
+                    )
+                }
             }
             // One line each, like Direct Source Stream under Sources, and only
             // while Liquid Glass is on: they qualify the glass rather than standing

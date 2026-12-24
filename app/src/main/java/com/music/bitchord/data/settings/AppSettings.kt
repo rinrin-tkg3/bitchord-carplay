@@ -705,6 +705,27 @@ object AppSettings {
     /** Real backdrop-sampled glass (blur, lens refraction) on the floating nav bar, Android 12+ only. */
     val liquidGlass = MutableStateFlow(false)
 
+    /** Active UI & liquid glass style selectable in Settings (including existing UI options). */
+    val uiStyle = MutableStateFlow(AppUiStyle.CLASSIC_FROST)
+
+    /** Optical surface preset when [uiStyle] is [AppUiStyle.GLASS_HQ]. */
+    val glassHqMaterial = MutableStateFlow(GlassHqMaterial.REGULAR)
+
+    /** Optional glass tint preset when [uiStyle] is [AppUiStyle.GLASS_HQ]. */
+    val glassHqTint = MutableStateFlow(GlassHqTint.NONE)
+
+    /** Interactive press/drag lean physics and pointer glow for [AppUiStyle.GLASS_HQ]. */
+    val glassHqInteractiveFlex = MutableStateFlow(true)
+
+    /** Tonal expressive palette preset when [uiStyle] is [AppUiStyle.MATERIAL_GLASS]. */
+    val materialGlassPalette = MutableStateFlow(MaterialGlassPalette.DYNAMIC_ARTWORK)
+
+    /** M3 Expressive 1.12x spring press + pill-to-squircle shape morphing for [AppUiStyle.MATERIAL_GLASS]. */
+    val materialGlassMorph = MutableStateFlow(true)
+
+    /** Gooey metaball smooth-union merge across grouped controls for [AppUiStyle.MATERIAL_GLASS]. */
+    val materialGlassGooey = MutableStateFlow(true)
+
     /**
      * Frosts the glass instead of refracting it, for phones the lens shader is too
      * much for: the bar's rim, shadow, tint and motion all stay. A Liquid Glass
@@ -881,9 +902,6 @@ object AppSettings {
 
     /** Opens the full Now Playing player sheet immediately when tapping a song on the Home screen. */
     val openPlayerOnHomeSongTap = MutableStateFlow(false)
-
-    /** Enables the local HTTP server for the iPhone 7 / Apple CarPlay Web Companion. */
-    val carPlayServerEnabled = MutableStateFlow(true)
 
     /** The databases [syncedLyrics] may ask. Empty is the same as off. */
     val lyricsSources = MutableStateFlow(LyricsSource.offered.toSet())
@@ -1468,7 +1486,22 @@ object AppSettings {
         smartVersionAlignment.value = prefs.getBoolean(KEY_SMART_VERSION_ALIGNMENT, true)
         reduceDynamicBlur.value = prefs.getBoolean(KEY_REDUCE_BLUR, false)
         disableBlendEffects.value = prefs.getBoolean(KEY_DISABLE_BLEND_EFFECTS, false)
-        liquidGlass.value = prefs.getBoolean(KEY_LIQUID_GLASS, false)
+        val legacyLiquidGlass = prefs.getBoolean(KEY_LIQUID_GLASS, false)
+        val resolvedUiStyle = resolveUiStyle(prefs.getString(KEY_UI_STYLE, null), legacyLiquidGlass)
+        uiStyle.value = resolvedUiStyle
+        liquidGlass.value = resolvedUiStyle.usesLiquidGlassPipeline
+        glassHqMaterial.value = prefs.getString(KEY_GLASS_HQ_MATERIAL, null)
+            ?.let { name -> GlassHqMaterial.entries.firstOrNull { it.name == name } }
+            ?: GlassHqMaterial.REGULAR
+        glassHqTint.value = prefs.getString(KEY_GLASS_HQ_TINT, null)
+            ?.let { name -> GlassHqTint.entries.firstOrNull { it.name == name } }
+            ?: GlassHqTint.NONE
+        glassHqInteractiveFlex.value = prefs.getBoolean(KEY_GLASS_HQ_INTERACTIVE_FLEX, true)
+        materialGlassPalette.value = prefs.getString(KEY_MATERIAL_GLASS_PALETTE, null)
+            ?.let { name -> MaterialGlassPalette.entries.firstOrNull { it.name == name } }
+            ?: MaterialGlassPalette.DYNAMIC_ARTWORK
+        materialGlassMorph.value = prefs.getBoolean(KEY_MATERIAL_GLASS_MORPH, true)
+        materialGlassGooey.value = prefs.getBoolean(KEY_MATERIAL_GLASS_GOOEY, true)
         glassPerformance.value = prefs.getBoolean(KEY_GLASS_PERFORMANCE, false)
         progressiveBlur.value = prefs.getBoolean(KEY_PROGRESSIVE_BLUR, false)
         lyricsBlur.value = prefs.getBoolean(KEY_LYRICS_BLUR, true)
@@ -1529,7 +1562,6 @@ object AppSettings {
         carMarqueeSpeedMs.value = prefs.getLong(KEY_CAR_MARQUEE_SPEED_MS, 500L).coerceIn(250L, 1_000L)
         carMarqueeBluetoothOnly.value = prefs.getBoolean(KEY_CAR_MARQUEE_BLUETOOTH_ONLY, true)
         openPlayerOnHomeSongTap.value = prefs.getBoolean(KEY_OPEN_PLAYER_ON_HOME_SONG_TAP, false)
-        carPlayServerEnabled.value = prefs.getBoolean(KEY_CARPLAY_SERVER_ENABLED, true)
         lyricsSources.value = readLyricsSources()
         lyricsSourceOrder.value = readLyricsSourceOrder()
         prioritizeSyllableSync.value = prefs.getBoolean(KEY_PRIORITIZE_SYLLABLE_SYNC, false)
@@ -2131,8 +2163,52 @@ object AppSettings {
     }
 
     fun setLiquidGlass(value: Boolean) {
-        liquidGlass.value = value
-        prefs.edit().putBoolean(KEY_LIQUID_GLASS, value).apply()
+        val nextStyle = when {
+            !value -> AppUiStyle.CLASSIC_FROST
+            uiStyle.value == AppUiStyle.CLASSIC_FROST -> AppUiStyle.CLASSIC_LIQUID_GLASS
+            else -> uiStyle.value
+        }
+        setUiStyle(nextStyle)
+    }
+
+    fun setUiStyle(style: AppUiStyle) {
+        uiStyle.value = style
+        val usesGlass = style.usesLiquidGlassPipeline
+        liquidGlass.value = usesGlass
+        prefs.edit()
+            .putString(KEY_UI_STYLE, style.name)
+            .putBoolean(KEY_LIQUID_GLASS, usesGlass)
+            .apply()
+    }
+
+    fun setGlassHqMaterial(material: GlassHqMaterial) {
+        glassHqMaterial.value = material
+        prefs.edit().putString(KEY_GLASS_HQ_MATERIAL, material.name).apply()
+    }
+
+    fun setGlassHqTint(tint: GlassHqTint) {
+        glassHqTint.value = tint
+        prefs.edit().putString(KEY_GLASS_HQ_TINT, tint.name).apply()
+    }
+
+    fun setGlassHqInteractiveFlex(enabled: Boolean) {
+        glassHqInteractiveFlex.value = enabled
+        prefs.edit().putBoolean(KEY_GLASS_HQ_INTERACTIVE_FLEX, enabled).apply()
+    }
+
+    fun setMaterialGlassPalette(palette: MaterialGlassPalette) {
+        materialGlassPalette.value = palette
+        prefs.edit().putString(KEY_MATERIAL_GLASS_PALETTE, palette.name).apply()
+    }
+
+    fun setMaterialGlassMorph(enabled: Boolean) {
+        materialGlassMorph.value = enabled
+        prefs.edit().putBoolean(KEY_MATERIAL_GLASS_MORPH, enabled).apply()
+    }
+
+    fun setMaterialGlassGooey(enabled: Boolean) {
+        materialGlassGooey.value = enabled
+        prefs.edit().putBoolean(KEY_MATERIAL_GLASS_GOOEY, enabled).apply()
     }
 
     fun setGlassPerformance(value: Boolean) {
@@ -2361,11 +2437,6 @@ object AppSettings {
     fun setOpenPlayerOnHomeSongTap(value: Boolean) {
         openPlayerOnHomeSongTap.value = value
         prefs.edit().putBoolean(KEY_OPEN_PLAYER_ON_HOME_SONG_TAP, value).apply()
-    }
-
-    fun setCarPlayServerEnabled(value: Boolean) {
-        carPlayServerEnabled.value = value
-        prefs.edit().putBoolean(KEY_CARPLAY_SERVER_ENABLED, value).apply()
     }
 
     fun setAnimatedCanvas(value: Boolean) {
@@ -3225,6 +3296,13 @@ object AppSettings {
     private const val KEY_REDUCE_BLUR = "reduce_dynamic_blur"
     private const val KEY_DISABLE_BLEND_EFFECTS = "disable_blend_effects"
     private const val KEY_LIQUID_GLASS = "liquid_glass"
+    private const val KEY_UI_STYLE = "app_ui_style"
+    private const val KEY_GLASS_HQ_MATERIAL = "glass_hq_material"
+    private const val KEY_GLASS_HQ_TINT = "glass_hq_tint"
+    private const val KEY_GLASS_HQ_INTERACTIVE_FLEX = "glass_hq_interactive_flex"
+    private const val KEY_MATERIAL_GLASS_PALETTE = "material_glass_palette"
+    private const val KEY_MATERIAL_GLASS_MORPH = "material_glass_morph"
+    private const val KEY_MATERIAL_GLASS_GOOEY = "material_glass_gooey"
     private const val KEY_GLASS_PERFORMANCE = "glass_performance"
     private const val KEY_PROGRESSIVE_BLUR = "progressive_blur"
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
@@ -3260,7 +3338,6 @@ object AppSettings {
     private const val KEY_CAR_MARQUEE_SPEED_MS = "car_marquee_speed_ms"
     private const val KEY_CAR_MARQUEE_BLUETOOTH_ONLY = "car_marquee_bluetooth_only"
     private const val KEY_OPEN_PLAYER_ON_HOME_SONG_TAP = "open_player_on_home_song_tap"
-    private const val KEY_CARPLAY_SERVER_ENABLED = "carplay_server_enabled"
     private const val KEY_LYRICS_SOURCES = "lyrics_sources"
     private const val KEY_LYRICS_SOURCES_SEEN = "lyrics_sources_seen"
     private const val KEY_LYRICS_SOURCE_ORDER = "lyrics_source_order"

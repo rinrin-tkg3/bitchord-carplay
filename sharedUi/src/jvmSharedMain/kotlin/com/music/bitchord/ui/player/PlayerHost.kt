@@ -11,8 +11,12 @@ import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.lyrics.UnsyncedLyricAnchor
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.settings.AppUiStyle
 import com.music.bitchord.data.settings.AudioQuality
+import com.music.bitchord.data.settings.GlassHqMaterial
+import com.music.bitchord.data.settings.GlassHqTint
 import com.music.bitchord.data.settings.LastPlayerScreen
+import com.music.bitchord.data.settings.MaterialGlassPalette
 import com.music.bitchord.data.settings.PlayerTheme
 import com.music.bitchord.data.settings.SeekBarStyle
 import com.music.bitchord.data.settings.SmartAnalysis
@@ -388,6 +392,13 @@ interface PlayerSettingsSource {
     val lastPlayerScreen: StateFlow<LastPlayerScreen>
     val playerTheme: StateFlow<PlayerTheme>
     val seekBarStyle: StateFlow<SeekBarStyle> get() = DefaultSeekBarStyle
+    val uiStyle: StateFlow<AppUiStyle> get() = DefaultUiStyle
+    val glassHqMaterial: StateFlow<GlassHqMaterial> get() = DefaultGlassHqMaterial
+    val glassHqTint: StateFlow<GlassHqTint> get() = DefaultGlassHqTint
+    val glassHqInteractiveFlex: StateFlow<Boolean> get() = DefaultTrueState
+    val materialGlassPalette: StateFlow<MaterialGlassPalette> get() = DefaultMaterialGlassPalette
+    val materialGlassMorph: StateFlow<Boolean> get() = DefaultTrueState
+    val materialGlassGooey: StateFlow<Boolean> get() = DefaultTrueState
     val lyricsBlur: StateFlow<Boolean>
     val lyricsOffsetMs: StateFlow<Int>
     /** Automatic acoustic Bluetooth lag compensation (ms), added on top of [lyricsOffsetMs]. */
@@ -468,6 +479,10 @@ private val NullStringState: StateFlow<String?> = MutableStateFlow(null)
 private val DefaultTrueState: StateFlow<Boolean> = MutableStateFlow(true)
 private val DefaultOneFloatState: StateFlow<Float> = MutableStateFlow(1.0f)
 private val DefaultSeekBarStyle: StateFlow<SeekBarStyle> = MutableStateFlow(SeekBarStyle.CAPSULE)
+private val DefaultUiStyle: StateFlow<AppUiStyle> = MutableStateFlow(AppUiStyle.CLASSIC_FROST)
+private val DefaultGlassHqMaterial: StateFlow<GlassHqMaterial> = MutableStateFlow(GlassHqMaterial.REGULAR)
+private val DefaultGlassHqTint: StateFlow<GlassHqTint> = MutableStateFlow(GlassHqTint.NONE)
+private val DefaultMaterialGlassPalette: StateFlow<MaterialGlassPalette> = MutableStateFlow(MaterialGlassPalette.DYNAMIC_ARTWORK)
 
 /** The lyric offset sheet's range, in milliseconds either way. */
 const val MIN_LYRICS_OFFSET_MS = -5_000

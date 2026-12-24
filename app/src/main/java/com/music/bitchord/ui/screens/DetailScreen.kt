@@ -13,8 +13,18 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import com.music.bitchord.data.settings.AppUiStyle
+import com.music.bitchord.data.settings.MaterialGlassGeometry
+import com.music.bitchord.ui.components.LocalAppUiStyle
+import com.music.bitchord.ui.components.LocalMaterialGlassMorph
+import com.music.bitchord.ui.components.glassHqFlex
 import com.music.bitchord.ui.components.liquidGlassRim
+import com.music.bitchord.ui.components.rememberGlassHqFlexState
+import com.music.bitchord.ui.components.rememberMaterialGlassColors
+import com.music.bitchord.ui.components.rememberMaterialGlassPressProgress
+import com.music.bitchord.ui.components.rememberMaterialGlassShape
 import com.music.bitchord.ui.components.continuous
 import com.music.bitchord.ui.components.FadingText
 import com.music.bitchord.ui.components.longPressMenuClickable
@@ -1692,22 +1702,50 @@ private fun ActionPill(
     // Resume rather than a flat tap: both start a queue, and the rising pair
     // says so.
     val haptics = rememberHaptics()
-    val content = if (filled) Color.Black else MaterialTheme.colorScheme.onSurface
+    val uiStyle = LocalAppUiStyle.current
+    val mgMorph = LocalMaterialGlassMorph.current
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val isMaterialGlass = uiStyle == AppUiStyle.MATERIAL_GLASS
+    val mgColors = if (isMaterialGlass) rememberMaterialGlassColors() else null
+    val interactionSource = remember { MutableInteractionSource() }
+    val flexState = rememberGlassHqFlexState(enabled = isGlassHq)
+    val mgPress = rememberMaterialGlassPressProgress(interactionSource, enabled = isMaterialGlass)
+    val pillShape = if (isMaterialGlass && mgMorph) {
+        rememberMaterialGlassShape(heightDp = size, active = false, pressedProgress = mgPress)
+    } else {
+        CircleShape
+    }
+    val mgScale = if (isMaterialGlass) 1f + (MaterialGlassGeometry.PRESS_SCALE - 1f) * mgPress else 1f
+    val content = when {
+        isMaterialGlass && mgColors != null -> if (filled) mgColors.onAccentColor else mgColors.onContainerColor
+        filled -> Color.Black
+        else -> MaterialTheme.colorScheme.onSurface
+    }
     Row(
         modifier = modifier
+            .then(if (isGlassHq) Modifier.glassHqFlex(flexState) else Modifier)
+            .graphicsLayer {
+                scaleX = mgScale
+                scaleY = mgScale
+            }
             .height(size)
-            .clip(CircleShape)
+            .clip(pillShape)
             .then(
-                if (filled) {
-                    Modifier.background(Color.White)
-                } else {
-                    Modifier
-                        .background(Color.White.copy(alpha = LIGHT_FILL_ALPHA), CircleShape)
-                        .liquidGlassRim(CircleShape)
-                        .border(1.dp, Color.White.copy(alpha = TOP_RELEASE_EDGE_ALPHA), CircleShape)
+                when {
+                    isMaterialGlass && mgColors != null && filled ->
+                        Modifier.background(mgColors.accentColor, pillShape)
+                    isMaterialGlass && mgColors != null ->
+                        Modifier
+                            .background(mgColors.containerColor.copy(alpha = 0.72f), pillShape)
+                            .liquidGlassRim(pillShape)
+                    filled -> Modifier.background(Color.White)
+                    else -> Modifier
+                        .background(Color.White.copy(alpha = LIGHT_FILL_ALPHA), pillShape)
+                        .liquidGlassRim(pillShape)
+                        .border(1.dp, Color.White.copy(alpha = TOP_RELEASE_EDGE_ALPHA), pillShape)
                 },
             )
-            .clickable {
+            .clickable(interactionSource = interactionSource, indication = null) {
                 haptics.play(Haptic.Resume)
                 onClick()
             }
@@ -1803,17 +1841,41 @@ private fun CircleIconButton(
     enabled: Boolean = true,
 ) {
     val haptics = rememberHaptics()
+    val uiStyle = LocalAppUiStyle.current
+    val mgMorph = LocalMaterialGlassMorph.current
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val isMaterialGlass = uiStyle == AppUiStyle.MATERIAL_GLASS
+    val mgColors = if (isMaterialGlass) rememberMaterialGlassColors() else null
+    val interactionSource = remember { MutableInteractionSource() }
+    val flexState = rememberGlassHqFlexState(enabled = isGlassHq && enabled)
+    val mgPress = rememberMaterialGlassPressProgress(interactionSource, enabled = isMaterialGlass && enabled)
+    val buttonShape = if (isMaterialGlass && mgMorph) {
+        rememberMaterialGlassShape(heightDp = size, active = false, pressedProgress = mgPress)
+    } else {
+        CircleShape
+    }
+    val mgScale = if (isMaterialGlass) 1f + (MaterialGlassGeometry.PRESS_SCALE - 1f) * mgPress else 1f
+    val iconTint = if (isMaterialGlass && mgColors != null) mgColors.onContainerColor else MaterialTheme.colorScheme.onSurface
     Box(
         modifier = Modifier
+            .then(if (isGlassHq && enabled) Modifier.glassHqFlex(flexState) else Modifier)
+            .graphicsLayer {
+                scaleX = mgScale
+                scaleY = mgScale
+            }
             .size(size)
             .alpha(if (enabled) 1f else DISABLED_ACTION_ALPHA)
-            .clip(CircleShape)
-            .background(Color.White.copy(alpha = LIGHT_FILL_ALPHA), CircleShape)
+            .clip(buttonShape)
+            .background(
+                if (isMaterialGlass && mgColors != null) mgColors.containerColor.copy(alpha = 0.72f)
+                else Color.White.copy(alpha = LIGHT_FILL_ALPHA),
+                buttonShape,
+            )
             // The glass rim the floating bars wear, with Liquid Glass on. Rim
             // only: over the page's flat tint a blurred fill would look the same.
-            .liquidGlassRim(CircleShape)
-            .border(1.dp, Color.White.copy(alpha = TOP_RELEASE_EDGE_ALPHA), CircleShape)
-            .clickable(enabled = enabled) {
+            .liquidGlassRim(buttonShape)
+            .border(1.dp, Color.White.copy(alpha = TOP_RELEASE_EDGE_ALPHA), buttonShape)
+            .clickable(interactionSource = interactionSource, indication = null, enabled = enabled) {
                 haptics.play(haptic)
                 onClick()
             },
@@ -1822,7 +1884,7 @@ private fun CircleIconButton(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = MaterialTheme.colorScheme.onSurface,
+            tint = iconTint,
             modifier = Modifier.size(size * 0.44f),
         )
     }

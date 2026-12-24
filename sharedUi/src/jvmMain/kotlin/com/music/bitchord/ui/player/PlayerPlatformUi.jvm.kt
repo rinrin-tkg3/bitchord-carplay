@@ -4,10 +4,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.unit.Dp
 import java.util.Locale
 import kotlin.math.floor
 import kotlin.math.round
@@ -129,3 +131,11 @@ internal actual fun DrawScope.clipShiftedDown(
     canvas.restore()
     paint.close()
 }
+
+internal actual fun materialGlassGooeySupported(): Boolean = false
+
+@Composable
+internal actual fun Modifier.materialGlassGooeyGroup(
+    enabled: Boolean,
+    blurRadius: Dp,
+): Modifier = this

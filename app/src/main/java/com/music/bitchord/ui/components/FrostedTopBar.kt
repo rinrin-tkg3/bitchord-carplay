@@ -40,9 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import com.music.bitchord.ui.icons.SfIcons
 import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Person
-import com.music.bitchord.carplay.CarPlayWebBridge
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -95,6 +93,8 @@ import kotlinx.coroutines.launch
 import com.music.bitchord.R
 import com.music.bitchord.data.model.Account
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AppUiStyle
+import com.music.bitchord.data.settings.MaterialGlassGeometry
 import com.music.bitchord.data.settings.ThemeMode
 import com.music.bitchord.ui.components.backdrop.backdrops.layerBackdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.rememberLayerBackdrop
@@ -389,7 +389,21 @@ private fun ArtworkPageBackButton(
     hazeState: HazeState?,
     modifier: Modifier = Modifier,
 ) {
-    val shape = CircleShape
+    val uiStyle = LocalAppUiStyle.current
+    val mgMorph = LocalMaterialGlassMorph.current
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val isMaterialGlass = uiStyle == AppUiStyle.MATERIAL_GLASS
+    val flexState = rememberGlassHqFlexState(enabled = isGlassHq)
+    val interactionSource = remember { MutableInteractionSource() }
+    val mgPress = rememberMaterialGlassPressProgress(interactionSource, enabled = isMaterialGlass)
+    val mgShape = rememberMaterialGlassShape(
+        heightDp = TOP_CONTROL_SIZE,
+        active = false,
+        pressedProgress = mgPress,
+        enabled = isMaterialGlass && mgMorph,
+    )
+    val shape = if (isMaterialGlass && mgMorph) mgShape else CircleShape
+    val mgScale = if (isMaterialGlass) 1f + (MaterialGlassGeometry.PRESS_SCALE - 1f) * mgPress else 1f
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val useLiquidGlass = LocalLiquidGlassEnabled.current && isGlassSupported()
     val contentColor = if (useLiquidGlass && !reduceDynamicBlur) {
@@ -400,9 +414,15 @@ private fun ArtworkPageBackButton(
 
     IconButton(
         onClick = onClick,
+        interactionSource = interactionSource,
         modifier = modifier
+            .then(if (isGlassHq) Modifier.glassHqFlex(flexState) else Modifier)
+            .graphicsLayer {
+                scaleX = mgScale
+                scaleY = mgScale
+            }
             .size(TOP_CONTROL_SIZE)
-            .then(artworkPageSurface(shape = shape, hazeState = hazeState)),
+            .then(artworkPageSurface(shape = shape, hazeState = hazeState, flexState = flexState)),
     ) {
         Icon(
             SfIcons.ArrowBack,
@@ -419,9 +439,16 @@ private fun ArtworkPageActions(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
+    val uiStyle = LocalAppUiStyle.current
+    val mgMorph = LocalMaterialGlassMorph.current
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val isMaterialGlass = uiStyle == AppUiStyle.MATERIAL_GLASS
+    val flexState = rememberGlassHqFlexState(enabled = isGlassHq)
+    val actionShape = if (isMaterialGlass && mgMorph) RoundedCornerShape(16.dp) else CircleShape
     ActionsRow(
         modifier = modifier
-            .then(artworkPageSurface(shape = CircleShape, hazeState = hazeState))
+            .then(if (isGlassHq) Modifier.glassHqFlex(flexState) else Modifier)
+            .then(artworkPageSurface(shape = actionShape, hazeState = hazeState, flexState = flexState))
             // Keep the right edge fixed while a new action opens room to its
             // left. The surface itself therefore grows instead of jumping to
             // its new width in a single frame.
@@ -525,6 +552,7 @@ private fun Modifier.artworkActionEdgePadding(): Modifier = layout { measurable,
 private fun artworkPageSurface(
     shape: CornerBasedShape,
     hazeState: HazeState?,
+    flexState: GlassHqFlexState? = null,
 ): Modifier {
     val container = MaterialTheme.colorScheme.surface
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
@@ -534,7 +562,7 @@ private fun artworkPageSurface(
         .clip(shape)
         .then(
             when {
-                useLiquidGlass -> Modifier.liquidGlass(shape)
+                useLiquidGlass -> Modifier.liquidGlass(shape = shape, flexState = flexState)
                 reduceDynamicBlur || hazeState == null -> Modifier.background(container)
                 else -> Modifier.optimizedHazeEffect(
                     state = hazeState,
@@ -792,7 +820,14 @@ fun TopBarThemeSelector(
         lastHapticTab = selectedIndex
     }
 
-    val pillShape = remember { RoundedCornerShape(percent = 50) }
+    val uiStyle = LocalAppUiStyle.current
+    val mgMorph = LocalMaterialGlassMorph.current
+    val isGlassHq = uiStyle == AppUiStyle.GLASS_HQ
+    val isMaterialGlass = uiStyle == AppUiStyle.MATERIAL_GLASS
+    val flexState = rememberGlassHqFlexState(enabled = isGlassHq)
+    val pillShape = remember(isMaterialGlass, mgMorph) {
+        if (isMaterialGlass && mgMorph) RoundedCornerShape(16.dp) else RoundedCornerShape(percent = 50)
+    }
     val contentColor = if (glassPill) glassContentColor() else MaterialTheme.colorScheme.onSurface
     val selectedColor = contentColor
     val unselectedColor = contentColor.copy(alpha = 0.65f)
@@ -802,12 +837,16 @@ fun TopBarThemeSelector(
         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
     }
 
-    Box(modifier = modifier.height(TOP_CONTROL_SIZE)) {
+    Box(
+        modifier = modifier
+            .height(TOP_CONTROL_SIZE)
+            .then(if (isGlassHq) Modifier.glassHqFlex(flexState) else Modifier),
+    ) {
         CompositionLocalProvider(LocalGlassExport provides barGlass) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .then(artworkPageSurface(shape = pillShape, hazeState = hazeState))
+                    .then(artworkPageSurface(shape = pillShape, hazeState = hazeState, flexState = flexState))
                     .padding(pillInset),
             ) {
                 if (showPill && (!glassPill || pill.isFlat)) {
@@ -1033,57 +1072,6 @@ fun TopBarFpsCounter(
                 ),
                 color = contentColor.copy(alpha = 0.74f),
                 maxLines = 1,
-            )
-        }
-    }
-}
-
-/**
- * Compact CarPlay / iPhone Companion button displayed in the Home top bar.
- * Shows a green dot when outputting audio to iPhone/CarPlay, or a blue dot when an iPhone is connected.
- */
-@OptIn(ExperimentalHazeMaterialsApi::class)
-@Composable
-fun TopBarCarPlayButton(
-    onClick: () -> Unit,
-    hazeState: HazeState?,
-    modifier: Modifier = Modifier,
-) {
-    val carPlaySession by CarPlayWebBridge.carPlaySession.collectAsStateWithLifecycle()
-    val connectedClients by CarPlayWebBridge.connectedClients.collectAsStateWithLifecycle()
-    val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
-    val useLiquidGlass = LocalLiquidGlassEnabled.current && isGlassSupported()
-    val useGlass = useLiquidGlass && !reduceDynamicBlur
-    val contentColor = if (useGlass) glassContentColor() else MaterialTheme.colorScheme.onSurface
-
-    val badgeColor = when {
-        carPlaySession -> Color(0xFF30D158)
-        connectedClients > 0 -> Color(0xFF0A84FF)
-        else -> null
-    }
-
-    Box(
-        modifier = modifier
-            .size(TOP_CONTROL_SIZE)
-            .then(artworkPageSurface(shape = CircleShape, hazeState = hazeState))
-            .clip(CircleShape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.DirectionsCar,
-            contentDescription = "CarPlay / iPhone 連携",
-            tint = if (carPlaySession) Color(0xFF30D158) else contentColor,
-            modifier = Modifier.size(20.dp),
-        )
-        if (badgeColor != null) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 8.dp, end = 8.dp)
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(badgeColor),
             )
         }
     }

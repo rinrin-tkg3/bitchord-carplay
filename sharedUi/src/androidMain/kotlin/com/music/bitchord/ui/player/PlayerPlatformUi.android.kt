@@ -1,5 +1,9 @@
 package com.music.bitchord.ui.player
 
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect as PlatformRenderEffect
+import android.graphics.Shader as PlatformShader
 import android.os.Build
 import android.os.SystemClock
 import android.view.View
@@ -8,13 +12,20 @@ import android.window.OnBackInvokedDispatcher
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.ui.platform.LocalView
-import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Dp
+import androidx.appcompat.app.AppCompatDelegate
 
 internal actual fun uptimeMillis(): Long = SystemClock.uptimeMillis()
 
@@ -118,5 +129,34 @@ internal actual fun DrawScope.clipShiftedDown(
 ) {
     clipRect(left = left, top = top, right = right, bottom = bottom) {
         translate(top = dy) { block() }
+    }
+}
+
+internal actual fun materialGlassGooeySupported(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+@Composable
+internal actual fun Modifier.materialGlassGooeyGroup(
+    enabled: Boolean,
+    blurRadius: Dp,
+): Modifier {
+    if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    val blurPx = with(LocalDensity.current) { blurRadius.toPx().coerceIn(2f, 32f) }
+    val effect = remember(blurPx) {
+        val alphaThreshold = ColorMatrix(
+            floatArrayOf(
+                1f, 0f, 0f, 0f, 0f,
+                0f, 1f, 0f, 0f, 0f,
+                0f, 0f, 1f, 0f, 0f,
+                0f, 0f, 0f, 22f, -10.5f * 255f,
+            ),
+        )
+        PlatformRenderEffect.createChainEffect(
+            PlatformRenderEffect.createColorFilterEffect(ColorMatrixColorFilter(alphaThreshold)),
+            PlatformRenderEffect.createBlurEffect(blurPx, blurPx, PlatformShader.TileMode.CLAMP),
+        ).asComposeRenderEffect()
+    }
+    return graphicsLayer {
+        renderEffect = effect
     }
 }

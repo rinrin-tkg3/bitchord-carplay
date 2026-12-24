@@ -106,6 +106,13 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val lastPlayerScreen get() = AppSettings.lastPlayerScreen
         override val playerTheme get() = AppSettings.playerTheme
         override val seekBarStyle get() = AppSettings.seekBarStyle
+        override val uiStyle get() = AppSettings.uiStyle
+        override val glassHqMaterial get() = AppSettings.glassHqMaterial
+        override val glassHqTint get() = AppSettings.glassHqTint
+        override val glassHqInteractiveFlex get() = AppSettings.glassHqInteractiveFlex
+        override val materialGlassPalette get() = AppSettings.materialGlassPalette
+        override val materialGlassMorph get() = AppSettings.materialGlassMorph
+        override val materialGlassGooey get() = AppSettings.materialGlassGooey
         override val lyricsBlur get() = AppSettings.lyricsBlur
         override val lyricsOffsetMs get() = AppSettings.lyricsOffsetMs
         override val autoAcousticLyricsOffsetMs get() = AppSettings.autoAcousticLyricsOffsetMs

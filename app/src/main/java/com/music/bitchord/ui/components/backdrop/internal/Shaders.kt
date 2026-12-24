@@ -211,3 +211,165 @@ half4 main(float2 coord) {
     float t = step(0.0, d);
     return half4(t, t, t, 1.0) * intensity;
 }"""
+
+@Language("AGSL")
+private const val ContinuousSquircleSDF = """
+float sdContinuousRoundedRect(float2 coord, float2 halfSize, float radius) {
+    float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+    float2 q = abs(coord) - (halfSize - float2(r));
+    float2 qp = max(q, 0.0);
+    float outside = pow(pow(qp.x, 2.25) + pow(qp.y, 2.25), 1.0 / 2.25) - r;
+    float inside = min(max(q.x, q.y), 0.0);
+    return outside + inside;
+}
+
+float2 gradContinuousRoundedRect(float2 coord, float2 halfSize, float radius) {
+    float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+    float2 q = abs(coord) - (halfSize - float2(r));
+    float2 qp = max(q, 0.0);
+    if (qp.x > 0.001 || qp.y > 0.001) {
+        float2 g = float2(pow(qp.x, 1.25), pow(qp.y, 1.25)) * sign(coord);
+        float len = max(length(g), 1e-5);
+        return g / len;
+    }
+    float gradX = step(q.y, q.x);
+    return sign(coord) * float2(gradX, 1.0 - gradX);
+}"""
+
+/**
+ * Glass-HQ optical bevel shader inspired by https://github.com/Glass-HQ/liquid-glass:
+ * - Apple continuous-curvature rounded rect SDF
+ * - Quarter-circle bevel bend: amount * (1 - sqrt((2 - s) * s))
+ * - Edge RGB chromatic bleed near the perimeter
+ * - High-luma tone compression + Regular / Clear adaptation + tint mix
+ * - 2-component specular inner bevel (1px crisp + 8px soft horizontal 2-lobe glow)
+ * - Interactive pointer Flex radial highlight
+ */
+@Language("AGSL")
+internal const val GlassHqRefractionShaderString = """
+uniform shader content;
+
+uniform float2 size;
+uniform float2 offset;
+uniform float4 cornerRadii;
+uniform float bevelAmount;
+uniform float bevelHeight;
+uniform float bleed;
+uniform float bleedOpacity;
+uniform float maxLuma;
+uniform float isDark;
+uniform float isClear;
+layout(color) uniform half4 tintColor;
+uniform float2 pointerPos;
+uniform float pressAmount;
+
+$RoundedRectSDF
+$ContinuousSquircleSDF
+
+float glassHqBend(float depth, float amount, float height) {
+    float s = clamp(depth / max(height, 1.0), 0.0, 1.0);
+    return amount * (1.0 - sqrt(max((2.0 - s) * s, 0.0)));
+}
+
+half4 main(float2 coord) {
+    float2 halfSize = size * 0.5;
+    float2 localCoord = coord + offset;
+    float2 centeredCoord = localCoord - halfSize;
+    float radius = radiusAt(centeredCoord, cornerRadii);
+
+    float sd = sdContinuousRoundedRect(centeredCoord, halfSize, radius);
+    float depth = max(-sd, 0.0);
+    float gradRadius = min(radius * 1.45, min(halfSize.x, halfSize.y));
+    float2 centerNorm = length(centeredCoord) > 1e-3 ? normalize(centeredCoord) : float2(0.0, 0.0);
+    float2 grad = normalize(gradContinuousRoundedRect(centeredCoord, halfSize, gradRadius) + 0.35 * centerNorm);
+
+    float bend = glassHqBend(depth, bevelAmount, bevelHeight);
+    float2 refractedCoord = coord + grad * bend;
+
+    float edgeZone = 1.0 - smoothstep(0.0, max(bleed, 1.0), depth);
+    float2 disp = grad * (bleed * 0.42 * edgeZone);
+    half4 baseSample = content.eval(refractedCoord);
+    half rCh = content.eval(refractedCoord + disp).r;
+    half bCh = content.eval(refractedCoord - disp).b;
+    float3 rgb = mix(
+        float3(baseSample.rgb),
+        float3(rCh, baseSample.g, bCh),
+        clamp(bleedOpacity * 2.4 * edgeZone, 0.0, 1.0)
+    );
+
+    // High-luma tone compression so bright imagery stays velvety rather than clipping white
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float compressedLuma = luma / (1.0 + luma / max(maxLuma, 0.25));
+    float lumaScale = luma > 1e-4 ? compressedLuma / luma : 1.0;
+    float toneStrength = mix(0.75, 0.38, isClear);
+    rgb *= mix(1.0, lumaScale, toneStrength);
+
+    // Subtle vibrancy / optical clarity lift matching Glass-HQ Regular & Clear presets
+    float satBoost = mix(1.16, 1.32, isClear);
+    float finalLuma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(float3(finalLuma), rgb, satBoost), 0.0, 1.0);
+
+    // Regular fill contrast veil vs Clear crystal depth
+    float3 veilColor = isDark > 0.5 ? float3(0.08, 0.09, 0.11) : float3(0.97, 0.98, 1.0);
+    float veilStrength = mix(isDark > 0.5 ? 0.32 : 0.38, isDark > 0.5 ? 0.10 : 0.12, isClear);
+    rgb = mix(rgb, veilColor, veilStrength);
+
+    // Optional Glass-HQ user tint color
+    if (tintColor.a > 0.002) {
+        rgb = mix(rgb, float3(tintColor.rgb), clamp(float(tintColor.a), 0.0, 0.85));
+    }
+
+    // 2-component specular inner bevel (1px crisp edge + 8px soft horizontal 2-lobe sheen)
+    float sharpRim = 1.0 - smoothstep(0.0, 1.6, depth);
+    float softBevel = 1.0 - smoothstep(0.0, 9.0, depth);
+    float horizLobe = 0.28 + 0.72 * pow(abs(grad.y), 1.4);
+    float specStrength = mix(0.24, 0.42, isClear) * (isDark > 0.5 ? 1.0 : 1.15);
+    rgb += float3(1.0) * (sharpRim * 0.65 + softBevel * 0.35) * horizLobe * specStrength;
+
+    // Interactive press/drag Flex pointer glow
+    if (pressAmount > 0.001) {
+        float distToPointer = length(localCoord - pointerPos);
+        float spread = max(min(size.x, size.y) * 0.70, 28.0);
+        float radial = exp(-distToPointer / spread) * clamp(pressAmount, 0.0, 1.25);
+        rgb += float3(1.0) * radial * mix(0.16, 0.24, isClear);
+    }
+
+    return half4(clamp(half3(rgb), 0.0, 1.0), baseSample.a);
+}"""
+
+/**
+ * Horizontal 2-lobe specular hairline highlight matching Glass-HQ's outer rim.
+ */
+@Language("AGSL")
+internal const val GlassHqHighlightShaderString = """
+uniform float2 size;
+uniform float4 cornerRadii;
+layout(color) uniform half4 color;
+uniform float isClear;
+uniform float2 pointerPos;
+uniform float pressAmount;
+
+$RoundedRectSDF
+$ContinuousSquircleSDF
+
+half4 main(float2 coord) {
+    float2 halfSize = size * 0.5;
+    float2 centeredCoord = coord - halfSize;
+    float radius = radiusAt(centeredCoord, cornerRadii);
+    float gradRadius = min(radius * 1.45, min(halfSize.x, halfSize.y));
+    float2 grad = gradContinuousRoundedRect(centeredCoord, halfSize, gradRadius);
+
+    // 2-lobe horizontal reflection stronger on top and bottom edges, tapering gently on sides
+    float topBias = clamp(0.65 - 0.35 * grad.y, 0.25, 1.15);
+    float horzLobe = 0.22 + 0.78 * pow(abs(grad.y), 1.35);
+    float diagAccent = 0.20 * pow(abs(dot(grad, float2(0.7071, 0.7071))), 2.5);
+    float baseIntensity = (horzLobe * topBias + diagAccent) * mix(0.82, 1.22, isClear);
+
+    if (pressAmount > 0.001) {
+        float d = length(coord - pointerPos);
+        float glow = exp(-d / max(min(size.x, size.y) * 0.55, 24.0)) * clamp(pressAmount, 0.0, 1.25);
+        baseIntensity += glow * 0.55;
+    }
+
+    return color * clamp(baseIntensity, 0.0, 1.35);
+}"""
