@@ -54,6 +54,31 @@ internal fun lyricsGet(url: String, headers: Map<String, String> = emptyMap()): 
     }
 }.getOrNull()
 
+/** Raw bytes of a successful GET (e.g. compressed/binary lyric formats like KuWo LRCX). */
+internal fun lyricsGetBytes(url: String, headers: Map<String, String> = emptyMap()): ByteArray? = runCatching {
+    val builder = Request.Builder().url(url)
+        .header("User-Agent", LYRICS_AGENT)
+    for ((k, v) in headers) {
+        builder.header(k, v)
+    }
+    client.newCall(builder.build()).execute().use { response ->
+        if (response.isSuccessful) response.body?.bytes() else null
+    }
+}.getOrNull()
+
+/** Body of a successful GET using the longer timeout client (e.g. cached index files). */
+internal fun lyricsGetLong(url: String, headers: Map<String, String> = emptyMap()): String? = runCatching {
+    val builder = Request.Builder().url(url)
+        .header("User-Agent", LYRICS_AGENT)
+        .header("Accept", "application/json")
+    for ((k, v) in headers) {
+        builder.header(k, v)
+    }
+    authenticatedClient.newCall(builder.build()).execute().use { response ->
+        if (response.isSuccessful) response.body?.string() else null
+    }
+}.getOrNull()
+
 /** Body of a successful UTF-8 form-urlencoded POST, or null for any failure at all. */
 internal fun lyricsPostForm(
     url: String,

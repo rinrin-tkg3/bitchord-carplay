@@ -50,9 +50,24 @@ enum class LyricsSource(
         detail = "網易雲音楽 — J-POP・アニソンの文字単位(YRC)／行同期歌詞",
         wordSynced = true,
     ),
+    AMLL(
+        label = "AMLL",
+        detail = "AMLL-TTML-DB — コミュニティ作成の音節・文字同期TTML",
+        wordSynced = true,
+    ),
+    RMM_REVIVAL(
+        label = "RMM Revival",
+        detail = "RMM Revival — Apple/SpicyLyrics系の音節・行同期TTML",
+        wordSynced = true,
+    ),
     LRC_RED(
         label = "lrc.red",
         detail = "Apple timings by recording, syllable by syllable",
+        wordSynced = true,
+    ),
+    KUGOU(
+        label = "KuGou",
+        detail = "酷狗音楽 — J-POP・アニソンの文字単位(KRC)／行同期歌詞",
         wordSynced = true,
     ),
     BINI_LYRICS(
@@ -68,6 +83,16 @@ enum class LyricsSource(
     BETTER_LYRICS_PORTATO(
         label = "BetterLyrics Portato",
         detail = "QQ Music karaoke timings through BetterLyrics",
+        wordSynced = true,
+    ),
+    KUWO(
+        label = "KuWo",
+        detail = "酷我音楽 — 文字単位(LRCX)／行同期歌詞",
+        wordSynced = true,
+    ),
+    LUNA_BEAT(
+        label = "LunaBeat",
+        detail = "LunaBeat TTML Hub — コミュニティ音節同期TTML",
         wordSynced = true,
     ),
     PAXSENIX(
@@ -101,6 +126,11 @@ enum class LyricsSource(
         detail = "Contributed by listeners, so it has what nobody licensed",
         wordSynced = true,
     ),
+    GENIE(
+        label = "Genie",
+        detail = "Genie Music — 韓・日・洋楽の行同期歌詞",
+        wordSynced = false,
+    ),
     YOUTUBE_TRANSCRIPT(
         label = "YouTube captions",
         detail = "Timed captions matched to the exact playing video",
@@ -116,11 +146,6 @@ enum class LyricsSource(
         detail = "Community-made, whole-line LRC",
         wordSynced = false,
         hidden = true,
-    ),
-    KUGOU(
-        label = "KuGou",
-        detail = "Whole lines, strong outside the English catalogue",
-        wordSynced = false,
     ),
     LRCLIB(
         label = "LRCLIB",

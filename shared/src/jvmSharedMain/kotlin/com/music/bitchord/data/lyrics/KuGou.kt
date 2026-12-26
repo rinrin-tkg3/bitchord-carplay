@@ -7,22 +7,48 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.io.ByteArrayInputStream
 import java.text.Normalizer
 import java.util.Base64
+import java.util.zip.InflaterInputStream
 import kotlin.math.abs
 import kotlin.math.min
 
 /**
- * Line-synced lyrics from KuGou's public mobile/lyrics endpoints.
+ * Word-synced (`KRC`) and line-synced (`LRC`) lyrics from KuGou's public
+ * mobile/lyrics endpoints.
+ *
+ * Prefers character-by-character `fmt=krc` (decrypted from `krc1` + 16-byte XOR
+ * + zlib), falling back to `fmt=lrc` when KRC is unavailable.
  *
  * Strictly verifies `songname`, `singername`, edition compatibility (`MIX`, `ソロ`,
- * `TV Size`, `Short`, `Live`, `Acoustic`), duration (±6s), and decoded LRC timestamp
- * bounds before accepting any candidate — eliminating the wrong-song bug caused by
- * ignoring title/singer metadata on KuGou search results.
+ * `TV Size`, `Short`, `Live`, `Acoustic`), cover/variant exclusions, voice-actor
+ * tokens (`CV.xxx`), duration (±6s), and decoded timestamp bounds before accepting
+ * any candidate.
  */
 object KuGou {
 
     private const val DURATION_TOLERANCE_SECONDS = 6
+
+    private val KRC_KEY = intArrayOf(
+        64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+    )
+
+    private val COVER_OR_VARIANT_MARKERS = Regex(
+        """(?i)(翻自|翻唱|cover|オルゴール|music\s*box|八音盒|伴奏|off\s*vocal|instrumental|カラオケ|karaoke|piano\s*ver|ピアノ|guitar\s*ver|remix|dj版|sped\s*up|nightcore|8d|mashup)""",
+    )
+
+    private val KRC_LINE = Regex("""^\[(\d{1,8}),(\d{1,8})](.*)$""")
+    private val KRC_WORD_TOKEN = Regex("""<(\d{1,8}),(\d{1,8}),\d{1,8}>""")
+    private val KRC_OFFSET_TAG = Regex("""^\[offset:(-?\d+)]$""", RegexOption.IGNORE_CASE)
+    private val KRC_META_TAG = Regex("""^\[(?:id|ar|ti|by|hash|al|sign|qq|total|language):.*]$""", RegexOption.IGNORE_CASE)
+
+    private val CREDIT_LINE = Regex(
+        """^(?:作[词詞]|填[词詞]|[词詞]\s*曲|[词詞]|作\s*曲|曲|[编編]\s*曲|制作人?|監[制製]|监制|混音|母[带帶]|[录錄]音|演唱|原唱|和声|合声|吉他|贝斯|鼓|键盘|弦乐|出品|发行|企画|企划|统筹|鸣谢|OP|SP|Lyrics?\s*by|Composed?\s*by|Arranged?\s*by|Produced?\s*by|Vocal)\s*[:：/\-].*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val HEADER_TITLE_ARTIST = Regex("""^.{1,80}\s+-\s+.{1,80}$""")
 
     suspend fun lyrics(
         title: String,
@@ -34,30 +60,64 @@ object KuGou {
         val cleanArtist = artist.trim()
         if (cleanTitle.isEmpty()) return@withContext null
 
-        val keyword = keyword(cleanTitle, cleanArtist, album)
+        val strippedTitle = cleanTitle.stripParenthetical()
+        val artistTokens = NetEaseLyrics.extractArtistTokens(cleanArtist)
+        val primaryArtist = artistTokens.firstOrNull().orEmpty().ifBlank { cleanArtist.stripParenthetical() }
+        val secondaryArtist = artistTokens.getOrNull(1)
         val seconds = (durationMs / 1000).toInt()
 
-        // 1. Collect verified song-hash matches + keyword lyric search candidates
         val verifiedCandidates = LinkedHashMap<String, ScoredCandidate>()
 
-        val matchingSongs = searchSongs(keyword, cleanTitle, cleanArtist, seconds).orEmpty()
-        for ((songInfo, songScore) in matchingSongs.take(4)) {
-            val found = searchLyrics(hash = songInfo.hash).orEmpty()
-            for (cand in found) {
-                val candScore = scoreLyricCandidate(cand, cleanTitle, cleanArtist, seconds, songFallback = songInfo)
-                if (candScore != null) {
-                    val key = "${cand.id}:${cand.accesskey}"
-                    val total = candScore + songScore / 2
-                    val prev = verifiedCandidates[key]
-                    if (prev == null || total > prev.score) {
-                        verifiedCandidates[key] = ScoredCandidate(cand, total, songInfo)
+        fun collectSongs(query: String) {
+            if (query.isBlank()) return
+            val matchingSongs = searchSongs(Keyword(query), cleanTitle, cleanArtist, seconds).orEmpty()
+            for ((songInfo, songScore) in matchingSongs.take(4)) {
+                val found = searchLyrics(hash = songInfo.hash).orEmpty()
+                for (cand in found) {
+                    val candScore = scoreLyricCandidate(cand, cleanTitle, cleanArtist, seconds, songFallback = songInfo)
+                    if (candScore != null) {
+                        val key = "${cand.id}:${cand.accesskey}"
+                        val total = candScore + songScore / 2
+                        val prev = verifiedCandidates[key]
+                        if (prev == null || total > prev.score) {
+                            verifiedCandidates[key] = ScoredCandidate(cand, total, songInfo)
+                        }
                     }
                 }
             }
         }
 
+        fun hasStrongCandidate(): Boolean =
+            verifiedCandidates.values.any { it.score >= 140 }
+
+        // 1. Primary query: title + primary artist
+        val primaryKeyword = buildString {
+            append(strippedTitle)
+            if (primaryArtist.isNotEmpty()) {
+                append(' ')
+                append(primaryArtist)
+            }
+        }
+        collectSongs(primaryKeyword)
+
+        // 2. Secondary CV / voice-actor token query when no strong hit yet
+        if (!hasStrongCandidate() && !secondaryArtist.isNullOrBlank()) {
+            collectSongs("$strippedTitle $secondaryArtist")
+        }
+
+        // 3. Title + artist + album query (legacy shape) when still missing
+        if (!hasStrongCandidate() && !album.isNullOrBlank()) {
+            collectSongs(keyword(cleanTitle, cleanArtist, album).query)
+        }
+
+        // 4. Title-only fallback when artist-scoped queries didn't hit a strong candidate
+        if (!hasStrongCandidate()) {
+            collectSongs(strippedTitle)
+        }
+
+        // 5. Direct keyword lyric search fallback
         if (verifiedCandidates.isEmpty()) {
-            val direct = searchLyrics(keyword = keyword, seconds = seconds).orEmpty()
+            val direct = searchLyrics(keyword = keyword(cleanTitle, cleanArtist, album), seconds = seconds).orEmpty()
             for (cand in direct) {
                 val candScore = scoreLyricCandidate(cand, cleanTitle, cleanArtist, seconds, songFallback = null)
                     ?: continue
@@ -69,15 +129,15 @@ object KuGou {
         val ranked = verifiedCandidates.values.sortedByDescending { it.score }
         if (ranked.isEmpty()) return@withContext null
 
-        // Download top candidates and verify LRC sanity
+        // Download top candidates (preferring KRC word-sync) and verify sanity
         val downloaded = mutableListOf<Triple<ScoredCandidate, List<LyricLine>, Int?>>()
         for (item in ranked.take(3)) {
-            val lrc = download(item.candidate.id, item.candidate.accesskey) ?: continue
-            val lines = LrcLib.parseLrc(lrc).takeIf { it.isNotEmpty() } ?: continue
+            val lines = downloadLines(item.candidate.id, item.candidate.accesskey) ?: continue
+            if (isInstrumentalNotice(lines)) continue
             if (!LyricsSanity.isValidLines(lines, durationMs)) continue
             val lastSec = lines.filterNot { it.isGap }.maxOfOrNull { it.timeMs }?.div(1000L)?.toInt()
             downloaded += Triple(item, lines, lastSec)
-            if (downloaded.size == 1 && item.score >= 150 && !SmartMatchVerifier.isConfigured()) {
+            if (lines.any { it.isWordSynced } && item.score >= 145 && !SmartMatchVerifier.isConfigured()) {
                 return@withContext lines
             }
         }
@@ -96,9 +156,9 @@ object KuGou {
                     artist = cArtist,
                     album = scored.songInfo?.albumName.orEmpty(),
                     durationSec = cDurSec,
-                    synced = true,
+                    synced = lines.any { it.timeMs > 0L },
                     lastLineSec = lastSec,
-                    snippet = lines.take(3).joinToString(" / ") { it.text },
+                    snippet = lines.filterNot { it.isGap }.take(3).joinToString(" / ") { it.text },
                 )
             }
             val chosen = SmartMatchVerifier.chooseBestLyricsCandidate(
@@ -114,7 +174,154 @@ object KuGou {
             }
         }
 
-        downloaded.first().second
+        downloaded.sortedWith(
+            compareByDescending<Triple<ScoredCandidate, List<LyricLine>, Int?>> {
+                it.second.any(LyricLine::isWordSynced)
+            }.thenByDescending { it.first.score },
+        ).first().second
+    }
+
+    /**
+     * Decrypts a KuGou `krc1` binary payload (4-byte `"krc1"` header + 16-byte XOR + zlib).
+     */
+    internal fun decryptKrc(raw: ByteArray): String? {
+        if (raw.size <= 4) return null
+        if (raw[0] != 0x6B.toByte() || raw[1] != 0x72.toByte() ||
+            raw[2] != 0x63.toByte() || raw[3] != 0x31.toByte()
+        ) {
+            return null
+        }
+        val xored = ByteArray(raw.size - 4)
+        for (i in xored.indices) {
+            xored[i] = (raw[i + 4].toInt() xor KRC_KEY[i % KRC_KEY.size]).toByte()
+        }
+        val inflated = runCatching {
+            InflaterInputStream(ByteArrayInputStream(xored)).use { it.readBytes() }
+        }.getOrNull() ?: return null
+        val decoded = inflated.toString(Charsets.UTF_8)
+        if (LyricsSanity.isGarbledOrBinary(decoded)) return null
+        return decoded
+    }
+
+    /**
+     * Parses KuGou KRC (`[lineStartMs,lineDurMs]<wordOffsetMs,wordDurMs,0>text...`).
+     *
+     * Note: KRC word offsets are **relative** to `lineStartMs` (unlike NetEase YRC,
+     * which stores absolute timestamps).
+     */
+    internal fun parseKrc(raw: String): List<LyricLine> {
+        var offsetShiftMs = 0L
+        val rawLines = ArrayList<LyricLine>()
+
+        for (sourceLine in raw.lineSequence()) {
+            val trimmed = sourceLine.trim()
+            if (trimmed.isEmpty()) continue
+            val offsetMatch = KRC_OFFSET_TAG.matchEntire(trimmed)
+            if (offsetMatch != null) {
+                offsetShiftMs = -(offsetMatch.groupValues[1].toLongOrNull() ?: 0L)
+                continue
+            }
+            if (KRC_META_TAG.matches(trimmed)) continue
+
+            val lineMatch = KRC_LINE.matchEntire(trimmed) ?: continue
+            val lineStartRaw = lineMatch.groupValues[1].toLongOrNull() ?: continue
+            val lineDur = lineMatch.groupValues[2].toLongOrNull() ?: 0L
+            val body = lineMatch.groupValues[3]
+            val lineStartShifted = (lineStartRaw + offsetShiftMs).coerceAtLeast(0L)
+            val sungUntil = if (lineDur > 0L) (lineStartShifted + lineDur) else null
+
+            val tokens = KRC_WORD_TOKEN.findAll(body).toList()
+            if (tokens.isEmpty()) {
+                val plain = EnhancedLrc.decodeEntities(body).trim()
+                if (plain.isNotEmpty() && !INSTRUMENTAL.containsMatchIn(plain)) {
+                    rawLines += LyricLine(
+                        timeMs = lineStartShifted,
+                        text = plain,
+                        sungUntilMs = sungUntil,
+                    )
+                }
+                continue
+            }
+
+            val runs = ArrayList<TimedRun>(tokens.size)
+            for (i in tokens.indices) {
+                val tok = tokens[i]
+                val wordOffsetMs = tok.groupValues[1].toLongOrNull() ?: continue
+                val wordDurMs = tok.groupValues[2].toLongOrNull() ?: 0L
+                val textStart = tok.range.last + 1
+                val textEnd = if (i + 1 < tokens.size) tokens[i + 1].range.first else body.length
+                if (textStart >= textEnd) continue
+                val piece = EnhancedLrc.decodeEntities(body.substring(textStart, textEnd))
+                if (piece.isEmpty()) continue
+                val absStart = (lineStartRaw + wordOffsetMs + offsetShiftMs).coerceAtLeast(0L)
+                val absEnd = (absStart + wordDurMs.coerceAtLeast(0L)).coerceAtLeast(absStart)
+                runs += TimedRun(absStart, absEnd, piece)
+            }
+
+            val lineText = runs.joinToString("") { it.raw }.trim()
+            if (lineText.isEmpty() || INSTRUMENTAL.containsMatchIn(lineText)) continue
+
+            val words = wordsFromRuns(runs)
+            val distinctStarts = runs.filter { it.raw.isNotBlank() }.map { it.startMs }.distinct().size
+            rawLines += when {
+                (words.size == 1 && runs.size == 1 && lineText.length > 4) ||
+                    (words.size > 1 && distinctStarts <= 1 && lineText.length > 4) -> {
+                    LyricLine(
+                        timeMs = lineStartShifted,
+                        text = lineText,
+                        sungUntilMs = sungUntil,
+                    )
+                }
+                words.isNotEmpty() -> {
+                    val startMs = minOf(lineStartShifted, words.first().startMs)
+                    val endMs = maxOf(sungUntil ?: 0L, words.last().endMs).takeIf { it > startMs }
+                    LyricLine(
+                        timeMs = startMs,
+                        text = lineText,
+                        words = words,
+                        sungUntilMs = endMs,
+                    )
+                }
+                else -> LyricLine(
+                    timeMs = lineStartShifted,
+                    text = lineText,
+                    sungUntilMs = sungUntil,
+                )
+            }
+        }
+
+        val cleaned = stripCreditLines(rawLines)
+        if (cleaned.isEmpty() || isInstrumentalNotice(cleaned)) return emptyList()
+        return cleaned.sortedBy { it.timeMs }.withInstrumentalGaps()
+    }
+
+    private fun stripCreditLines(lines: List<LyricLine>): List<LyricLine> {
+        if (lines.isEmpty()) return emptyList()
+        val headLimit = min(20, lines.lastIndex)
+        var headCut = 0
+        for (i in 0..headLimit) {
+            val line = lines[i]
+            val txt = line.text.trim()
+            val isHeader = i <= 1 && line.timeMs <= 5_000L && lines.size > 3 && HEADER_TITLE_ARTIST.matches(txt)
+            if (txt.isEmpty() || CREDIT_LINE.matches(txt) || isHeader) {
+                headCut = i + 1
+            } else {
+                break
+            }
+        }
+        val afterHead = lines.drop(headCut)
+        if (afterHead.isEmpty()) return emptyList()
+        val tailLimit = min(15, afterHead.lastIndex)
+        var tailDrop = 0
+        for (i in 0..tailLimit) {
+            val txt = afterHead[afterHead.lastIndex - i].text.trim()
+            if (txt.isEmpty() || CREDIT_LINE.matches(txt)) {
+                tailDrop = i + 1
+            } else {
+                break
+            }
+        }
+        return afterHead.dropLast(tailDrop)
     }
 
     /**
@@ -185,6 +392,12 @@ object KuGou {
         val normCand = normalizeCore(candTitle)
         if (normTarget.isEmpty() || normCand.isEmpty()) return null
 
+        // Reject fan covers / music box / instrumental / DJ uploads when target is not one.
+        val targetIsCoverOrVariant = COVER_OR_VARIANT_MARKERS.containsMatchIn(targetTitle)
+        if (!targetIsCoverOrVariant && COVER_OR_VARIANT_MARKERS.containsMatchIn("$candTitle $candArtist")) {
+            return null
+        }
+
         val targetRomaji = TrackMatcher.romajiOf(normTarget)
         val candRomaji = TrackMatcher.romajiOf(normCand)
 
@@ -208,10 +421,14 @@ object KuGou {
         }
         if (drift != null && drift > DURATION_TOLERANCE_SECONDS) return null
 
-        // Artist check
+        // Artist check (including CV voice-actor tokens like "天王寺璃奈 (CV.田中ちえ美)" -> "田中ちえ美")
+        val targetTokens = NetEaseLyrics.extractArtistTokens(targetArtist)
         val artistMatches = targetArtist.isBlank() ||
             TrackMatcher.sharesArtist(targetArtist, candArtist) ||
-            sharesNormalizedArtist(targetArtist, candArtist)
+            sharesNormalizedArtist(targetArtist, candArtist) ||
+            targetTokens.any { token ->
+                TrackMatcher.sharesArtist(token, candArtist) || sharesNormalizedArtist(token, candArtist)
+            }
         if (!artistMatches) {
             // Allow artist script differences (e.g. Japanese artist translated/romanized in Chinese DB)
             // ONLY when title is an exact match AND duration matches within 3 seconds.
@@ -264,9 +481,28 @@ object KuGou {
         return response?.candidates
     }
 
-    private fun download(id: String, accessKey: String): String? {
+    private fun downloadLines(id: String, accessKey: String): List<LyricLine>? {
+        // 1. Try KRC word-synced karaoke format first
+        val krcContent = downloadRawContent(id, accessKey, fmt = "krc")
+        if (krcContent != null) {
+            val krcBytes = runCatching { Base64.getDecoder().decode(krcContent) }.getOrNull()
+            val krcText = krcBytes?.let(::decryptKrc)
+            if (!krcText.isNullOrBlank()) {
+                val parsed = parseKrc(krcText)
+                if (parsed.any { it.isWordSynced } || parsed.any { !it.isGap }) {
+                    return parsed
+                }
+            }
+        }
+
+        // 2. Fallback to line-synced LRC
+        val lrc = download(id, accessKey) ?: return null
+        return LrcLib.parseLrc(lrc).takeIf { it.isNotEmpty() }
+    }
+
+    private fun downloadRawContent(id: String, accessKey: String, fmt: String): String? {
         val url = "https://lyrics.kugou.com/download".toHttpUrl().newBuilder()
-            .addQueryParameter("fmt", "lrc")
+            .addQueryParameter("fmt", fmt)
             .addQueryParameter("charset", "utf8")
             .addQueryParameter("client", "pc")
             .addQueryParameter("ver", "1")
@@ -276,8 +512,13 @@ object KuGou {
         val body = lyricsGet(url.toString()) ?: return null
         val response = runCatching { lyricsJson.decodeFromString<DownloadResponse>(body) }.getOrNull()
             ?: return null
+        return response.content.takeIf { it.isNotBlank() }
+    }
+
+    private fun download(id: String, accessKey: String): String? {
+        val content = downloadRawContent(id, accessKey, fmt = "lrc") ?: return null
         val decoded = runCatching {
-            Base64.getDecoder().decode(response.content).toString(Charsets.UTF_8)
+            Base64.getDecoder().decode(content).toString(Charsets.UTF_8)
         }.getOrNull() ?: return null
         if (LyricsSanity.isGarbledOrBinary(decoded)) return null
         return decoded.stripCredits().takeUnless { it.isInstrumentalNotice() }

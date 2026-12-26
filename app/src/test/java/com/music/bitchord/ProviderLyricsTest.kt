@@ -21,14 +21,21 @@ class ProviderLyricsTest {
 
     @Test
     fun `the imported providers are exposed`() {
-        assertEquals(19, LyricsSource.entries.size)
+        assertEquals(24, LyricsSource.entries.size)
+        assertTrue(LyricsSource.KUGOU.wordSynced)
         assertTrue(LyricsSource.offered.containsAll(listOf(
             LyricsSource.PETIT_LYRICS,
             LyricsSource.NETEASE,
+            LyricsSource.AMLL,
+            LyricsSource.RMM_REVIVAL,
+            LyricsSource.KUGOU,
             LyricsSource.BETTER_LYRICS_PORTATO,
+            LyricsSource.KUWO,
+            LyricsSource.LUNA_BEAT,
             LyricsSource.PAXSENIX,
             LyricsSource.PAXSENIX_SPOTIFY,
             LyricsSource.PAXSENIX_MUSIXMATCH,
+            LyricsSource.GENIE,
             LyricsSource.MUSIXMATCH,
             LyricsSource.YOUTUBE_TRANSCRIPT,
             LyricsSource.YOUTUBE_MUSIC,
@@ -47,14 +54,57 @@ class ProviderLyricsTest {
         // What a previous build saved: every source it had, LRCLIB dragged to
         // the top, and the two now-hidden ones still in it.
         val saved = listOf(LyricsSource.LRCLIB) +
-            (LyricsSource.entries - LyricsSource.PETIT_LYRICS - LyricsSource.NETEASE - LyricsSource.LRC_RED - LyricsSource.LRCLIB)
+            (LyricsSource.entries - LyricsSource.PETIT_LYRICS - LyricsSource.NETEASE -
+                LyricsSource.AMLL - LyricsSource.RMM_REVIVAL - LyricsSource.LRC_RED - LyricsSource.LRCLIB)
         val ordered = LyricsSource.ordered(saved)
         assertEquals(
-            listOf(LyricsSource.PETIT_LYRICS, LyricsSource.NETEASE, LyricsSource.LRC_RED, LyricsSource.LRCLIB),
-            ordered.take(4),
+            listOf(
+                LyricsSource.PETIT_LYRICS,
+                LyricsSource.NETEASE,
+                LyricsSource.AMLL,
+                LyricsSource.RMM_REVIVAL,
+                LyricsSource.LRC_RED,
+                LyricsSource.LRCLIB,
+            ),
+            ordered.take(6),
         )
         assertEquals(LyricsSource.offered.toSet(), ordered.toSet())
         assertEquals(ordered.size, ordered.distinct().size)
+    }
+
+    @Test
+    fun `upgrading from the previous 19 source order slots new sources beside their neighbours`() {
+        val old19 = listOf(
+            LyricsSource.PETIT_LYRICS,
+            LyricsSource.NETEASE,
+            LyricsSource.LRC_RED,
+            LyricsSource.BINI_LYRICS,
+            LyricsSource.BETTER_LYRICS,
+            LyricsSource.BETTER_LYRICS_PORTATO,
+            LyricsSource.PAXSENIX,
+            LyricsSource.PAXSENIX_SPOTIFY,
+            LyricsSource.PAXSENIX_MUSIXMATCH,
+            LyricsSource.LYRICS_PLUS,
+            LyricsSource.SIMP_MUSIC,
+            LyricsSource.UNISON,
+            LyricsSource.YOUTUBE_TRANSCRIPT,
+            LyricsSource.YOUTUBE_MUSIC,
+            LyricsSource.MEGALOBIZ,
+            LyricsSource.KUGOU,
+            LyricsSource.LRCLIB,
+            LyricsSource.MUSIXMATCH,
+            LyricsSource.GENIUS,
+        )
+        val ordered = LyricsSource.ordered(old19)
+        assertEquals(LyricsSource.offered.size, ordered.size)
+        val idxNetEase = ordered.indexOf(LyricsSource.NETEASE)
+        assertEquals(LyricsSource.AMLL, ordered[idxNetEase + 1])
+        assertEquals(LyricsSource.RMM_REVIVAL, ordered[idxNetEase + 2])
+        val idxPortato = ordered.indexOf(LyricsSource.BETTER_LYRICS_PORTATO)
+        assertEquals(LyricsSource.KUWO, ordered[idxPortato + 1])
+        assertEquals(LyricsSource.LUNA_BEAT, ordered[idxPortato + 2])
+        val idxUnison = ordered.indexOf(LyricsSource.UNISON)
+        assertEquals(LyricsSource.GENIE, ordered[idxUnison + 1])
     }
 
     @Test

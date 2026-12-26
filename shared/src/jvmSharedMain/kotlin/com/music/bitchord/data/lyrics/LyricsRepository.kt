@@ -404,7 +404,12 @@ object LyricsRepository {
             candidate.source == LyricsSource.YOUTUBE_TRANSCRIPT ||
             candidate.source == LyricsSource.PETIT_LYRICS ||
             candidate.source == LyricsSource.NETEASE ||
-            candidate.source == LyricsSource.KUGOU
+            candidate.source == LyricsSource.AMLL ||
+            candidate.source == LyricsSource.RMM_REVIVAL ||
+            candidate.source == LyricsSource.KUGOU ||
+            candidate.source == LyricsSource.KUWO ||
+            candidate.source == LyricsSource.LUNA_BEAT ||
+            candidate.source == LyricsSource.GENIE
         if (skipLlmCheck || !SmartMatchVerifier.isConfigured()) return true
         val verdict = SmartMatchVerifier.verifyLyricsBelongToTrack(
             title = rawTitle,
@@ -472,9 +477,13 @@ object LyricsRepository {
         val found = when (source) {
             LyricsSource.PETIT_LYRICS -> PetitLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
             LyricsSource.NETEASE -> NetEaseLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
+            LyricsSource.AMLL -> AmllLyrics.lyrics(rawTitle, rawArtist, durationMs, album, isrc)
+            LyricsSource.RMM_REVIVAL -> RmmRevivalLyrics.lyrics(rawTitle, rawArtist, durationMs, album, isrc)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)
+            LyricsSource.KUWO -> KuWoLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
+            LyricsSource.LUNA_BEAT -> LunaBeatLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
             LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(title, artist, durationMs, album, isrc)
             LyricsSource.BINI_LYRICS ->
                 (hit?.let { BiniLyrics.lyricsFor(it, get) }
@@ -482,6 +491,7 @@ object LyricsRepository {
                     ?.also { remember(videoId, it.isrc) }
                     ?.lines
             LyricsSource.UNISON -> Unison.lyrics(title, artist, durationMs, album)
+            LyricsSource.GENIE -> GenieLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
             LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, durationMs)
             LyricsSource.YOUTUBE_TRANSCRIPT -> YouTubeTranscriptLyrics.lyrics(videoId)
             LyricsSource.YOUTUBE_MUSIC -> YouTubeMusicLyrics.lyrics(videoId)
