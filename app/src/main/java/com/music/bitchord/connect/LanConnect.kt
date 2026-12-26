@@ -336,6 +336,8 @@ object LanConnect {
 
     /** This phone's lyrics sources by the desktop's ids; the two it lacks go by label alone. */
     private val DESKTOP_SOURCE_IDS = mapOf(
+        LyricsSource.PETIT_LYRICS to "petitlyrics",
+        LyricsSource.NETEASE to "netease",
         LyricsSource.LRC_RED to "lrc-red",
         LyricsSource.BINI_LYRICS to "bini",
         LyricsSource.BETTER_LYRICS to "better-lyrics",

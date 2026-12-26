@@ -1915,7 +1915,7 @@ fun SettingsScreen(
                 }
                 val lyricsSourcesTitle = stringResource(R.string.lyrics_sources)
                 val lyricsSourceOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
-                row(lyricsSourcesTitle, "lyrics", "lrclib", "musixmatch", "paxsenix", "petitlyrics") {
+                row(lyricsSourcesTitle, "lyrics", "lrclib", "musixmatch", "paxsenix", "petitlyrics", "netease", "網易") {
                     SettingsRow(
                         icon = SfIcons.Language,
                         title = lyricsSourcesTitle,
@@ -1930,8 +1930,8 @@ fun SettingsScreen(
                 val bulkLyricsRefreshTitle = "ダウンロード済み曲の歌詞を一括再取得"
                 row(
                     bulkLyricsRefreshTitle,
-                    "lyrics", "download", "refresh", "petitlyrics", "unison", "priority",
-                    "歌詞", "再取得", "一括", "優先順位", "ダウンロード", "プチリリ",
+                    "lyrics", "download", "refresh", "petitlyrics", "netease", "unison", "priority",
+                    "歌詞", "再取得", "一括", "優先順位", "ダウンロード", "プチリリ", "網易",
                 ) {
                     BulkLyricsRefreshSettingsRow(
                         title = bulkLyricsRefreshTitle,

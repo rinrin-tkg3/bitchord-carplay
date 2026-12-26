@@ -42,27 +42,35 @@ private val authenticatedClient by lazy {
 }
 
 /** Body of a successful GET, or null for any failure at all. */
-internal fun lyricsGet(url: String): String? = runCatching {
-    val request = Request.Builder().url(url)
+internal fun lyricsGet(url: String, headers: Map<String, String> = emptyMap()): String? = runCatching {
+    val builder = Request.Builder().url(url)
         .header("User-Agent", LYRICS_AGENT)
         .header("Accept", "application/json")
-        .build()
-    client.newCall(request).execute().use { response ->
+    for ((k, v) in headers) {
+        builder.header(k, v)
+    }
+    client.newCall(builder.build()).execute().use { response ->
         if (response.isSuccessful) response.body?.string() else null
     }
 }.getOrNull()
 
 /** Body of a successful UTF-8 form-urlencoded POST, or null for any failure at all. */
-internal fun lyricsPostForm(url: String, form: Map<String, String>): String? = runCatching {
+internal fun lyricsPostForm(
+    url: String,
+    form: Map<String, String>,
+    headers: Map<String, String> = emptyMap(),
+): String? = runCatching {
     val bodyBuilder = FormBody.Builder(Charsets.UTF_8)
     for ((key, value) in form) {
         bodyBuilder.add(key, value)
     }
-    val request = Request.Builder().url(url)
+    val builder = Request.Builder().url(url)
         .header("User-Agent", LYRICS_AGENT)
         .header("Accept", "application/xml, text/xml, */*")
-        .post(bodyBuilder.build())
-        .build()
+    for ((k, v) in headers) {
+        builder.header(k, v)
+    }
+    val request = builder.post(bodyBuilder.build()).build()
     client.newCall(request).execute().use { response ->
         if (response.isSuccessful) response.body?.bytes()?.toString(Charsets.UTF_8) else null
     }

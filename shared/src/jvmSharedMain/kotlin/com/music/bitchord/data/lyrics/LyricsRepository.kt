@@ -403,6 +403,7 @@ object LyricsRepository {
         val skipLlmCheck = candidate.source == LyricsSource.YOUTUBE_MUSIC ||
             candidate.source == LyricsSource.YOUTUBE_TRANSCRIPT ||
             candidate.source == LyricsSource.PETIT_LYRICS ||
+            candidate.source == LyricsSource.NETEASE ||
             candidate.source == LyricsSource.KUGOU
         if (skipLlmCheck || !SmartMatchVerifier.isConfigured()) return true
         val verdict = SmartMatchVerifier.verifyLyricsBelongToTrack(
@@ -470,6 +471,7 @@ object LyricsRepository {
     ): List<LyricLine>? {
         val found = when (source) {
             LyricsSource.PETIT_LYRICS -> PetitLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
+            LyricsSource.NETEASE -> NetEaseLyrics.lyrics(rawTitle, rawArtist, durationMs, album)
             LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
             LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
             LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)

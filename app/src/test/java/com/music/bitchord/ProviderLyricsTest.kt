@@ -21,9 +21,10 @@ class ProviderLyricsTest {
 
     @Test
     fun `the imported providers are exposed`() {
-        assertEquals(18, LyricsSource.entries.size)
+        assertEquals(19, LyricsSource.entries.size)
         assertTrue(LyricsSource.offered.containsAll(listOf(
             LyricsSource.PETIT_LYRICS,
+            LyricsSource.NETEASE,
             LyricsSource.BETTER_LYRICS_PORTATO,
             LyricsSource.PAXSENIX,
             LyricsSource.PAXSENIX_SPOTIFY,
@@ -46,11 +47,11 @@ class ProviderLyricsTest {
         // What a previous build saved: every source it had, LRCLIB dragged to
         // the top, and the two now-hidden ones still in it.
         val saved = listOf(LyricsSource.LRCLIB) +
-            (LyricsSource.entries - LyricsSource.PETIT_LYRICS - LyricsSource.LRC_RED - LyricsSource.LRCLIB)
+            (LyricsSource.entries - LyricsSource.PETIT_LYRICS - LyricsSource.NETEASE - LyricsSource.LRC_RED - LyricsSource.LRCLIB)
         val ordered = LyricsSource.ordered(saved)
         assertEquals(
-            listOf(LyricsSource.PETIT_LYRICS, LyricsSource.LRC_RED, LyricsSource.LRCLIB),
-            ordered.take(3),
+            listOf(LyricsSource.PETIT_LYRICS, LyricsSource.NETEASE, LyricsSource.LRC_RED, LyricsSource.LRCLIB),
+            ordered.take(4),
         )
         assertEquals(LyricsSource.offered.toSet(), ordered.toSet())
         assertEquals(ordered.size, ordered.distinct().size)

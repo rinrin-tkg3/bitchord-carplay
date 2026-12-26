@@ -42,7 +42,12 @@ enum class LyricsSource(
     // the middleman, and it is the one a dead mirror can't take down with it.
     PETIT_LYRICS(
         label = "PetitLyrics",
-        detail = "プチリリ — 日本語曲・アニソンに強い文字単位の同期歌詞",
+        detail = "プチリリ — 日本語曲・アニソンに強い同期歌詞",
+        wordSynced = true,
+    ),
+    NETEASE(
+        label = "NetEase",
+        detail = "網易雲音楽 — J-POP・アニソンの文字単位(YRC)／行同期歌詞",
         wordSynced = true,
     ),
     LRC_RED(
