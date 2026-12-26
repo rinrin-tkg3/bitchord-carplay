@@ -1421,6 +1421,34 @@ object Downloads {
     }
 
     /**
+     * Fast in-memory snapshot of currently recorded downloaded songs (deduplicated by URI),
+     * avoiding an upfront full-folder disk scan before background batch work begins.
+     */
+    internal fun currentDownloadedSongsSnapshot(): List<Song> {
+        val metaMap = _savedMetadata.value
+        if (metaMap.isEmpty()) return emptyList()
+        val result = ArrayList<Song>(metaMap.size)
+        val seenUris = HashSet<String>(metaMap.size)
+        for ((_, meta) in metaMap) {
+            if (meta.uri.isBlank() || !seenUris.add(meta.uri)) continue
+            result.add(
+                Song(
+                    videoId = meta.videoId,
+                    title = meta.title,
+                    artist = meta.artist,
+                    thumbnailUrl = meta.thumbnailUrl,
+                    durationText = meta.durationText,
+                    albumName = meta.albumName,
+                    localUri = meta.uri,
+                    downloadFormat = meta.downloadFormat,
+                    localDateAddedSeconds = meta.dateAddedSeconds,
+                ),
+            )
+        }
+        return result
+    }
+
+    /**
      * Returns the available files for one downloaded collection, in its saved
      * running order.
      *

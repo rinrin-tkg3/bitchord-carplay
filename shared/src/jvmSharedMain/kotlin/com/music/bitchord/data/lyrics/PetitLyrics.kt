@@ -9,6 +9,7 @@ import org.xml.sax.InputSource
 import java.io.StringReader
 import java.text.Normalizer
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
@@ -38,10 +39,20 @@ import kotlin.math.abs
  */
 object PetitLyrics {
 
-    private const val ENDPOINT = "https://p1.petitlyrics.com/api/GetPetitLyricsData.php"
-    private const val FALLBACK_ENDPOINT = "https://p0.petitlyrics.com/api/GetPetitLyricsData.php"
-    private const val CLIENT_APP_ID = "p1110417"
-    private const val TERMINAL_TYPE = "10"
+    private data class SdkClient(
+        val endpoint: String,
+        val clientAppId: String,
+        val terminalType: String,
+    )
+
+    private val SDK_CLIENTS = listOf(
+        SdkClient("https://p1.petitlyrics.com/api/GetPetitLyricsData.php", "p1110417", "10"),
+        SdkClient("https://p0.petitlyrics.com/api/GetPetitLyricsData.php", "p1232089", "4"),
+        SdkClient("https://on.petitlyrics.com/api/GetPetitLyricsData.php", "on354007", "0"),
+    )
+    private val activeClientIdx = AtomicInteger(0)
+    private const val STATUS_OK = "00000000"
+    private const val STATUS_UNKNOWN_CLIENT = "8170f003"
     private const val DURATION_TIGHT_MS = 6_000L
     private const val DURATION_MAX_DRIFT_MS = 12_000L
 
@@ -77,7 +88,7 @@ object PetitLyrics {
         val collected = LinkedHashMap<String, SongEntry>()
         fun collect(qTitle: String, qArtist: String) {
             if (qTitle.isBlank()) return
-            val entries = searchCandidates(qTitle, qArtist, maxCount = 10)
+            val entries = searchCandidates(qTitle, qArtist, maxCount = 15)
             for (entry in entries) {
                 val key = entry.lyricsId.ifBlank { "${entry.title}|${entry.artist}|${entry.durationMs}" }
                 val existing = collected[key]
@@ -192,17 +203,45 @@ object PetitLyrics {
         best.lines
     }
 
-    private fun postPetitForm(form: Map<String, String>): String? =
-        lyricsPostForm(ENDPOINT, form) ?: lyricsPostForm(FALLBACK_ENDPOINT, form)
+    private fun postPetitForm(form: Map<String, String>): String? {
+        val count = SDK_CLIENTS.size
+        repeat(count) {
+            val idx = Math.floorMod(activeClientIdx.get(), count)
+            val client = SDK_CLIENTS[idx]
+            val body = LinkedHashMap<String, String>(form.size + 2).apply {
+                putAll(form)
+                put("clientAppId", client.clientAppId)
+                put("terminalType", client.terminalType)
+            }
+            val xml = lyricsPostForm(client.endpoint, body)
+            if (xml != null) {
+                val status = parseResponseStatus(xml)
+                if (status == STATUS_OK) return xml
+                if (status != STATUS_UNKNOWN_CLIENT && status != null) {
+                    // Valid XML error unrelated to clientAppId rotation (e.g. parameter error).
+                    return xml
+                }
+            }
+            // Transport failure or revoked clientAppId: rotate to the next public SDK client.
+            activeClientIdx.compareAndSet(idx, (idx + 1) % count)
+        }
+        return null
+    }
+
+    private fun parseResponseStatus(xml: String): String? {
+        val start = xml.indexOf("<status>")
+        if (start < 0) return null
+        val end = xml.indexOf("</status>", start + 8)
+        if (end < 0) return null
+        return xml.substring(start + 8, end).trim()
+    }
 
     private fun searchCandidates(title: String, artist: String, maxCount: Int): List<SongEntry> {
         val xml = postPetitForm(
             form = buildMap {
                 put("key_title", title)
                 if (artist.isNotEmpty()) put("key_artist", artist)
-                put("clientAppId", CLIENT_APP_ID)
                 put("lyricsType", "3")
-                put("terminalType", TERMINAL_TYPE)
                 put("maxCount", maxCount.toString())
             },
         ) ?: return emptyList()
@@ -214,9 +253,7 @@ object PetitLyrics {
         val xml = postPetitForm(
             form = mapOf(
                 "key_lyricsId" to lyricsId,
-                "clientAppId" to CLIENT_APP_ID,
                 "lyricsType" to lyricsType.toString(),
-                "terminalType" to TERMINAL_TYPE,
                 "maxCount" to "1",
             ),
         ) ?: return null
@@ -319,16 +356,24 @@ object PetitLyrics {
                 cand.lyricsType == 2 || cand.availableLyricsType == 2 -> 10
                 else -> 0
             }
+            if (cand.isOfficial && (durationDrift == null || durationDrift <= 2_000L)) {
+                score += 10
+            }
             ScoredEntry(cand, score)
         }.sortedByDescending { it.score }
     }
 
     private fun decodeOrFetchSong(song: SongEntry): List<LyricLine>? {
-        // 1. Obtain the best payload available (inline if already present, otherwise fetch by lyricsId).
-        val effectiveSong = if (song.lyricsData.isNotBlank()) {
+        // 1. Obtain the best payload available: if inline data is missing OR was downgraded
+        //    below the song's advertised availableLyricsType, re-fetch pinned by lyricsId.
+        val needsUpgradeFetch = song.lyricsData.isBlank() ||
+            (song.lyricsType < 2 && song.availableLyricsType >= 2)
+        val effectiveSong = if (!needsUpgradeFetch) {
             song
         } else {
-            fetchByLyricsId(song.lyricsId, lyricsType = 3) ?: return null
+            fetchByLyricsId(song.lyricsId, lyricsType = 3)
+                ?: song.takeIf { it.lyricsData.isNotBlank() }
+                ?: return null
         }
 
         val rawBytes = decodeBase64(effectiveSong.lyricsData)
@@ -682,6 +727,7 @@ object PetitLyrics {
                 availableLyricsType = el.childText("availableLyricsType").trim().toIntOrNull() ?: 0,
                 durationMs = el.childText("duration").trim().toLongOrNull() ?: 0L,
                 lyricsData = el.childText("lyricsData").trim(),
+                isOfficial = el.childText("isOfficial").trim() == "1",
             )
         }
         songs
@@ -756,6 +802,7 @@ object PetitLyrics {
         val availableLyricsType: Int,
         val durationMs: Long,
         val lyricsData: String,
+        val isOfficial: Boolean = false,
     )
 
     private data class ScoredEntry(val entry: SongEntry, val score: Int)

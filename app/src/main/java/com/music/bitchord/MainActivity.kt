@@ -329,6 +329,7 @@ import com.music.bitchord.ui.components.topBarHeight
 import com.music.bitchord.ui.components.AppLanguageDialog
 import com.music.bitchord.ui.components.TranslationLanguageDialog
 import com.music.bitchord.ui.components.HomeLayoutDialog
+import com.music.bitchord.ui.components.BulkLyricsRefreshDialog
 import com.music.bitchord.ui.components.LyricsSourcesDialog
 import com.music.bitchord.ui.components.ServerEditorHost
 import com.music.bitchord.ui.components.UpdateAvailableDialog
@@ -745,6 +746,7 @@ private fun BitChordApp(
     var editingSignatureApi by remember { mutableStateOf(false) }
     var librarySortMenuOpen by remember { mutableStateOf(false) }
     var showLyricsSources by remember { mutableStateOf(false) }
+    var showBulkLyricsRefresh by remember { mutableStateOf(false) }
     var showHomeLayoutEditor by remember { mutableStateOf(false) }
     var showAppLanguage by remember { mutableStateOf(false) }
     var showTranslationLanguage by remember { mutableStateOf(false) }
@@ -3459,6 +3461,7 @@ private fun BitChordApp(
                                 },
                                 onDriveBackup = { navigator.push(AppRoute.DriveBackup) },
                                 onLyricsSources = { showLyricsSources = true },
+                                onBulkLyricsRefresh = { showBulkLyricsRefresh = true },
                                 onCustomizeHome = { showHomeLayoutEditor = true },
                                 onTranslationLanguage = { showTranslationLanguage = true },
                                 onSources = { navigator.push(AppRoute.Sources) },
@@ -6038,6 +6041,14 @@ private fun BitChordApp(
             LyricsSourcesDialog(
                 hazeState = hazeState,
                 onDismiss = { showLyricsSources = false },
+            )
+        }
+
+        if (showBulkLyricsRefresh) {
+            BackHandler { showBulkLyricsRefresh = false }
+            BulkLyricsRefreshDialog(
+                hazeState = hazeState,
+                onDismiss = { showBulkLyricsRefresh = false },
             )
         }
 

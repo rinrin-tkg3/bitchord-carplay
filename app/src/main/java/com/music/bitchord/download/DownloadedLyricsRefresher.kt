@@ -1,6 +1,7 @@
 package com.music.bitchord.download
 
 import android.content.Context
+import android.net.Uri
 import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.lyrics.EmbeddedLyrics
 import com.music.bitchord.data.lyrics.LyricLine
@@ -170,6 +171,19 @@ object DownloadedLyricsRefresher {
     fun start(context: Context, mode: Mode) {
         if (activeJob?.isActive == true) return
         val app = context.applicationContext
+        // Update state synchronously on the caller's thread so the UI immediately
+        // switches to a progress indicator without waiting on disk/MediaStore scans.
+        _progress.value = Progress(
+            running = true,
+            mode = mode,
+            total = 0,
+            processed = 0,
+            updated = 0,
+            skipped = 0,
+            failed = 0,
+            currentTitle = "ダウンロード済み曲を確認中...",
+            finishedSummary = null,
+        )
         activeJob = scope.launch {
             runBulk(app, mode)
         }
@@ -209,42 +223,46 @@ object DownloadedLyricsRefresher {
     }
 
     private suspend fun runBulk(app: Context, mode: Mode) {
-        val enabled = AppSettings.lyricsSources.value
-        val order = AppSettings.lyricsSourceOrder.value
-        val prioritizeSyllable = AppSettings.prioritizeSyllableSync.value
-        if (!AppSettings.syncedLyrics.value || enabled.isEmpty()) {
-            _progress.value = Progress(
-                running = false,
-                mode = mode,
-                finishedSummary = "歌詞の取得元が有効になっていません",
-            )
-            return
-        }
-
-        val songs = Downloads.getDownloadedSongs(app)
-        if (songs.isEmpty()) {
-            _progress.value = Progress(
-                running = false,
-                mode = mode,
-                finishedSummary = "ダウンロード済みの曲がありません",
-            )
-            return
-        }
-
-        _progress.value = Progress(
-            running = true,
-            mode = mode,
-            total = songs.size,
-            processed = 0,
-            updated = 0,
-            skipped = 0,
-            failed = 0,
-            currentTitle = "",
-            finishedSummary = null,
-        )
-
-        val semaphore = Semaphore(CONCURRENCY)
         try {
+            val enabled = AppSettings.lyricsSources.value
+            val order = AppSettings.lyricsSourceOrder.value
+            val prioritizeSyllable = AppSettings.prioritizeSyllableSync.value
+            if (!AppSettings.syncedLyrics.value || enabled.isEmpty()) {
+                _progress.value = Progress(
+                    running = false,
+                    mode = mode,
+                    finishedSummary = "歌詞の取得元が有効になっていません",
+                )
+                return
+            }
+
+            // Use the fast in-memory metadata snapshot first so we don't freeze for
+            // seconds on a full MediaStore scan before showing track-by-track progress;
+            // fall back to getDownloadedSongs() only if the snapshot is empty.
+            val songs = Downloads.currentDownloadedSongsSnapshot()
+                .ifEmpty { Downloads.getDownloadedSongs(app) }
+            if (songs.isEmpty()) {
+                _progress.value = Progress(
+                    running = false,
+                    mode = mode,
+                    finishedSummary = "ダウンロード済みの曲がありません",
+                )
+                return
+            }
+
+            _progress.value = Progress(
+                running = true,
+                mode = mode,
+                total = songs.size,
+                processed = 0,
+                updated = 0,
+                skipped = 0,
+                failed = 0,
+                currentTitle = songs.first().title,
+                finishedSummary = null,
+            )
+
+            val semaphore = Semaphore(CONCURRENCY)
             coroutineScope {
                 for (song in songs) {
                     launch {
@@ -269,7 +287,7 @@ object DownloadedLyricsRefresher {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "bulk downloaded lyrics refresh failed: ${e.message}")
             _progress.update {
                 it.copy(
@@ -278,6 +296,8 @@ object DownloadedLyricsRefresher {
                     finishedSummary = "エラーが発生しました: ${e.message ?: "不明"}",
                 )
             }
+        } finally {
+            activeJob = null
         }
     }
 
@@ -290,7 +310,7 @@ object DownloadedLyricsRefresher {
         prioritizeSyllableSync: Boolean,
     ) {
         val localUri = song.localUri
-        if (localUri.isNullOrBlank()) {
+        if (localUri.isNullOrBlank() || !DownloadStore.exists(app, Uri.parse(localUri))) {
             _progress.update { it.copy(processed = it.processed + 1, skipped = it.skipped + 1) }
             return
         }

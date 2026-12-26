@@ -218,6 +218,7 @@ fun SettingsScreen(
     /** Opens [DriveBackupScreen], under Backup and Restore. */
     onDriveBackup: () -> Unit,
     onLyricsSources: () -> Unit,
+    onBulkLyricsRefresh: () -> Unit = {},
     /** Opens the Home order and visibility editor. */
     onCustomizeHome: () -> Unit,
     onTranslationLanguage: () -> Unit,
@@ -502,7 +503,6 @@ fun SettingsScreen(
     // Keep as MutableState holder (without reading .value in SettingsSheet) so opening the
     // Smart Download sheet never triggers recomposition of the entire 3,500-line SettingsSheet.
     val showSmartAutoDownloadSheetState = remember { mutableStateOf(false) }
-    val showBulkLyricsRefreshDialogState = remember { mutableStateOf(false) }
 
     val version = remember(context) {
         runCatching {
@@ -1935,7 +1935,7 @@ fun SettingsScreen(
                 ) {
                     BulkLyricsRefreshSettingsRow(
                         title = bulkLyricsRefreshTitle,
-                        onClick = { showBulkLyricsRefreshDialogState.value = true },
+                        onClick = onBulkLyricsRefresh,
                     )
                 }
                 val translationLanguageTitle = stringResource(R.string.translation_language)
@@ -2978,7 +2978,6 @@ fun SettingsScreen(
         )
     }
     SmartAutoDownloadSheetHost(openState = showSmartAutoDownloadSheetState)
-    BulkLyricsRefreshDialogHost(openState = showBulkLyricsRefreshDialogState)
 }
 
 /** "3 months of listening" — the unit a backup is actually measured in. */
@@ -4090,167 +4089,6 @@ private fun BulkLyricsRefreshSettingsRow(
         subtitle = subtitle,
         trailing = { Chevron() },
         onClick = onClick,
-    )
-}
-
-@Composable
-private fun BulkLyricsRefreshDialogHost(
-    openState: androidx.compose.runtime.MutableState<Boolean>,
-) {
-    if (!openState.value) return
-    val context = LocalContext.current
-    val progress by com.music.bitchord.download.DownloadedLyricsRefresher.progress.collectAsStateWithLifecycle()
-    val savedOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
-    val enabledSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
-    val prioritizeSyllable by AppSettings.prioritizeSyllableSync.collectAsStateWithLifecycle()
-    val savedCount by Downloads.saved.collectAsStateWithLifecycle()
-
-    val orderedEnabled = remember(savedOrder, enabledSources) {
-        com.music.bitchord.data.lyrics.LyricsSource.ordered(savedOrder)
-            .filter { it in enabledSources }
-    }
-    val priorityPreview = remember(orderedEnabled) {
-        orderedEnabled.take(4).joinToString(" → ") { it.label } +
-            if (orderedEnabled.size > 4) " …" else ""
-    }
-
-    AlertDialog(
-        onDismissRequest = { openState.value = false },
-        title = { Text("ダウンロード済み曲の歌詞を一括再取得") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "音声ファイルはそのまま残し、保存済みの歌詞だけを現在の優先順位順で再取得・差し替えします。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = "現在の優先順位: ${priorityPreview.ifEmpty { "なし" }}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "文字同期を優先: ${if (prioritizeSyllable) "ON（文字同期があれば優先）" else "OFF（優先順位を厳密に優先）"}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "対象ダウンロード登録数: ${savedCount.size}曲",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                if (progress.running) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        androidx.compose.material3.LinearProgressIndicator(
-                            progress = { progress.fraction.coerceAtLeast(0.02f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp),
-                        )
-                        Text(
-                            text = "${progress.processed} / ${progress.total} 曲処理済み（更新: ${progress.updated} / そのまま: ${progress.skipped} / 未取得: ${progress.failed}）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        if (progress.currentTitle.isNotBlank()) {
-                            Text(
-                                text = "処理中: ${progress.currentTitle}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                } else {
-                    if (!progress.finishedSummary.isNullOrBlank()) {
-                        Text(
-                            text = progress.finishedSummary!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        androidx.compose.material3.FilledTonalButton(
-                            onClick = {
-                                com.music.bitchord.download.DownloadedLyricsRefresher.start(
-                                    context,
-                                    com.music.bitchord.download.DownloadedLyricsRefresher.Mode.UPGRADE_TO_PRIORITY,
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("優先順位に合わせて最適化（おすすめ）")
-                        }
-                        Text(
-                            text = "より優先順位が高い媒体や同期歌詞に改善できる曲だけを再取得します。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        androidx.compose.material3.OutlinedButton(
-                            onClick = {
-                                com.music.bitchord.download.DownloadedLyricsRefresher.start(
-                                    context,
-                                    com.music.bitchord.download.DownloadedLyricsRefresher.Mode.ALL,
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("すべてのダウンロード曲の歌詞を再取得")
-                        }
-                        Text(
-                            text = "全ダウンロード曲の歌詞を強制的に再取得します（同期歌詞を非同期で上書きすることはありません）。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (progress.running) {
-                TextButton(
-                    onClick = { com.music.bitchord.download.DownloadedLyricsRefresher.cancel() },
-                ) {
-                    Text("中止")
-                }
-            } else {
-                TextButton(onClick = { openState.value = false }) {
-                    Text("閉じる")
-                }
-            }
-        },
-        dismissButton = if (progress.running) {
-            {
-                TextButton(onClick = { openState.value = false }) {
-                    Text("バックグラウンドで続行")
-                }
-            }
-        } else {
-            null
-        },
     )
 }
 
