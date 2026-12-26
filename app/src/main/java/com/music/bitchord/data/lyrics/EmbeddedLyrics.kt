@@ -126,9 +126,10 @@ object EmbeddedLyrics {
      */
     fun isSynced(lines: List<LyricLine>): Boolean = lines.any { it.timeMs > 0L }
 
-    /** The raw LRC text for the file, preferring this app's word-timed field. */
+    /** The raw LRC text for the file, preferring refreshed sidecars, then this app's word-timed field. */
     private fun read(context: Context, uri: Uri): String? =
-        sidecar(uri.path.takeIf { uri.scheme == "file" })
+        com.music.bitchord.download.DownloadedLyricsStore.read(context, uri.toString())
+            ?: sidecar(uri.path.takeIf { uri.scheme == "file" })
             ?: open(context, uri)?.use { fromBytes(it.readAtMost(MAX_TAG_BYTES)) }
 
     /**

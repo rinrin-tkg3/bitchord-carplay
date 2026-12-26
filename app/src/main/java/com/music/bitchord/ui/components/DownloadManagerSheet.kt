@@ -208,6 +208,7 @@ fun DownloadManagerPage(
     val context = LocalContext.current
     val session by DownloadSession.state.collectAsStateWithLifecycle()
     val pendingRestore by Downloads.pendingRestoreTracks.collectAsStateWithLifecycle()
+    val lyricsRefresh by com.music.bitchord.download.DownloadedLyricsRefresher.progress.collectAsStateWithLifecycle()
     // Newest ask last, the order the queue will actually reach them in.
     val items = remember(session.items) { session.items.sortedBy { it.sequence } }
 
@@ -326,6 +327,70 @@ fun DownloadManagerPage(
                     Downloads.enqueue(context, item.song, fromSource)
                 },
             )
+        }
+
+        if (lyricsRefresh.running || !lyricsRefresh.finishedSummary.isNullOrBlank()) {
+            item(key = "lyrics_refresh_banner") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (lyricsRefresh.running) {
+                            "ダウンロード済み曲の歌詞を再取得中 (${lyricsRefresh.processed}/${lyricsRefresh.total})"
+                        } else {
+                            "ダウンロード済み曲の歌詞再取得"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (lyricsRefresh.running) {
+                        LinearProgressIndicator(
+                            progress = { lyricsRefresh.fraction.coerceAtLeast(0.02f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                            strokeCap = StrokeCap.Round,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
+                        )
+                        if (lyricsRefresh.currentTitle.isNotBlank()) {
+                            Text(
+                                text = "処理中: ${lyricsRefresh.currentTitle}（更新: ${lyricsRefresh.updated} / そのまま: ${lyricsRefresh.skipped}）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = { com.music.bitchord.download.DownloadedLyricsRefresher.cancel() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text("中止")
+                        }
+                    } else {
+                        Text(
+                            text = lyricsRefresh.finishedSummary.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(
+                            onClick = { com.music.bitchord.download.DownloadedLyricsRefresher.clearFinishedSummary() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text("閉じる")
+                        }
+                    }
+                }
+            }
         }
 
         if (pendingRestore.isNotEmpty()) {

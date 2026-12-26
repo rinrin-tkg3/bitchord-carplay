@@ -81,6 +81,20 @@ object LyricsRepository {
         isrcs.clear()
     }
 
+    /** Evicts cached lookup and per-provider entries for [videoId] so an explicit refresh hits the network. */
+    fun clearCacheForTrack(videoId: String) {
+        if (videoId.isBlank()) return
+        synchronized(lookupCache) {
+            lookupCache.keys.removeAll { it.videoId == videoId }
+        }
+        synchronized(providerCache) {
+            providerCache.keys.removeAll { it.videoId == videoId }
+        }
+        synchronized(recent) {
+            recent.remove(videoId)
+        }
+    }
+
     suspend fun lyrics(
         videoId: String,
         title: String,

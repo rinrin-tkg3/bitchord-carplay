@@ -646,8 +646,10 @@ object Downloads {
 
     /** Delete the file saved for [videoId] and forget it. */
     suspend fun delete(context: Context, videoId: String): Boolean = withContext(Dispatchers.IO) {
-        val uri = _saved.value[videoId]?.toUri() ?: return@withContext false
+        val uriString = _saved.value[videoId] ?: return@withContext false
+        val uri = uriString.toUri()
         val deleted = DownloadStore.delete(context, uri)
+        DownloadedLyricsStore.deleteForUri(context, uriString)
         forget(videoId)
         deleted
     }
@@ -1522,6 +1524,10 @@ object Downloads {
     internal suspend fun reclaimOrphanedArtwork(context: Context) = withContext(Dispatchers.IO) {
         runCatching { MediaTagger.reclaimOrphanedArtwork(context, referencedArtworkNames()) }
             .onFailure { Log.w(TAG, "could not reclaim orphaned artwork: ${it.message}") }
+        runCatching {
+            val referencedUris = (_saved.value.values + _savedMetadata.value.values.map { it.uri }).toSet()
+            DownloadedLyricsStore.reclaimOrphaned(context, referencedUris)
+        }.onFailure { Log.w(TAG, "could not reclaim orphaned lyrics overrides: ${it.message}") }
         Unit
     }
 

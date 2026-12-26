@@ -14,29 +14,45 @@ import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
 
 /**
- * Word- and character-timed lyrics from PetitLyrics (プチリリ).
+ * Word-, character-, and line-timed lyrics from PetitLyrics (プチリリ).
  *
- * Particularly strong for Japanese pop, anime, Vocaloid, and game soundtracks,
- * returning `<wsy>` XML with millisecond start and end timestamps per character
- * or word.
+ * Particularly strong for Japanese pop, anime, Vocaloid, and game soundtracks:
+ * - Tier 3 (`<wsy>` XML, `lyricsType = 3`): millisecond start and end timestamps
+ *   per character or word.
+ * - Tier 2 (SyncPower LSY binary, `lyricsType = 2`, magic `MHDROBJT` / `MLRCOBJT`):
+ *   XOR-masked centisecond per-line timestamps paired with the exact same `lyricsId`'s
+ *   tier-1 UTF-8 lyric text, reconstructed cleanly with 16-bit rollover unwrapping.
+ * - Tier 1 (UTF-8 plain text / LRC, `lyricsType = 1`): safe fallback when no timing
+ *   payload is available or decodable.
  *
  * Safeguards:
- * - Explicitly detects and rejects SyncPower encrypted binary LSD (`lyricsType = 2`,
- *   magic `MHDROBJT` / `MLRCOBJT`) so raw binary bytes are NEVER shown as mojibake,
- *   falling back cleanly to `<wsy>` (`lyricsType = 3`) or UTF-8 plain text (`lyricsType = 1`).
+ * - Classifies payloads by actual decoded bytes (stripping UTF-8 BOM and XML prologues
+ *   so `<?xml ...?><wsy>` is always recognized as word-synced), and validates LSY header
+ *   geometry (`0xcc + 2*lineCount + lineLength*lineCount == size`) and exact line-count
+ *   alignment so raw binary bytes or misaligned lines are NEVER surfaced.
  * - Always inspects up to 10 candidates (never blindly accepts `maxCount = 1`) and
  *   strictly checks title, edition/version compatibility (`MIX`, `ソロ`, `TV Size`,
- *   `Short`, `Live`, `Acoustic`), artist overlap, duration (±10s), and synced timestamp span.
- * - Optionally uses [SmartMatchVerifier] LLM tie-breaking when multiple plausible
- *   candidates or ambiguous edition matches exist.
+ *   `Short`, `Live`, `Acoustic`), artist overlap, duration (±12s), and synced span.
+ * - Prefers word-synced > line-synced > plain text across validated candidates, and
+ *   optionally uses [SmartMatchVerifier] LLM tie-breaking when ambiguous.
  */
 object PetitLyrics {
 
     private const val ENDPOINT = "https://p1.petitlyrics.com/api/GetPetitLyricsData.php"
+    private const val FALLBACK_ENDPOINT = "https://p0.petitlyrics.com/api/GetPetitLyricsData.php"
     private const val CLIENT_APP_ID = "p1110417"
     private const val TERMINAL_TYPE = "10"
     private const val DURATION_TIGHT_MS = 6_000L
     private const val DURATION_MAX_DRIFT_MS = 12_000L
+
+    // Verified SyncPower LSY (lyricsType = 2) binary container offsets.
+    private const val LSY_KEY_SWITCH_FLAG_OFF = 0x19
+    private const val LSY_PROTECTION_ID_OFF = 0x1a
+    private const val LSY_LINE_COUNT_OFF = 0x38
+    private const val LSY_LINE_LENGTH_OFF = 0x42
+    private const val LSY_PAYLOAD_START = 0xcc
+    private const val LSY_MAX_LINES = 10_000
+    private const val LSY_WRAP_CS = 65_536L
 
     private val PLACEHOLDER_ARTISTS = setOf(
         "曲", "song", "video", "動画", "unknown artist", "various artists",
@@ -64,8 +80,21 @@ object PetitLyrics {
             val entries = searchCandidates(qTitle, qArtist, maxCount = 10)
             for (entry in entries) {
                 val key = entry.lyricsId.ifBlank { "${entry.title}|${entry.artist}|${entry.durationMs}" }
-                collected.putIfAbsent(key, entry)
+                val existing = collected[key]
+                // Keep whichever copy carries inline lyricsData (or higher tier).
+                if (existing == null ||
+                    (existing.lyricsData.isBlank() && entry.lyricsData.isNotBlank()) ||
+                    entry.lyricsType > existing.lyricsType
+                ) {
+                    collected[key] = entry
+                }
             }
+        }
+
+        fun hasStrongCandidate(): Boolean {
+            val top = scoreAndRank(collected.values.toList(), cleanTitle, artistTokens, durationMs, album)
+                .firstOrNull() ?: return false
+            return top.score >= 150 && top.entry.lyricsData.isNotBlank()
         }
 
         // 1. Exact title + artist
@@ -73,14 +102,17 @@ object PetitLyrics {
             collect(cleanTitle, cleanArtist)
         }
         // 2. Bracket-stripped variants (still validated against full original title's edition markers below)
-        if (strippedArtist.isNotEmpty() && (strippedTitle != cleanTitle || strippedArtist != cleanArtist)) {
+        if (!hasStrongCandidate() &&
+            strippedArtist.isNotEmpty() &&
+            (strippedTitle != cleanTitle || strippedArtist != cleanArtist)
+        ) {
             collect(strippedTitle, strippedArtist)
         }
         // 3. Primary artist token (multi-artist / CV splits)
-        if (!primaryArtist.isNullOrBlank() && primaryArtist != strippedArtist) {
+        if (!hasStrongCandidate() && !primaryArtist.isNullOrBlank() && primaryArtist != strippedArtist) {
             collect(strippedTitle, primaryArtist)
             val nfkcPrimary = primaryArtist.nfkc()
-            if (nfkcPrimary != primaryArtist) {
+            if (!hasStrongCandidate() && nfkcPrimary != primaryArtist) {
                 collect(strippedTitle.nfkc(), nfkcPrimary)
             }
         }
@@ -89,25 +121,36 @@ object PetitLyrics {
         if (initialScored.isEmpty() || initialScored.first().score < 120) {
             for (qTitle in listOf(cleanTitle, strippedTitle, strippedTitle.nfkc()).distinct()) {
                 collect(qTitle, "")
+                if (hasStrongCandidate()) break
             }
         }
 
         val ranked = scoreAndRank(collected.values.toList(), cleanTitle, artistTokens, durationMs, album)
         if (ranked.isEmpty()) return@withContext null
 
-        // Decode top candidates (up to 4) and validate each against LyricsSanity
+        // Decode top candidates (up to 4) and validate each against LyricsSanity.
+        // Stop early as soon as a top-scoring candidate delivers true word-synced lyrics.
         val decoded = mutableListOf<DecodedCandidate>()
         for (item in ranked.take(4)) {
             val lines = decodeOrFetchSong(item.entry) ?: continue
             if (!LyricsSanity.isValidLines(lines, durationMs)) continue
-            val isSynced = lines.any { it.timeMs > 0L }
+            val syncTier = syncTierOf(lines)
             val lastSec = lines.filterNot { it.isGap }.maxOfOrNull { it.timeMs }?.div(1000L)?.toInt()
-            decoded += DecodedCandidate(
+            val cand = DecodedCandidate(
                 scored = item,
                 lines = lines,
-                synced = isSynced,
+                syncTier = syncTier,
                 lastLineSec = lastSec,
             )
+            decoded += cand
+            if (syncTier == SYNC_TIER_WORD && item.score >= 150) break
+            // Once we have a strong line-synced match and no remaining candidate advertises
+            // word-sync (availableLyricsType >= 3), no need to spend extra round trips.
+            if (syncTier >= SYNC_TIER_LINE && item.score >= 160 &&
+                ranked.drop(decoded.size).take(4 - decoded.size).none { it.entry.availableLyricsType >= 3 && it.entry.lyricsType == 3 }
+            ) {
+                break
+            }
         }
         if (decoded.isEmpty()) return@withContext null
 
@@ -139,19 +182,21 @@ object PetitLyrics {
             }
         }
 
-        // Prefer synced over plain among valid top-scoring matches
+        // Prefer word-synced > line-synced > plain among valid top-scoring matches
         val best = decoded
             .sortedWith(
-                compareByDescending<DecodedCandidate> { it.synced }
+                compareByDescending<DecodedCandidate> { it.syncTier }
                     .thenByDescending { it.scored.score },
             )
             .first()
         best.lines
     }
 
+    private fun postPetitForm(form: Map<String, String>): String? =
+        lyricsPostForm(ENDPOINT, form) ?: lyricsPostForm(FALLBACK_ENDPOINT, form)
+
     private fun searchCandidates(title: String, artist: String, maxCount: Int): List<SongEntry> {
-        val xml = lyricsPostForm(
-            url = ENDPOINT,
+        val xml = postPetitForm(
             form = buildMap {
                 put("key_title", title)
                 if (artist.isNotEmpty()) put("key_artist", artist)
@@ -162,6 +207,21 @@ object PetitLyrics {
             },
         ) ?: return emptyList()
         return parseSongs(xml)
+    }
+
+    private fun fetchByLyricsId(lyricsId: String, lyricsType: Int): SongEntry? {
+        if (lyricsId.isBlank()) return null
+        val xml = postPetitForm(
+            form = mapOf(
+                "key_lyricsId" to lyricsId,
+                "clientAppId" to CLIENT_APP_ID,
+                "lyricsType" to lyricsType.toString(),
+                "terminalType" to TERMINAL_TYPE,
+                "maxCount" to "1",
+            ),
+        ) ?: return null
+        val songs = parseSongs(xml)
+        return songs.firstOrNull { it.lyricsId == lyricsId } ?: songs.firstOrNull()
     }
 
     private fun scoreAndRank(
@@ -253,90 +313,241 @@ object PetitLyrics {
                     else -> 10
                 }
             }
-            if (cand.lyricsType == 3 || cand.availableLyricsType >= 3) {
-                score += 20
+            score += when {
+                cand.lyricsType == 3 -> 25
+                cand.availableLyricsType >= 3 -> 15
+                cand.lyricsType == 2 || cand.availableLyricsType == 2 -> 10
+                else -> 0
             }
             ScoredEntry(cand, score)
         }.sortedByDescending { it.score }
     }
 
     private fun decodeOrFetchSong(song: SongEntry): List<LyricLine>? {
-        // 1. Try inline payload if it is already valid <wsy> / LRC / clean UTF-8 (NEVER LSD binary!)
-        if (song.lyricsData.isNotBlank() && song.lyricsType != 2) {
-            decodeSongLyrics(song)?.let { return it }
+        // 1. Obtain the best payload available (inline if already present, otherwise fetch by lyricsId).
+        val effectiveSong = if (song.lyricsData.isNotBlank()) {
+            song
+        } else {
+            fetchByLyricsId(song.lyricsId, lyricsType = 3) ?: return null
         }
-        if (song.lyricsId.isBlank()) return null
 
-        // 2. Explicitly request <wsy> word-synced XML (lyricsType = 3) if available
-        if (song.availableLyricsType == 0 || song.availableLyricsType >= 3) {
-            val detailXml = lyricsPostForm(
-                url = ENDPOINT,
-                form = mapOf(
-                    "key_lyricsId" to song.lyricsId,
-                    "clientAppId" to CLIENT_APP_ID,
-                    "lyricsType" to "3",
-                    "terminalType" to TERMINAL_TYPE,
-                    "maxCount" to "1",
-                ),
-            )
-            val detailSong = detailXml?.let { parseSongs(it).firstOrNull() }
-            if (detailSong != null && detailSong.lyricsData.isNotBlank() && detailSong.lyricsType != 2) {
-                decodeSongLyrics(detailSong)?.let { return it }
+        val rawBytes = decodeBase64(effectiveSong.lyricsData)
+        if (rawBytes != null) {
+            when (classifyPayload(rawBytes, effectiveSong.lyricsType)) {
+                PayloadKind.WORD_SYNC -> {
+                    val xml = rawBytes.toString(Charsets.UTF_8).stripUtf8Bom().trim()
+                    parseWsy(xml).takeIf { it.isNotEmpty() }?.let { return it }
+                }
+                PayloadKind.LINE_SYNC -> {
+                    // Decode LSY centisecond timestamps and pair with the exact same lyricsId's plain text.
+                    val timingsMs = decodeLsyTimings(rawBytes)
+                    val plainText = fetchPlainTextForLyricsId(effectiveSong.lyricsId)
+                    if (timingsMs != null && plainText != null) {
+                        zipLsyWithPlainText(timingsMs, plainText)?.takeIf { it.isNotEmpty() }?.let { return it }
+                    }
+                    // If line-sync pairing failed, still return clean UTF-8 plain text rather than binary garbage.
+                    if (plainText != null) {
+                        parsePlainOrLrc(plainText)?.let { return it }
+                    }
+                    return null
+                }
+                PayloadKind.TEXT -> {
+                    val text = rawBytes.toString(Charsets.UTF_8).stripUtf8Bom().trim()
+                    if (!LyricsSanity.isGarbledOrBinary(text)) {
+                        parsePlainOrLrc(text)?.let { return it }
+                    }
+                }
             }
         }
 
-        // 3. Fallback to clean UTF-8 plain text (lyricsType = 1) when track only has LSD (type 2) or plain (type 1).
-        // LyricsRepository.pick() still prefers any synced provider ahead of this plain-text fallback,
-        // and we will NEVER display garbled MHDROBJT/MLRCOBJT binary bytes.
-        val plainXml = lyricsPostForm(
-            url = ENDPOINT,
-            form = mapOf(
-                "key_lyricsId" to song.lyricsId,
-                "clientAppId" to CLIENT_APP_ID,
-                "lyricsType" to "1",
-                "terminalType" to TERMINAL_TYPE,
-                "maxCount" to "1",
-            ),
-        ) ?: return null
-        val plainSong = parseSongs(plainXml).firstOrNull() ?: return null
-        if (plainSong.lyricsType == 2) return null
-        return decodeSongLyrics(plainSong)
+        // 2. Clean UTF-8 plain text fallback (lyricsType = 1) pinned by lyricsId.
+        val plainText = fetchPlainTextForLyricsId(song.lyricsId) ?: return null
+        return parsePlainOrLrc(plainText)
+    }
+
+    private fun fetchPlainTextForLyricsId(lyricsId: String): String? {
+        val plainSong = fetchByLyricsId(lyricsId, lyricsType = 1) ?: return null
+        val bytes = decodeBase64(plainSong.lyricsData) ?: return null
+        if (classifyPayload(bytes, plainSong.lyricsType) == PayloadKind.LINE_SYNC) return null
+        val text = bytes.toString(Charsets.UTF_8).stripUtf8Bom()
+        if (text.isBlank() || LyricsSanity.isGarbledOrBinary(text)) return null
+        return text
     }
 
     internal fun decodeSongLyrics(song: SongEntry): List<LyricLine>? {
         if (song.lyricsData.isBlank()) return null
-        // SyncPower LSD binary format (lyricsType == 2) is encrypted binary (`MHDROBJT,2.00` + `MLRCOBJT`)
-        // and must NEVER be decoded as UTF-8 plain lyrics.
-        if (song.lyricsType == 2) return null
-
-        val rawBytes = runCatching { Base64.getDecoder().decode(song.lyricsData.trim()) }.getOrNull()
-            ?: return null
-        val decoded = rawBytes.toString(Charsets.UTF_8).trim()
-        if (decoded.isEmpty()) return null
-        if (LyricsSanity.isGarbledOrBinary(decoded)) return null
-
-        return when {
-            decoded.startsWith("<wsy", ignoreCase = true) || song.lyricsType == 3 ->
+        val rawBytes = decodeBase64(song.lyricsData) ?: return null
+        return when (classifyPayload(rawBytes, song.lyricsType)) {
+            PayloadKind.LINE_SYNC -> null // Requires companion tier-1 text via decodeOrFetchSong / zipLsyWithPlainText
+            PayloadKind.WORD_SYNC -> {
+                val decoded = rawBytes.toString(Charsets.UTF_8).stripUtf8Bom().trim()
+                if (decoded.isEmpty() || LyricsSanity.isGarbledOrBinary(decoded)) return null
                 parseWsy(decoded).takeIf { it.isNotEmpty() }
-            else ->
-                EnhancedLrc.parse(decoded)
-                    .ifEmpty { LrcLib.parseLrc(decoded) }
-                    .ifEmpty { plainLines(decoded) }
-                    .takeIf { it.isNotEmpty() }
+            }
+            PayloadKind.TEXT -> {
+                val decoded = rawBytes.toString(Charsets.UTF_8).stripUtf8Bom().trim()
+                if (decoded.isEmpty() || LyricsSanity.isGarbledOrBinary(decoded)) return null
+                parsePlainOrLrc(decoded)
+            }
+        }
+    }
+
+    private fun parsePlainOrLrc(text: String): List<LyricLine>? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || LyricsSanity.isGarbledOrBinary(trimmed)) return null
+        return EnhancedLrc.parse(trimmed)
+            .ifEmpty { LrcLib.parseLrc(trimmed) }
+            .ifEmpty { plainLines(trimmed) }
+            .takeIf { it.isNotEmpty() }
+    }
+
+    internal enum class PayloadKind { WORD_SYNC, LINE_SYNC, TEXT }
+
+    /**
+     * Classifies a decoded PetitLyrics payload from its actual bytes rather than
+     * blindly trusting `<lyricsType>`, stripping UTF-8 BOM and XML prologues so
+     * `<?xml version="1.0" encoding="UTF-8"?><wsy>` is always treated as word-synced.
+     */
+    internal fun classifyPayload(rawBytes: ByteArray, declaredType: Int = 0): PayloadKind {
+        if (rawBytes.isEmpty()) return PayloadKind.TEXT
+        // Detect binary LSY container (`MHDROBJT` / NUL bytes / valid LSY header) first.
+        if (isLsyBinary(rawBytes)) return PayloadKind.LINE_SYNC
+        val text = rawBytes.toString(Charsets.UTF_8)
+        if (stripXmlPrologue(text).startsWith("<wsy", ignoreCase = true)) {
+            return PayloadKind.WORD_SYNC
+        }
+        if (declaredType == 2) return PayloadKind.LINE_SYNC
+        if (declaredType == 3 && !LyricsSanity.isGarbledOrBinary(text)) return PayloadKind.WORD_SYNC
+        return PayloadKind.TEXT
+    }
+
+    private fun isLsyBinary(raw: ByteArray): Boolean {
+        if (raw.size >= 8 &&
+            raw[0] == 'M'.code.toByte() &&
+            raw[1] == 'H'.code.toByte() &&
+            raw[2] == 'D'.code.toByte() &&
+            raw[3] == 'R'.code.toByte() &&
+            raw[4] == 'O'.code.toByte() &&
+            raw[5] == 'B'.code.toByte() &&
+            raw[6] == 'J'.code.toByte() &&
+            raw[7] == 'T'.code.toByte()
+        ) {
+            return true
+        }
+        if (raw.size >= 4 &&
+            raw[0] == 'l'.code.toByte() &&
+            raw[1] == 's'.code.toByte() &&
+            raw[2] == 'y'.code.toByte() &&
+            raw[3] == 0.toByte()
+        ) {
+            return true
+        }
+        return raw.any { it == 0.toByte() }
+    }
+
+    /**
+     * Reproduces SyncPower's one-time per-payload XOR key schedule from the LSY header:
+     * when the switch flag at `0x19` is non-zero, swaps adjacent 2-bit pairs within
+     * the inner bits of the 16-bit little-endian protection id at `0x1a`.
+     */
+    internal fun deriveLsyKey(protectionId: Int, switchFlag: Boolean): Int {
+        val k = protectionId and 0xFFFF
+        if (!switchFlag) return k
+        return ((k and 0x0003) or
+            ((k and 0x000c) shl 2) or
+            ((k and 0x0030) ushr 2) or
+            ((k and 0x00c0) shl 2) or
+            ((k and 0x0300) ushr 2) or
+            ((k and 0x0c00) shl 2) or
+            ((k and 0x3000) ushr 2) or
+            (k and 0xc000)) and 0xFFFF
+    }
+
+    /**
+     * Decodes per-line cue timestamps (in milliseconds) from a SyncPower LSY (`lyricsType = 2`)
+     * binary blob, unwrapping 16-bit centisecond rollover (~10.9 minutes) on the raw sequence.
+     * Returns null when the container header or byte geometry is invalid.
+     */
+    internal fun decodeLsyTimings(raw: ByteArray): List<Long>? {
+        if (raw.size < LSY_PAYLOAD_START) return null
+        val lineCountLong = readU32LE(raw, LSY_LINE_COUNT_OFF)
+        if (lineCountLong <= 0L || lineCountLong > LSY_MAX_LINES) return null
+        val lineCount = lineCountLong.toInt()
+
+        val timingsEnd = LSY_PAYLOAD_START + 2 * lineCount
+        if (raw.size < timingsEnd) return null
+
+        val lineLength = readU16LE(raw, LSY_LINE_LENGTH_OFF)
+        if (lineLength > 0) {
+            val expectedSize = timingsEnd.toLong() + lineLength.toLong() * lineCount.toLong()
+            if (raw.size.toLong() != expectedSize) return null
+        }
+
+        val switchFlag = raw[LSY_KEY_SWITCH_FLAG_OFF].toInt() != 0
+        val protectionId = readU16LE(raw, LSY_PROTECTION_ID_OFF)
+        val key = deriveLsyKey(protectionId, switchFlag)
+
+        val out = ArrayList<Long>(lineCount)
+        var wraps = 0L
+        var prevCs = 0
+        for (i in 0 until lineCount) {
+            val cs = readU16LE(raw, LSY_PAYLOAD_START + 2 * i) xor key
+            if (i > 0 && cs < prevCs) {
+                wraps++
+            }
+            prevCs = cs
+            out += (cs.toLong() + wraps * LSY_WRAP_CS) * 10L
+        }
+        return out
+    }
+
+    /**
+     * Pairs decoded LSY millisecond cue times with the companion `lyricsType = 1` UTF-8
+     * plain lyric text fetched for the exact same `lyricsId`.
+     *
+     * Drops only trailing blank lines beyond [timingsMs] (a trailing newline is standard);
+     * interior blank lines are preserved because LSY often stamps empty break rows to mark
+     * instrumental gaps / end-of-phrase cues. A line-count mismatch returns null rather than
+     * emitting silently misaligned lyrics.
+     */
+    internal fun zipLsyWithPlainText(timingsMs: List<Long>, plainText: String): List<LyricLine>? {
+        if (timingsMs.isEmpty()) return null
+        val rawRows = plainText.replace("\r\n", "\n").replace('\r', '\n').split('\n').toMutableList()
+        while (rawRows.size > timingsMs.size && rawRows.last().isBlank()) {
+            rawRows.removeAt(rawRows.lastIndex)
+        }
+        if (rawRows.size != timingsMs.size) return null
+
+        val lines = ArrayList<LyricLine>(timingsMs.size)
+        for (i in timingsMs.indices) {
+            val text = rawRows[i].replace('\u3000', ' ').trim()
+            if (text.isEmpty()) continue
+            val startMs = timingsMs[i].coerceAtLeast(0L)
+            val nextMs = timingsMs.getOrNull(i + 1)
+            val sungUntilMs = nextMs?.takeIf { it > startMs }
+            lines += LyricLine(
+                timeMs = startMs,
+                text = text,
+                sungUntilMs = sungUntilMs,
+            )
+        }
+        if (lines.isEmpty()) return null
+        return if (lines.any { it.timeMs > 0L }) {
+            lines.sortedBy { it.timeMs }.withInstrumentalGaps()
+        } else {
+            lines
         }
     }
 
     internal fun parseWsy(wsyXml: String): List<LyricLine> = runCatching {
-        val document = newXmlDocument(wsyXml) ?: return emptyList()
+        val cleanedXml = wsyXml.stripUtf8Bom().trim()
+        val document = newXmlDocument(cleanedXml) ?: return emptyList()
         val lineNodes = document.getElementsByTagName("line")
         val lines = ArrayList<LyricLine>(lineNodes.length)
 
         for (i in 0 until lineNodes.length) {
             val lineEl = lineNodes.item(i) as? Element ?: continue
             val rawLineString = lineEl.childText("linestring")
-            val lineText = rawLineString.trim()
-            if (lineText.isEmpty()) continue
-
             val wordNodes = lineEl.getElementsByTagName("word")
             val timedWords = ArrayList<TimedRun>(wordNodes.length)
             var firstStartMs: Long? = null
@@ -346,23 +557,42 @@ object PetitLyrics {
                 val startMs = wordEl.childText("starttime").trim().toLongOrNull() ?: continue
                 val endMs = wordEl.childText("endtime").trim().toLongOrNull() ?: startMs
                 val wordString = wordEl.childText("wordstring")
-                if (startMs > 0L && firstStartMs == null) {
-                    firstStartMs = startMs
+                val safeStart = startMs.coerceAtLeast(0L)
+                val safeEnd = maxOf(safeStart, endMs)
+                if (firstStartMs == null) {
+                    firstStartMs = safeStart
                 }
-                if (startMs > 0L || endMs > 0L) {
-                    timedWords += TimedRun(startMs, maxOf(startMs, endMs), wordString)
+                if (wordString.isNotEmpty() || safeStart > 0L || safeEnd > 0L) {
+                    timedWords += TimedRun(safeStart, safeEnd, wordString)
                 }
             }
 
-            val words = wordsFromRuns(timedWords, spacingIsExplicit = true)
+            val lineText = rawLineString.trim().ifEmpty {
+                timedWords.joinToString("") { it.raw }.trim()
+            }
+            if (lineText.isEmpty()) continue
+
+            // Only treat whitespace as explicit syllable boundaries when at least one <wordstring>
+            // actually carries whitespace; otherwise Latin <word> elements without spaces
+            // (e.g. <wordstring>Lorem</wordstring><wordstring>ipsum</wordstring>) stay distinct words
+            // while Japanese characters remain individually timed either way.
+            val hasExplicitSpacing = timedWords.any { it.raw.any(Char::isWhitespace) }
+            val words = wordsFromRuns(timedWords, spacingIsExplicit = hasExplicitSpacing)
+            val distinctNonBlankStarts = timedWords
+                .filter { it.raw.isNotBlank() }
+                .map { it.startMs }
+                .distinct()
+                .size
             when {
-                // Whole-line timestamp dressed as a single <word>
-                words.size == 1 && timedWords.size == 1 && lineText.length > 4 -> {
-                    val only = words.first()
+                // Whole-line timestamp dressed as a single <word> or identical timestamps across all words
+                (words.size == 1 && timedWords.size == 1 && lineText.length > 4) ||
+                    (words.size > 1 && distinctNonBlankStarts <= 1 && lineText.length > 4) -> {
+                    val lineStart = words.first().startMs
+                    val lineEnd = words.last().endMs
                     lines += LyricLine(
-                        timeMs = only.startMs,
+                        timeMs = lineStart,
                         text = lineText,
-                        sungUntilMs = only.endMs.takeIf { it > only.startMs },
+                        sungUntilMs = lineEnd.takeIf { it > lineStart },
                     )
                 }
                 words.isNotEmpty() -> {
@@ -384,12 +614,58 @@ object PetitLyrics {
             }
         }
 
-        if (lines.any { it.timeMs > 0L }) {
+        if (lines.any { it.timeMs > 0L || (it.sungUntilMs ?: 0L) > 0L }) {
             lines.sortedBy { it.timeMs }.withInstrumentalGaps()
         } else {
             lines
         }
     }.getOrDefault(emptyList())
+
+    private fun decodeBase64(encoded: String): ByteArray? {
+        val compact = encoded.replace(Regex("""\s+"""), "")
+        if (compact.isEmpty()) return null
+        return runCatching { Base64.getDecoder().decode(compact) }.getOrNull()
+    }
+
+    private fun String.stripUtf8Bom(): String = removePrefix("\uFEFF")
+
+    private fun stripXmlPrologue(raw: String): String {
+        var s = raw.stripUtf8Bom().trimStart()
+        while (true) {
+            s = when {
+                s.startsWith("<?") -> {
+                    val end = s.indexOf("?>")
+                    if (end < 0) return s
+                    s.substring(end + 2).trimStart()
+                }
+                s.startsWith("<!--") -> {
+                    val end = s.indexOf("-->")
+                    if (end < 0) return s
+                    s.substring(end + 3).trimStart()
+                }
+                else -> return s
+            }
+        }
+    }
+
+    private fun readU16LE(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+    private fun readU32LE(bytes: ByteArray, offset: Int): Long =
+        (bytes[offset].toLong() and 0xFFL) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
+
+    private fun syncTierOf(lines: List<LyricLine>): Int = when {
+        lines.any { it.isWordSynced } -> SYNC_TIER_WORD
+        lines.any { it.timeMs > 0L } -> SYNC_TIER_LINE
+        else -> SYNC_TIER_PLAIN
+    }
+
+    private const val SYNC_TIER_PLAIN = 0
+    private const val SYNC_TIER_LINE = 1
+    private const val SYNC_TIER_WORD = 2
 
     private fun parseSongs(xml: String): List<SongEntry> = runCatching {
         val document = newXmlDocument(xml) ?: return emptyList()
@@ -487,7 +763,9 @@ object PetitLyrics {
     private data class DecodedCandidate(
         val scored: ScoredEntry,
         val lines: List<LyricLine>,
-        val synced: Boolean,
+        val syncTier: Int,
         val lastLineSec: Int?,
-    )
+    ) {
+        val synced: Boolean get() = syncTier > SYNC_TIER_PLAIN
+    }
 }
