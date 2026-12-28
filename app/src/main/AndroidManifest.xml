@@ -692,6 +692,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".download.BulkLyricsRefreshService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- WorkManager promotes the recovery worker before it starts the
              download service. Android 14+ requires the type to be declared on
              the library's service as well. -->

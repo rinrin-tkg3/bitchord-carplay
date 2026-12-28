@@ -362,8 +362,9 @@ fun DownloadManagerPage(
                             drawStopIndicator = {},
                         )
                         if (lyricsRefresh.currentTitle.isNotBlank()) {
+                            val failedPart = if (lyricsRefresh.failed > 0) " / 未取得: ${lyricsRefresh.failed}" else ""
                             Text(
-                                text = "処理中: ${lyricsRefresh.currentTitle}（更新: ${lyricsRefresh.updated} / そのまま: ${lyricsRefresh.skipped}）",
+                                text = "処理中: ${lyricsRefresh.currentTitle}（更新: ${lyricsRefresh.updated} / そのまま: ${lyricsRefresh.skipped}$failedPart）",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,

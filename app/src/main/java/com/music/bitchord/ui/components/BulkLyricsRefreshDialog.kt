@@ -1,6 +1,11 @@
 package com.music.bitchord.ui.components
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -34,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.settings.AppSettings
@@ -74,6 +80,20 @@ fun BulkLyricsRefreshDialog(
     val uniqueTrackCount = remember(savedMetadata, savedMap) {
         val metaUris = savedMetadata.values.mapTo(HashSet()) { it.uri }
         if (metaUris.isNotEmpty()) metaUris.size else savedMap.values.toSet().size
+    }
+    val notifyPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* 拒否された場合でもバックグラウンドの同期サービス自体は継続します */ }
+
+    fun launchWithNotificationPermission(mode: DownloadedLyricsRefresher.Mode, toastText: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifyPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        DownloadedLyricsRefresher.start(context, mode)
+        Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
     }
 
     val shape = RoundedCornerShape(22.dp)
@@ -212,15 +232,10 @@ fun BulkLyricsRefreshDialog(
                     ) {
                         FilledTonalButton(
                             onClick = {
-                                DownloadedLyricsRefresher.start(
-                                    context,
+                                launchWithNotificationPermission(
                                     DownloadedLyricsRefresher.Mode.UPGRADE_TO_PRIORITY,
+                                    "優先順位に合わせて歌詞の再取得を開始しました（通知で進捗を確認できます）",
                                 )
-                                Toast.makeText(
-                                    context,
-                                    "優先順位に合わせて歌詞の再取得を開始しました",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -233,15 +248,10 @@ fun BulkLyricsRefreshDialog(
                         )
                         OutlinedButton(
                             onClick = {
-                                DownloadedLyricsRefresher.start(
-                                    context,
+                                launchWithNotificationPermission(
                                     DownloadedLyricsRefresher.Mode.ALL,
+                                    "全ダウンロード曲の歌詞再取得を開始しました（通知で進捗を確認できます）",
                                 )
-                                Toast.makeText(
-                                    context,
-                                    "全ダウンロード曲の歌詞再取得を開始しました",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {

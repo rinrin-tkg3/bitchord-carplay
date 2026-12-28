@@ -289,4 +289,43 @@ class DownloadedLyricsRefreshTest {
         assertNotEquals(a1, b)
         assertTrue(a1.endsWith(".lrc"))
     }
+
+    @Test
+    fun notificationFormattingReflectsPreparingAndProgressStates() {
+        val preparing = DownloadedLyricsRefresher.Progress(
+            running = true,
+            total = 0,
+            currentTitle = "ダウンロード済み曲を確認中...",
+        )
+        assertEquals("歌詞の一括再取得を準備中...", BulkLyricsRefreshService.formatNotificationTitle(preparing))
+        assertEquals("ダウンロード済み曲を確認中...", BulkLyricsRefreshService.formatNotificationText(preparing))
+
+        val active = DownloadedLyricsRefresher.Progress(
+            running = true,
+            total = 42,
+            processed = 12,
+            updated = 9,
+            skipped = 2,
+            failed = 1,
+            currentTitle = "Snow halation",
+        )
+        assertEquals("歌詞を再取得中 (12/42曲)", BulkLyricsRefreshService.formatNotificationTitle(active))
+        assertEquals(
+            "Snow halation · 更新: 9 / そのまま: 2 / 未取得: 1",
+            BulkLyricsRefreshService.formatNotificationText(active),
+        )
+    }
+
+    @Test
+    fun formatSummaryNotesOfflineRestrictionOnlyWhenFailuresOccurredOffline() {
+        val onlineDone = DownloadedLyricsRefresher.Progress(updated = 10, skipped = 5, failed = 2)
+        assertEquals(
+            "完了: 10曲を更新 / 5曲はそのまま / 2曲は未取得",
+            DownloadedLyricsRefresher.formatSummary(onlineDone, sawOffline = false),
+        )
+        assertEquals(
+            "完了: 10曲を更新 / 5曲はそのまま / 2曲は未取得（通信圏外またはバックグラウンド制限）",
+            DownloadedLyricsRefresher.formatSummary(onlineDone, sawOffline = true),
+        )
+    }
 }

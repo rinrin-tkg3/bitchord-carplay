@@ -1,7 +1,11 @@
 package com.music.bitchord.download
 
 import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.lyrics.EmbeddedLyrics
 import com.music.bitchord.data.lyrics.LyricLine
@@ -16,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +30,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Bulk and per-track lyrics refresher for already-downloaded songs.
@@ -37,8 +44,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 object DownloadedLyricsRefresher {
 
     private const val TAG = "BitChord"
-    private const val PER_TRACK_TIMEOUT_MS = 25_000L
-    private const val CONCURRENCY = 3
+    private const val PER_TRACK_TIMEOUT_MS = 50_000L
+    private const val CONCURRENCY = 2
+    private const val NETWORK_WAIT_MAX_MS = 12_000L
+    private const val NETWORK_POLL_MS = 1_000L
 
     enum class Mode {
         /** Only re-fetch tracks whose saved lyrics don't already satisfy the current priority order / sync quality. */
@@ -72,6 +81,7 @@ object DownloadedLyricsRefresher {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _progress = MutableStateFlow(Progress())
     val progress: StateFlow<Progress> = _progress.asStateFlow()
+    private val runCounter = AtomicLong(0L)
 
     @Volatile
     private var activeJob: Job? = null
@@ -167,10 +177,12 @@ object DownloadedLyricsRefresher {
         }
     }
 
-    /** Starts a background bulk refresh across all downloaded songs. */
+    /** Starts a background bulk refresh across all downloaded songs inside a foreground service. */
     fun start(context: Context, mode: Mode) {
         if (activeJob?.isActive == true) return
         val app = context.applicationContext
+        val runId = runCounter.incrementAndGet()
+        BulkLyricsRefreshService.clearSummaryNotification(app)
         // Update state synchronously on the caller's thread so the UI immediately
         // switches to a progress indicator without waiting on disk/MediaStore scans.
         _progress.value = Progress(
@@ -184,12 +196,37 @@ object DownloadedLyricsRefresher {
             currentTitle = "ダウンロード済み曲を確認中...",
             finishedSummary = null,
         )
+        val serviceIntent = Intent(app, BulkLyricsRefreshService::class.java)
+            .putExtra(BulkLyricsRefreshService.EXTRA_MODE, mode.name)
+            .putExtra(BulkLyricsRefreshService.EXTRA_RUN_ID, runId)
+        val startedService = runCatching {
+            ContextCompat.startForegroundService(app, serviceIntent)
+            true
+        }.onFailure {
+            Log.w(TAG, "could not start BulkLyricsRefreshService: ${it.message}")
+        }.getOrDefault(false)
+        if (!startedService) {
+            ensureRunningFromService(app, mode, runId)
+        }
+    }
+
+    /**
+     * Launches [runBulk] if it is not already running for [expectedRunId].
+     * Called directly from [BulkLyricsRefreshService.onStartCommand] once the
+     * foreground service notification and wake/wifi locks are active.
+     */
+    internal fun ensureRunningFromService(context: Context, mode: Mode, expectedRunId: Long) {
+        if (activeJob?.isActive == true) return
+        if (!_progress.value.running) return
+        if (expectedRunId > 0L && expectedRunId != runCounter.get()) return
+        val app = context.applicationContext
         activeJob = scope.launch {
             runBulk(app, mode)
         }
     }
 
     fun cancel() {
+        runCounter.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
         _progress.update { current ->
@@ -263,21 +300,18 @@ object DownloadedLyricsRefresher {
             )
 
             val semaphore = Semaphore(CONCURRENCY)
+            val sawOffline = AtomicBoolean(false)
             coroutineScope {
                 for (song in songs) {
                     launch {
                         semaphore.withPermit {
-                            processOne(app, song, mode, enabled, order, prioritizeSyllable)
+                            processOne(app, song, mode, enabled, order, prioritizeSyllable, sawOffline)
                         }
                     }
                 }
             }
             val finalState = _progress.value
-            val summary = buildString {
-                append("完了: ${finalState.updated}曲を更新")
-                if (finalState.skipped > 0) append(" / ${finalState.skipped}曲はそのまま")
-                if (finalState.failed > 0) append(" / ${finalState.failed}曲は未取得")
-            }
+            val summary = formatSummary(finalState, sawOffline = sawOffline.get())
             _progress.update {
                 it.copy(
                     running = false,
@@ -301,6 +335,15 @@ object DownloadedLyricsRefresher {
         }
     }
 
+    internal fun formatSummary(state: Progress, sawOffline: Boolean): String = buildString {
+        append("完了: ${state.updated}曲を更新")
+        if (state.skipped > 0) append(" / ${state.skipped}曲はそのまま")
+        if (state.failed > 0) {
+            append(" / ${state.failed}曲は未取得")
+            if (sawOffline) append("（通信圏外またはバックグラウンド制限）")
+        }
+    }
+
     private suspend fun processOne(
         app: Context,
         song: Song,
@@ -308,6 +351,7 @@ object DownloadedLyricsRefresher {
         enabledSources: Set<LyricsSource>,
         order: List<LyricsSource>,
         prioritizeSyllableSync: Boolean,
+        sawOffline: AtomicBoolean,
     ) {
         val localUri = song.localUri
         if (localUri.isNullOrBlank() || !DownloadStore.exists(app, Uri.parse(localUri))) {
@@ -332,25 +376,18 @@ object DownloadedLyricsRefresher {
             return
         }
 
-        LyricsRepository.clearCacheForTrack(song.videoId)
-        val found = try {
-            withTimeoutOrNull(PER_TRACK_TIMEOUT_MS) {
-                LyricsRepository.lyrics(
-                    videoId = song.videoId,
-                    title = song.title,
-                    artist = song.artist,
-                    durationMs = song.durationMillis(),
-                    album = song.albumName,
-                    sources = enabledSources,
-                    order = order,
-                    prioritizeSyllableSync = prioritizeSyllableSync,
-                )
+        awaitNetworkIfTemporarilyUnavailable(app)
+        var (found, timedOut) = fetchTrackLyrics(song, enabledSources, order, prioritizeSyllableSync)
+        if (found == null && (timedOut || !isNetworkConnected(app))) {
+            awaitNetworkIfTemporarilyUnavailable(app)
+            if (isNetworkConnected(app)) {
+                delay(1_000L)
+                val retry = fetchTrackLyrics(song, enabledSources, order, prioritizeSyllableSync)
+                found = retry.first
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d(TAG, "lyrics refresh failed for ${song.videoId}: ${e.message}")
-            null
+        }
+        if (found == null && !isNetworkConnected(app)) {
+            sawOffline.set(true)
         }
 
         if (found == null) {
@@ -381,4 +418,51 @@ object DownloadedLyricsRefresher {
             _progress.update { it.copy(processed = it.processed + 1, failed = it.failed + 1) }
         }
     }
+
+    private suspend fun fetchTrackLyrics(
+        song: Song,
+        enabledSources: Set<LyricsSource>,
+        order: List<LyricsSource>,
+        prioritizeSyllableSync: Boolean,
+    ): Pair<LyricsRepository.Result?, Boolean> {
+        LyricsRepository.clearCacheForTrack(song.videoId)
+        return try {
+            var completedNormally = false
+            val result = withTimeoutOrNull(PER_TRACK_TIMEOUT_MS) {
+                LyricsRepository.lyrics(
+                    videoId = song.videoId,
+                    title = song.title,
+                    artist = song.artist,
+                    durationMs = song.durationMillis(),
+                    album = song.albumName,
+                    sources = enabledSources,
+                    order = order,
+                    prioritizeSyllableSync = prioritizeSyllableSync,
+                ).also { completedNormally = true }
+            }
+            result to !completedNormally
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "lyrics refresh failed for ${song.videoId}: ${e.message}")
+            null to false
+        }
+    }
+
+    private suspend fun awaitNetworkIfTemporarilyUnavailable(app: Context) {
+        if (isNetworkConnected(app)) return
+        var waited = 0L
+        while (waited < NETWORK_WAIT_MAX_MS) {
+            delay(NETWORK_POLL_MS)
+            waited += NETWORK_POLL_MS
+            if (isNetworkConnected(app)) return
+        }
+    }
+
+    private fun isNetworkConnected(app: Context): Boolean = runCatching {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(true)
 }

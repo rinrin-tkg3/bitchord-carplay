@@ -472,6 +472,7 @@ class MainActivity : AppCompatActivity() {
         JamInviteLink.consume(intent)
         // Likewise for a link tapped or shared from another app — see [MusicLink].
         MusicLink.consume(intent)
+        com.music.bitchord.download.BulkLyricsRefreshService.consumeIntent(intent)
         setContent {
             val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
             val appFont by AppSettings.appFont.collectAsStateWithLifecycle()
@@ -586,6 +587,7 @@ class MainActivity : AppCompatActivity() {
         PlayerDeepLink.consume(intent)
         JamInviteLink.consume(intent)
         MusicLink.consume(intent)
+        com.music.bitchord.download.BulkLyricsRefreshService.consumeIntent(intent)
     }
 }
 
@@ -747,6 +749,14 @@ private fun BitChordApp(
     var librarySortMenuOpen by remember { mutableStateOf(false) }
     var showLyricsSources by remember { mutableStateOf(false) }
     var showBulkLyricsRefresh by remember { mutableStateOf(false) }
+    val openBulkLyricsRefreshRequested by com.music.bitchord.download.BulkLyricsRefreshService
+        .openRequested.collectAsStateWithLifecycle()
+    LaunchedEffect(openBulkLyricsRefreshRequested) {
+        if (openBulkLyricsRefreshRequested) {
+            showBulkLyricsRefresh = true
+            com.music.bitchord.download.BulkLyricsRefreshService.markOpenHandled()
+        }
+    }
     var showHomeLayoutEditor by remember { mutableStateOf(false) }
     var showAppLanguage by remember { mutableStateOf(false) }
     var showTranslationLanguage by remember { mutableStateOf(false) }
