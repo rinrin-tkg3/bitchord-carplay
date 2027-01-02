@@ -146,4 +146,50 @@ class BackgroundVocalTest {
         assertTrue(line.isGap)
         assertNull(line.background)
     }
+
+    @Test
+    fun `unspaced Japanese word-synced line splits trailing bracket at the real word boundary`() {
+        // Reproduces "こんな私でいいのかな… (I’m worried)" loaded from a saved LRC:
+        // 10 CJK words have no spaces between them, so assuming +1 space per word
+        // previously landed on index 6 ("い"), cutting off the lead at 37.18s and
+        // triggering the chorus 1.5s early.
+        val legacySaved =
+            "[00:34.63]<00:34.63>こ<00:34.93>ん<00:35.10>な<00:35.81>私<00:36.64>で" +
+                "<00:37.00>い<00:37.18>い<00:37.36>の<00:37.86>か<00:38.02>な… " +
+                "<00:38.74>(I’m <00:39.38>wo<00:40.08>rried) <00:41.77>"
+        val line = com.music.bitchord.data.lyrics.LrcLib.parseLrc(legacySaved)
+            .withBackgroundVocals()
+            .single { !it.isGap }
+
+        assertEquals("こんな私でいいのかな…", line.text)
+        assertEquals(listOf("こ", "ん", "な", "私", "で", "い", "い", "の", "か", "な…"), line.words.map { it.text })
+        assertEquals(38_740L, line.words.last().endMs)
+        // Mid-line at 37.20s must still be halfway through, never snapped to 100%.
+        assertTrue(line.revealedChars(37_200L) < line.text.length - 3f)
+
+        val backing = line.background!!
+        assertEquals("(I’m worried)", backing.text)
+        assertEquals(38_740L, backing.timeMs)
+        assertEquals(listOf("(I’m", "worried)"), backing.words.map { it.text })
+        assertEquals(41_770L, backing.endMs)
+    }
+
+    @Test
+    fun `unspaced Japanese line with odd character count still splits trailing bracket`() {
+        // Reproduces "逆さまに映る (It’s another world)" where '(' sits at offset 7:
+        // previously 0,2,4,6,8 skipped past 7 and never split the chorus at all.
+        val legacySaved =
+            "[00:31.29]<00:31.29>逆<00:31.63>さ<00:31.88>ま<00:32.36>に<00:32.75>映<00:33.09>る " +
+                "<00:33.27>(It’s <00:33.59>a<00:33.91>no<00:34.25>ther <00:34.59>world) <00:37.27>"
+        val line = com.music.bitchord.data.lyrics.LrcLib.parseLrc(legacySaved)
+            .withBackgroundVocals()
+            .single { !it.isGap }
+
+        assertEquals("逆さまに映る", line.text)
+        assertEquals(listOf("逆", "さ", "ま", "に", "映", "る"), line.words.map { it.text })
+        val backing = line.background!!
+        assertEquals("(It’s another world)", backing.text)
+        assertEquals(33_270L, backing.timeMs)
+        assertEquals(listOf("(It’s", "another", "world)"), backing.words.map { it.text })
+    }
 }

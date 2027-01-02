@@ -74,37 +74,52 @@ const val WORD_LYRICS_FIELD = "BITCHORD_LYRICS"
 fun List<LyricLine>.toEnhancedLrc(): String {
     if (isEmpty()) return ""
     if (none { it.isWordSynced || it.background?.isWordSynced == true }) return ""
-    return sortedBy { it.timeMs }.joinToString("\n") { line -> stamp(line.timeMs) + line.enhancedBody() }
+    return sortedBy { it.timeMs }.joinToString("\n") { line ->
+        buildString {
+            append(stamp(line.timeMs))
+            append(line.leadEnhancedBody())
+            line.background?.takeIf { it.text.isNotBlank() }?.let { bg ->
+                append("\n[bg:")
+                append(bg.backgroundEnhancedBody())
+                append(']')
+            }
+        }
+    }
 }
 
 /** Marker that survives round-trip through file tags and signals RTL (End) alignment. */
 private const val ALIGNMENT_MARKER = "<R>"
 
 /**
- * One line as stamped word runs, or its plain text when it has none.
+ * One lead line as stamped word runs, or its plain text when it has none.
  *
- * The answering vocal rides along on the end exactly as it does in [flattened],
- * for the same reason — one line of the song is one line of the file — but here
- * it keeps its own stamps, so the backing voice is still timed rather than
- * pinned to the lead's last word. A background with text but no timings of its
- * own becomes a single run at its own stamp, which is the most that can be said
- * about it truthfully.
+ * The answering vocal is written separately on a `[bg:…]` row directly below
+ * this line (read back by [LrcLib.parseLrc] via [lrcRows]) so an overlapping
+ * chorus keeps its own independent start/end stamps without truncating the
+ * lead's final word or being clamped late.
  */
-private fun LyricLine.enhancedBody(): String {
-    val runs = timedRuns()
-    if (runs.isEmpty()) return flattened()
+private fun LyricLine.leadEnhancedBody(): String {
+    if (words.isEmpty()) {
+        return if (alignment == LyricAlignment.End) ALIGNMENT_MARKER + text else text
+    }
     val out = StringBuilder()
     // Emit an RTL marker so the offline reader can restore vocal alignment.
     if (alignment == LyricAlignment.End) out.append(ALIGNMENT_MARKER)
-    // Clamped to run forwards. A background vocal legitimately starts partway
-    // through the lead it answers, so concatenating the two can hand us a stamp
-    // earlier than the one before it — and a reader taking each run's end from
-    // the next one's start would read that as a negative-length word.
-    //
-    // A word timed by syllable is written one stamp per syllable with no space
-    // between them, which is how A2 says they are one word; [LrcLib.parseLrc]
-    // glues them back together on the way in.
-    var previous = timeMs
+    out.append(formatWordRuns(words, timeMs))
+    return out.toString()
+}
+
+private fun LyricLine.backgroundEnhancedBody(): String {
+    val runs = words.ifEmpty {
+        if (endMs > timeMs) listOf(LyricWord(timeMs, endMs, text)) else emptyList()
+    }
+    if (runs.isEmpty()) return text
+    return formatWordRuns(runs, timeMs)
+}
+
+private fun formatWordRuns(runs: List<LyricWord>, anchorMs: Long): String {
+    val out = StringBuilder()
+    var previous = anchorMs
     runs.forEachIndexed { index, word ->
         if (word.syllables.isEmpty()) {
             val start = maxOf(word.startMs, previous)
@@ -132,24 +147,6 @@ private fun LyricLine.enhancedBody(): String {
     if (runs.any { it.syllables.isNotEmpty() }) out.append(' ')
     out.append(wordStamp(maxOf(runs.maxOf { it.endMs }, previous)))
     return out.toString()
-}
-
-/**
- * The line's words, the answering vocal's after them — or nothing, when the
- * lead has no timings to anchor them to.
- *
- * The lead is required rather than merely preferred: its words are what the
- * line's text is made of, and emitting only the background's runs would write a
- * line that is missing everything before the bracket.
- */
-private fun LyricLine.timedRuns(): List<LyricWord> {
-    if (words.isEmpty()) return emptyList()
-    val answer = background?.let { bg ->
-        bg.words.ifEmpty {
-            if (bg.text.isBlank()) emptyList() else listOf(LyricWord(bg.timeMs, bg.endMs, bg.text))
-        }
-    }.orEmpty()
-    return words + answer
 }
 
 /**

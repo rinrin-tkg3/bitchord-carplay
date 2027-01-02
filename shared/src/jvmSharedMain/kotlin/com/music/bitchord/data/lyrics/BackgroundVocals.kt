@@ -47,11 +47,10 @@ private fun LyricLine.splitTrailingBracket(): LyricLine {
         )
     }
 
-    // [text] is the words joined by single spaces in every word-synced parser
-    // here, so the bracket's character offset is a word boundary — unless the
-    // bracket opens mid-word ("wait(ing)"), in which case it isn't one and
-    // there is nothing to hand the backing line for timing. Leave those be.
-    val split = words.indexOfFirstStartingAt(open) ?: return this
+    // Walk [text] to find each word's real character offset (CJK / unspaced
+    // scripts have no spaces between words, so assuming `+ 1` space per word
+    // overshoots or lands mid-line and slices the lead's timings in half).
+    val split = wordIndexAt(open) ?: return this
     if (split <= 0) return this
 
     val backingWords = words.drop(split)
@@ -130,16 +129,18 @@ internal fun LyricLine.withBackgroundRows(bodies: List<String>): LyricLine =
 private val BACKGROUND_TAG = Regex("""^\s*\[bg:(.*)]\s*$""", RegexOption.IGNORE_CASE)
 
 /**
- * Index of the word starting at character [offset] in the joined text, or null
- * if no word starts there.
+ * Index of the word whose actual occurrence in [LyricLine.text] starts at
+ * character [offset], or null if no word starts there (e.g. a mid-word
+ * bracket like `"wait(ing)"`).
  */
-private fun List<LyricWord>.indexOfFirstStartingAt(offset: Int): Int? {
-    var at = 0
-    forEachIndexed { index, word ->
-        if (at == offset) return index
-        if (at > offset) return null
-        // The space that joins this word to the next one.
-        at += word.text.length + 1
+private fun LyricLine.wordIndexAt(offset: Int): Int? {
+    var cursor = 0
+    words.forEachIndexed { index, word ->
+        val start = text.indexOf(word.text, cursor)
+        if (start < 0) return null
+        if (start == offset) return index
+        if (start > offset) return null
+        cursor = start + word.text.length
     }
     return null
 }

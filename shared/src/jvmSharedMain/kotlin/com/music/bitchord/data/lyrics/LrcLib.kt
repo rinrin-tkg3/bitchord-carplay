@@ -233,7 +233,7 @@ object LrcLib {
      * line it answers. Null when it carries no words.
      */
     internal fun backgroundLine(body: String, leadMs: Long): LyricLine? {
-        val text = EnhancedLrc.decodeEntities(body.replace(WORD_STAMP, "")).trim()
+        val text = EnhancedLrc.decodeEntities(body.replace(WORD_STAMP, "")).trim().removeUnspacedSpaces()
         if (text.isEmpty()) return null
         val words = parseWordRuns(body)
         return LyricLine(timeMs = words.firstOrNull()?.startMs ?: leadMs, text = text, words = words)

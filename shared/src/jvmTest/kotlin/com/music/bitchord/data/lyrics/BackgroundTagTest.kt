@@ -70,4 +70,54 @@ class BackgroundTagTest {
     fun aBgRowBeforeAnyLineIsDropped() {
         assertEquals(listOf("Lead"), sung(LrcLib.parseLrc("[bg:(ooh)]\n[00:05.00]Lead")).map { it.text })
     }
+
+    @Test
+    fun enhancedLrcPreservesOverlappingTtmlBackingVocalsWithoutTruncatingLead() {
+        val ttml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <head><metadata>
+                <ttm:agent type="person" xml:id="v1"/>
+                <ttm:agent type="other" xml:id="v2"/>
+              </metadata></head>
+              <body><div>
+                <p begin="00:31.291" end="00:33.861" ttm:agent="v2">
+                  <span begin="00:31.291" end="00:31.635">逆</span><span begin="00:31.635" end="00:31.882">さ</span><span begin="00:31.882" end="00:32.363">ま</span><span begin="00:32.363" end="00:32.756">に</span><span begin="00:32.756" end="00:33.090">映</span><span begin="00:33.090" end="00:33.861">る</span>
+                  <span ttm:role="x-bg" begin="00:33.270" end="00:37.278"><span begin="00:33.270" end="00:33.598">(It’s</span> <span begin="00:33.598" end="00:33.914">a</span><span begin="00:33.914" end="00:34.250">no</span><span begin="00:34.250" end="00:34.593">ther</span> <span begin="00:34.593" end="00:37.278">world)</span></span>
+                </p>
+                <p begin="00:34.631" end="00:38.749" ttm:agent="v1">
+                  <span begin="00:34.631" end="00:34.937">こ</span><span begin="00:34.937" end="00:35.102">ん</span><span begin="00:35.102" end="00:35.485">な</span> <span begin="00:35.819" end="00:36.647">私</span><span begin="00:36.647" end="00:37.000">で</span><span begin="00:37.000" end="00:37.181">い</span><span begin="00:37.181" end="00:37.361">い</span><span begin="00:37.361" end="00:37.868">の</span><span begin="00:37.868" end="00:38.022">か</span><span begin="00:38.022" end="00:38.749">な…</span>
+                  <span ttm:role="x-bg" begin="00:38.749" end="00:41.779"><span begin="00:38.749" end="00:39.389">(I’m</span> <span begin="00:39.389" end="00:40.081">wo</span><span begin="00:40.081" end="00:41.779">rried)</span></span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+
+        val parsed = TtmlLyrics.parse(ttml)
+        val enhanced = parsed.toEnhancedLrc()
+        val roundTripped = sung(LrcLib.parseLrc(enhanced).withBackgroundVocals())
+
+        assertEquals(2, roundTripped.size)
+
+        // L8: overlapping backing vocal must NOT cut lead's final "る" (33.86s) short to 33.27s
+        val l8 = roundTripped[0]
+        assertEquals("逆さまに映る", l8.text)
+        assertEquals(LyricAlignment.End, l8.alignment)
+        assertEquals(33_860L, l8.words.last().endMs)
+        val l8Bg = assertNotNull(l8.background)
+        assertEquals("(It’s another world)", l8Bg.text)
+        assertEquals(33_270L, l8Bg.timeMs)
+        assertEquals(37_270L, l8Bg.endMs)
+        assertEquals(3, l8Bg.words[1].syllables.size)
+
+        // L9: all 10 lead tokens stay on lead (ending 38.74s); chorus stays at 38.74s..41.77s
+        val l9 = roundTripped[1]
+        assertEquals("こんな私でいいのかな…", l9.text)
+        assertEquals(10, l9.words.size)
+        assertEquals(38_740L, l9.words.last().endMs)
+        val l9Bg = assertNotNull(l9.background)
+        assertEquals("(I’m worried)", l9Bg.text)
+        assertEquals(38_740L, l9Bg.timeMs)
+        assertEquals(41_770L, l9Bg.endMs)
+        assertEquals(2, l9Bg.words[1].syllables.size)
+    }
 }
